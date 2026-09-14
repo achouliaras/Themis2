@@ -41,11 +41,13 @@ class PPORolloutBuffer(BaseBuffer):
         adv_eps: float = 1e-8,
         gru_layers: int = 1,
         int_rew_momentum: Optional[float] = None,
+        rm_rew_momentum: Optional[float] = None,
         int_rew_decay: bool = False,
         use_status_predictor: int = 0,
         curr_timesteps: int = 0,
         total_timesteps: int = 1e6,
-        _pretrain: bool = False
+        _pretrain: bool = False,
+        _merge_rm_true_rew: bool = False
     ):
         if isinstance(observation_space, Dict):
             observation_space = list(observation_space.values())[0]
@@ -79,14 +81,16 @@ class PPORolloutBuffer(BaseBuffer):
         self.adv_eps = adv_eps
         self.gru_layers = gru_layers
         self.int_rew_momentum = int_rew_momentum
+        self.rm_rew_momentum = rm_rew_momentum
         self.int_rew_decay = int_rew_decay
         self.int_rew_stats = RunningMeanStd(momentum=self.int_rew_momentum)
-        self.rm_rew_stats = RunningMeanStd(momentum=self.int_rew_momentum)
+        self.rm_rew_stats = RunningMeanStd(momentum=self.rm_rew_momentum)
         self.advantage_stats = RunningMeanStd(momentum=self.adv_momentum)
         
         self.curr_timesteps = curr_timesteps
         self.total_steps = total_timesteps
         self._pretrain = _pretrain
+        self._merge_rm_true_rew = _merge_rm_true_rew
         self.generator_ready = False
         self.first_update = True
         self.reset()
@@ -189,7 +193,8 @@ class PPORolloutBuffer(BaseBuffer):
         )
 
         # Rescale by IR coef
-        if self.int_rew_decay:            
+        if not self._pretrain and self.int_rew_decay:
+            # print(" ==== Shouldn't be here 3 ==== ")
             # Calculate progress relative to the decay horizon
             progress = num_timesteps / total_timesteps
             progress = min(1.0, progress) # Stops decaying once it hits 0
@@ -202,9 +207,9 @@ class PPORolloutBuffer(BaseBuffer):
         if self.int_rew_clip > 0:
             self.intrinsic_rewards = np.clip(self.intrinsic_rewards, -self.int_rew_clip, self.int_rew_clip)
 
-    def compute_rm_rewards(self, include_true_rewards: bool = False) -> None:
+    def compute_rm_rewards(self) -> None:
         # Normalize rm rewards per rollout buffer
-        self.rm_rew_stats.update(self.intrinsic_rewards.reshape(-1))
+        self.rm_rew_stats.update(self.rewards.reshape(-1))
         self.rm_rew_mean = self.rm_rew_stats.mean
         self.rm_rew_std = self.rm_rew_stats.std
         self.rewards = normalize_rewards(
@@ -215,11 +220,8 @@ class PPORolloutBuffer(BaseBuffer):
             eps=self.rm_rew_eps,
         )
 
-        # Rescale by IR coef
+        # Rescale by RM reward coef
         self.rewards *= self.rm_rew_coef
-        
-        if include_true_rewards:
-            self.rewards += self.true_rewards
 
         # Clip after normalization
         if self.rm_rew_clip > 0:
@@ -229,6 +231,11 @@ class PPORolloutBuffer(BaseBuffer):
         # Rescale extrinsic rewards based on pretraining/training phase
         self.rewards *= self.get_curr_ext_rew_coef()
 
+        # If using Reward Model, merge true rewards with RM rewards for return and advantage computation based on flag
+        if self._merge_rm_true_rew:
+            print(" ==== Shouldn't be here 4 ==== ")
+            self.rewards += self.true_rewards
+        
         # Convert to numpy
         last_values = last_values.clone().cpu().numpy().flatten()
 
@@ -419,3 +426,8 @@ class PPORolloutBuffer(BaseBuffer):
     @property
     def train(self) -> None:
         self._pretrain = False
+    
+    @property
+    def include_true_rewards(self) -> None:
+        if not self._merge_rm_true_rew:
+            self._merge_rm_true_rew = True

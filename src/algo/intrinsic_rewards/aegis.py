@@ -137,8 +137,10 @@ class AEGIS(IntrinsicRewardBaseModel):
         if self.use_model_rnn:
             curr_mems = self._get_rnn_embeddings(last_mems, curr_cnn_embs, self.model_rnns)
             next_mems = self._get_rnn_embeddings(curr_mems, next_cnn_embs, self.model_rnns)
-            curr_rnn_embs = th.squeeze(curr_mems[:, -1, :])
-            next_rnn_embs = th.squeeze(next_mems[:, -1, :])
+            # curr_rnn_embs = th.squeeze(curr_mems[:, -1, :]) # Worked for training, but not for evaluation with batch size 1
+            # next_rnn_embs = th.squeeze(next_mems[:, -1, :]) # Worked for training, but not for evaluation with batch size 1
+            curr_rnn_embs = curr_mems[:, -1, :]
+            next_rnn_embs = next_mems[:, -1, :]
             return curr_cnn_embs, next_cnn_embs, curr_rnn_embs, next_rnn_embs, curr_mems
 
         # If RNN disabled
@@ -318,7 +320,7 @@ class AEGIS(IntrinsicRewardBaseModel):
                 trj_dists = th.ones_like(obs_dists)
 
             # Generate local intrinsic reward
-            # AEGIS: Equation 4 in the main paper
+            # AEGIS: Equation 7 in the main paper
             mi_dists = th.pow(obs_dists, 2.0) / (trj_dists + 1e-6)
             local_rewards[env_id] += mi_dists.min().item()
 

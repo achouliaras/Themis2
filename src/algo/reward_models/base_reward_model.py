@@ -119,7 +119,8 @@ class BaseRewardModel(nn.Module):
     def _get_rnn_embeddings(self, hiddens: Optional[Tensor], inputs: Tensor, modules: List[nn.Module]):
         outputs = []
         for i, module in enumerate(modules):
-            hidden_i = th.squeeze(hiddens[:, i, :])
+            # hidden_i = th.squeeze(hiddens[:, i, :]) # Worked for training, but not for evaluation with batch size 1
+            hidden_i = hiddens[:, i, :]
             output_i = module(inputs, hidden_i)
             inputs = output_i
             outputs.append(output_i)

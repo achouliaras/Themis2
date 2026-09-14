@@ -115,7 +115,9 @@ class CustomSampling:
             lambda f: self._get_video_length(input_dir, f, video_length_cache)
         )
 
-        symmetric = kwargs.get("symmetric", False)
+        #  Manage
+        symmetric = kwargs.get("symmetric", True)
+        print(f"Generating all pairs with symmetric={symmetric}")
         pairs_df = pd.merge(
             self.traj_df[['run_id', 'env_id', 'filename', 'length']], 
             self.traj_df[['run_id', 'env_id', 'filename', 'length']], 
@@ -134,7 +136,7 @@ class CustomSampling:
             'length_y': 'VideoBlen'}, inplace=True)
         pairs_df.reset_index(drop=True, inplace=True)
 
-        difference_threshold = 2
+        difference_threshold = 0
 
         # "Left" if Video X (A) is shorter than Video Y (B) by more than 5 frames
         # "Right" if Video Y (B) is shorter than Video X (A) by more than 5 frames
@@ -182,6 +184,10 @@ class CustomSampling:
         # print("--- Distribution of Frame Differences Between Video A and B ---")
         # # Sorting by index shows 0 frame difference, 1 frame difference, 2 frames, etc.
         # print(pair_diffs.value_counts().sort_index().head(15))
+
+        # Length frequency in the valid pairs
+        # print("--- Distribution of Video Lengths in Valid Pairs ---")
+        # print(valid_pairs['VideoAlen'].value_counts().sort_index())
 
         # if total_count > 0:
         #     print(f"Percentage of pairs skipped (clear winner): {skipped_count}/{total_count} = {(skipped_count/total_count)*100:.2f}%")

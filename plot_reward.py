@@ -9,6 +9,9 @@ LABELS = {"NoModel": "PPO",
           "AEGIS_B_group": "RM B",
           "AEGIS_C_group": "RM Control",
           "AEGIS_Pure_RL": "RL Oracle",
+          "AEGIS_test": "RM_0.01",
+          "AEGIS_Ext_Int_decay": "Ext-Int_decay",
+          "AEGIS_Ext_only": "Ext-Only",
           }
 
 MODES = {
@@ -22,7 +25,9 @@ COLORS = {"NoModel": "black",
           "AEGIS_A_group": "red",
           "AEGIS_B_group": "green",
           "AEGIS_C_group": "blue",
-          "AEGIS": "blue",
+          "AEGIS_Ext_Int_decay": "red",
+          "AEGIS_test": "blue",
+          "AEGIS_Ext_only": "green",
           }
 
 MARKERS = {"NoModel": "o",
@@ -30,7 +35,9 @@ MARKERS = {"NoModel": "o",
            "AEGIS_A_group": "s",
            "AEGIS_B_group": "^",
            "AEGIS_C_group": "X",
-           "AEGIS": "X",
+           "AEGIS_Ext_Int_decay": "o",
+           "AEGIS_test": "s",
+           "AEGIS_Ext_only": "D",
            }
 
 # Dict for nicer env titles
@@ -114,13 +121,16 @@ def plot_all_envs_modes(
                 for seed in range(n_seeds):
                     csv_path = os.path.join(base_path, env, algo, mode, str(seed), "rollout.csv")
                     if not os.path.exists(csv_path):
+                        print(f"Warning: Missing rollout.csv for {env}-{mode}-{algo}-seed{seed} at {csv_path}")
                         continue
                     try:
                         df = pd.read_csv(csv_path)
                     except Exception:
+                        print(f"Warning: Failed to read rollout data from {csv_path} for {env}-{mode}-{algo}-seed{seed}")
                         continue
                         
                     if not required_cols.issubset(df.columns):
+                        print(f"Warning: Missing required columns in {csv_path} for {env}-{mode}-{algo}-seed{seed}. Required: {required_cols}, Found: {set(df.columns)}")
                         continue
                     if "rollout/ext_rew_coef" in df.columns:
                         mask = df["rollout/ext_rew_coef"] == 0
@@ -218,19 +228,6 @@ def plot_all_envs_modes(
                         continue  # avoid overplotting if they coincide
                     ax.axvline(rm_step, color="gray", linestyle="--", linewidth=1.5, zorder=2)
 
-                # max_timestep = max(df["time/total_timesteps"].max() for df in averaged.values())
-                # if "ThreeQuarter" in mode:
-                #     split_frac = 0.75
-                # elif "Quarter" in mode:
-                #     split_frac = 0.25
-                # elif "Half" in mode:
-                #     split_frac = 0.50
-                # else:
-                #     split_frac = None
-                # if split_frac is not None:
-                #     split_step = max_timestep * split_frac
-                #     ax.axvline(split_step, color="black", linestyle="--")
-
     # one legend for whole fig
     handles, labels = axes[0][-1].get_legend_handles_labels()
     fig.legend(handles, labels, loc="lower center", ncol=len(algos), fontsize=16, frameon=True)
@@ -248,7 +245,7 @@ if __name__ == "__main__":
     envs = ["MiniGrid-BlockedUnlockPickup-v0",
             ]
     modes = ['XAI_EVAL'] # "NoPreTrain", "QuarterPreTrain", "HalfPreTrain", "ThreeQuarterPreTrain"
-    algos_to_compare = ["AEGIS_Pure_RL", "AEGIS_C_group", "AEGIS_B_group", "AEGIS_A_group"] # "NoModel", "ICM", "RND", "NGU", "NovelD", "DEIR", 
+    algos_to_compare = ["AEGIS_Ext_Int_decay", "AEGIS_Ext_only",  "AEGIS_test", "AEGIS_Pure_RL"] # "AEGIS_C_group", "AEGIS_B_group", "AEGIS_A_group" 
     plot_all_envs_modes(envs, modes, algos_to_compare, data_to_plot="rollout/ep_info_true_rew_mean", base_path="logs", out_file_name="reward_test.png", n_seeds=10,
                         figsize=(9, 5), save_kwargs={"dpi": 400})
 

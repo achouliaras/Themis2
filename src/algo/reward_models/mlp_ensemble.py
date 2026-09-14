@@ -100,7 +100,8 @@ class MLPEnsemble(BaseRewardModel):
         if self.use_model_rnn:
             with th.no_grad():
                 curr_mems = self._get_rnn_embeddings(last_mems, curr_cnn_embs, self.model_rnns)
-                curr_rnn_embs = th.squeeze(curr_mems[:, -1, :])
+                # curr_rnn_embs = th.squeeze(curr_mems[:, -1, :]) # Worked for training, but not for evaluation with batch size 1
+                curr_rnn_embs = curr_mems[:, -1, :]
             return curr_cnn_embs, curr_rnn_embs, curr_mems
 
         # If RNN disabled
