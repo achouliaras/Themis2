@@ -52,6 +52,8 @@ class PPORollout(BaseAlgorithm):
         ext_rew_coef: float,
         ext_rew_pretrain_coef: float,
         rm_rew_coef: float,
+        rm_rew_norm: int,
+        rm_rew_momentum: float,
         merge_rm_true_rew: bool,
         adv_norm: int,
         adv_eps: float,
@@ -109,6 +111,8 @@ class PPORollout(BaseAlgorithm):
         self.ext_rew_coef = ext_rew_coef
         self.ext_rew_pretrain_coef = ext_rew_pretrain_coef
         self.rm_rew_coef = rm_rew_coef
+        self.rm_rew_norm = rm_rew_norm
+        self.rm_rew_momentum = rm_rew_momentum
         self.merge_rm_true_rew = merge_rm_true_rew
         self.adv_norm = adv_norm
         self.adv_eps = adv_eps
@@ -155,6 +159,8 @@ class PPORollout(BaseAlgorithm):
             ext_rew_coef=self.ext_rew_coef,
             ext_rew_pretrain_coef=self.ext_rew_pretrain_coef,
             rm_rew_coef=self.rm_rew_coef,
+            rm_rew_norm=self.rm_rew_norm,
+            rm_rew_momentum=self.rm_rew_momentum,
             int_rew_norm=self.int_rew_norm,
             int_rew_clip=self.int_rew_clip,
             int_rew_eps=self.int_rew_eps,
@@ -680,6 +686,10 @@ class PPORollout(BaseAlgorithm):
     ) -> bool:
         assert self._last_obs is not None, "No previous observation was provided"
         
+        # For Debugging: if reward model is not used, set it to None to avoid unnecessary computation
+        if reward_model is not None and self.rm_rew_coef == 0:
+            reward_model = None
+            
         n_steps = 0
         self.ppo_rollout_buffer.reset()
             
@@ -722,7 +732,7 @@ class PPORollout(BaseAlgorithm):
             # If using reward model, modify the extrinsic rewards
             extrinsic_rewards = rewards.copy()
             if reward_model is not None:
-                
+                # print(" ==== Shouldn't be here 1 ==== ")
                 with th.no_grad():
                     obs_tensor = obs_as_tensor(self._last_obs, self.device)
                     clipped_actions_tensor = th.as_tensor(clipped_actions, dtype=th.int64, device=self.device)
@@ -776,8 +786,10 @@ class PPORollout(BaseAlgorithm):
             if model_mems is not None:
                 self._last_model_mems = model_mems.detach().clone()
 
-        if reward_model is not None:
-            ppo_rollout_buffer.compute_rm_rewards(include_true_rewards=self.merge_rm_true_rew)
+        if reward_model is not None and self.rm_rew_coef > 0:
+            # print(" ==== Shouldn't be here 2 ==== ")
+            # ppo_rollout_buffer.include_true_rewards
+            ppo_rollout_buffer.compute_rm_rewards()
         ppo_rollout_buffer.compute_intrinsic_rewards(num_timesteps=self.num_timesteps, total_timesteps=self.total_timesteps+self.num_timesteps_completed)
         ppo_rollout_buffer.compute_returns_and_advantage(new_values, dones)
         callback.on_rollout_end()

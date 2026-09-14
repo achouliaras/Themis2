@@ -115,13 +115,17 @@ class CustomSampling:
             lambda f: self._get_video_length(input_dir, f, video_length_cache)
         )
 
+        symmetric = kwargs.get("symmetric", False)
         pairs_df = pd.merge(
             self.traj_df[['run_id', 'env_id', 'filename', 'length']], 
             self.traj_df[['run_id', 'env_id', 'filename', 'length']], 
             on=['run_id', 'env_id'], 
             suffixes=('_x', '_y')
         )
-        pairs_df = pairs_df[pairs_df['filename_x'] != pairs_df['filename_y']].copy()
+        if symmetric:
+            pairs_df = pairs_df[pairs_df['filename_x'] != pairs_df['filename_y']].copy()
+        else:
+            pairs_df = pairs_df[pairs_df['filename_x'] < pairs_df['filename_y']].copy()
 
         pairs_df.rename(columns={
             'filename_x': 'VideoA', 
@@ -135,8 +139,8 @@ class CustomSampling:
         # "Left" if Video X (A) is shorter than Video Y (B) by more than 5 frames
         # "Right" if Video Y (B) is shorter than Video X (A) by more than 5 frames
         diff = pairs_df['VideoAlen'] - pairs_df['VideoBlen']
-        cond_left =  diff > difference_threshold
-        cond_right = diff < -difference_threshold
+        cond_right =  diff > difference_threshold
+        cond_left = diff < -difference_threshold
 
         # Assign the conditions to their corresponding outputs
         conditions = [cond_left, cond_right]

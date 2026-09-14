@@ -165,16 +165,22 @@ def video_concat_extended(pair, input_dir, output_dir):
                 [black_left_p2, spacer_top_p2, c2],
                 [box_A_p2, spacer_bottom_p2, box_B_p2]
             ])
+            
+            slow_factor = 5.0
+            c1_slow = c1.with_speed_scaled(1.0 / slow_factor)
+            c2_slow = c2.with_speed_scaled(1.0 / slow_factor)
+            
+            d3_slow = max(c1_slow.duration, c2_slow.duration)
 
             # --- PHASE 3: Both Videos Together (Side-by-Side) ---
-            spacer_top_p3 = ColorClip(size=(spacer_width, c1.h), color=(0, 0, 0)).with_duration(d3)
+            spacer_top_p3 = ColorClip(size=(spacer_width, c1.h), color=(0, 0, 0)).with_duration(d3_slow)
             
-            box_A_p3 = make_text_clip("A", c1.w, text_height, d3)
-            box_B_p3 = make_text_clip("B", c2.w, text_height, d3)
-            spacer_bottom_p3 = ColorClip(size=(spacer_width, text_height), color=(0, 0, 0)).with_duration(d3)
+            box_A_p3 = make_text_clip("A", c1.w, text_height, d3_slow)
+            box_B_p3 = make_text_clip("B", c2.w, text_height, d3_slow)
+            spacer_bottom_p3 = ColorClip(size=(spacer_width, text_height), color=(0, 0, 0)).with_duration(d3_slow)
 
             phase3 = clips_array([
-                [c1, spacer_top_p3, c2],
+                [c1_slow, spacer_top_p3, c2_slow],
                 [box_A_p3, spacer_bottom_p3, box_B_p3]
             ])
             
@@ -191,8 +197,8 @@ def video_concat_extended(pair, input_dir, output_dir):
                 codec="libx264", 
                 audio=False, 
                 logger=None,
-                bitrate="20k",                     # 1. Force an ultra-low bitrate limit
-                preset="veryslow",                  # 2. Spend more CPU time compressing
+                preset="veryslow",
+                ffmpeg_params=["-crf", "28"]
             )
         return f"Generated: {output_filename}"
     except Exception as e:
@@ -279,7 +285,7 @@ class VideoFramework:
 
     def start(self, max_workers=8):
         # Start listening for webhooks immediately
-        start_webhook_listener(port=WEBHOOK_PORT)
+        # start_webhook_listener(port=WEBHOOK_PORT)
         # if self.config.notifications:
         #     notify_new_iteration_started(self.config.exp_group_name, first=(self.config.curr_iter==0))
         while True:
@@ -304,25 +310,25 @@ class VideoFramework:
                 pairs = [(f"traj{name1}", f"traj{name2}") for name1, name2 in pairs]
 
             # 4. Process pairs in Parallel to generate videos for Label Studio
-            print(f"Framework: Processing {len(pairs)} pairs on {max_workers} cores...")
+            # print(f"Framework: Processing {len(pairs)} pairs on {max_workers} cores...")
             # raise ValueError(f"OK SO FAR")
 
-            with ProcessPoolExecutor(max_workers=max_workers) as executor:
-                futures = [
-                    executor.submit(self.video_processor, p, str(self.input_dir), str(self.video_output_dir))
-                    for p in pairs
-                ]
-                for f in futures:
-                    print(f.result())
+            # with ProcessPoolExecutor(max_workers=max_workers) as executor:
+            #     futures = [
+            #         executor.submit(self.video_processor, p, str(self.input_dir), str(self.video_output_dir))
+            #         for p in pairs
+            #     ]
+            #     for f in futures:
+            #         print(f.result())
 
             end_time = time.perf_counter()
             print(f"Framework: All pairs processed in {end_time - start_time:.2f} seconds.")
             print(f"Framework: Average time per video pair: {(end_time - start_time) / len(pairs):.2f} seconds.")
             
-            # # 5. Push videos to Label Studio
-            # response = upload_new_batch(self.config.exp_group_name)
-            # print(f"Uploaded {response['samples_uploaded']} new samples")
-            # print(f"Skipped {response['samples_skipped']} pending or already labeled samples")
+            # 5. Push videos to Label Studio
+            response = upload_new_batch(self.config.exp_group_name)
+            print(f"Uploaded {response['samples_uploaded']} new samples")
+            print(f"Skipped {response['samples_skipped']} pending or already labeled samples")
             
             # # 6. Notify annotators about the new round
             # if self.config.notifications:

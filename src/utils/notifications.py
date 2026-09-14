@@ -96,6 +96,8 @@ def notify_iteration_done(group_name):
         "Dearest gentle Annotator,\n\n"
         "The latest chapter of our industrious undertaking has reached its conclusion. "
         "For the moment, no further labeling is required.\n\n"
+        "We kindly request you to fill out the following form to provide your feedback: "
+        "https://forms.gle/V1EnaFXAgq3otQu66\n\n"
         "You may set aside your duties and enjoy a well-earned respite until the next "
         "development inevitably captures our attention.\n\n"
         "Your efforts have been most admirable.\n\n"

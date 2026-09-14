@@ -107,6 +107,8 @@ def train(config):
         ext_rew_coef=config.ext_rew_coef,
         ext_rew_pretrain_coef=config.ext_rew_pretrain_coef,
         rm_rew_coef=config.rm_rew_coef,
+        rm_rew_norm=config.rm_rew_norm,
+        rm_rew_momentum=config.rm_rew_momentum,
         merge_rm_true_rew=config.merge_rm_true_rew,
         int_rew_source=config.int_rew_source,
         int_rew_coef=config.int_rew_coef,
@@ -153,8 +155,8 @@ def train(config):
             model = PPOTrainer(
                 **trainer_kwargs
             )
-            if config.run_id == 0:
-                print('model.policy:', model.policy)
+            # if config.run_id == 0:
+            #     print('model.policy:', model.policy)
             model.pretrain_mode()
             model.learn(total_timesteps=pretrain_steps, callback=callbacks)
             num_timesteps_completed = model.num_timesteps
@@ -324,6 +326,10 @@ def train(config):
 @click.option('--adv_eps', default=1e-5, type=float, help='Epsilon for advantage normalization')
 @click.option('--adv_momentum', default=0.9, type=float, help='EMA smoothing factor for advantage normalization')
 # Reward Model params
+@click.option('--rm_rew_norm', default=1, type=int,
+              help='Normalized RM Rs by: [0] No normalization [1] Standardization [2] Min-max normalization [3] Standardization w.o. subtracting the mean')
+@click.option('--rm_rew_momentum', default=0.9, type=float,
+              help='EMA smoothing factor for RM R normalization (-1: total average)')
 @click.option('--reward_learning_frequency', default=int(0), type=int, help='Frequency of Reward Model updates per agent updates (0: no updates, -1: only once at the beginning, >=1: every X steps)')
 @click.option('--merge_rm_true_rew', default=True, type=bool, help='Whether to merge the reward model rewards with the true environment rewards when training the agent with a reward model (used for synthetic teachers)')
 @click.option('--episode_num', default=64, type=int, help='Number of episodes to be generated for Reward Model training')
@@ -402,7 +408,8 @@ def main(
     num_processes, batch_size, n_steps, env_source, game_name, project_name, map_size, can_see_walls, fully_obs,
     image_noise_scale, procgen_mode, procgen_num_threads, log_explored_states, fixed_seed, n_epochs, model_n_epochs,
     gamma, gae_lambda, pg_coef, vf_coef, ent_coef, max_grad_norm, clip_range, clip_range_vf, adv_norm, adv_eps,
-    adv_momentum, reward_learning_frequency, merge_rm_true_rew, episode_num, preference_buffer_capacity, sampling_strategy, pair_num, curr_iter, train_for,
+    adv_momentum, rm_rew_norm, rm_rew_momentum,
+    reward_learning_frequency, merge_rm_true_rew, episode_num, preference_buffer_capacity, sampling_strategy, pair_num, curr_iter, train_for,
     reward_epochs, reward_batch_size, reward_learning_rate, reward_ensemble_size, reward_activation_fn,
     ext_rew_coef, ext_rew_pretrain_coef, rm_rew_coef, int_rew_coef, int_rew_source, int_rew_norm, int_rew_momentum, int_rew_decay, 
     int_rew_eps, int_rew_clip, aegis_nov_exp_mem_capacity, aegis_knn_k, aegis_dst_momentum,
