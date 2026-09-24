@@ -3,8 +3,9 @@
 # ==========================================
 # PARAMETERS - Change these values as needed
 # ==========================================
-GROUP_FOLDER="AEGIS_B_group"
-VIDEO_FOLDER_NAME="traj_xai_videos"
+GROUP_FOLDER="AEGIS_C_group"
+# VIDEO_FOLDER_NAME="traj_xai_videos"
+VIDEO_FOLDER_NAME="traj_videos"
 DATA_FOLDER_NAME="traj_data"
 
 # Source seed range (0 to 9)

@@ -323,9 +323,11 @@ def generate_trajectories(config):
                 done_list[i][-1] = True # Mark the last step as done to indicate episode termination in the saved data
                 
         env.close()
-        writer.close()
+        for writer in writers:
+            writer.close()
         if config.gen_xai_videos:
-            xai_writer.close()
+            for xai_writer in xai_writers:
+                xai_writer.close()
 
         for i in range(current_batch_size):
             data = {

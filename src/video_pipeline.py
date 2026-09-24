@@ -298,8 +298,6 @@ class VideoFramework:
             with open(self.label_output_dir / "debug_pairs.txt", 'w') as f:
                 for name1, name2 in pairs:
                     f.write(f"{name1}__{name2}\n")
-            # with open(self.label_output_dir / "debug_pairs.txt", 'r') as f:
-            #     pairs = [line.strip().split('__') for line in f.readlines()]
             
             # 2. If Sampler returns empty array, we are done
             if len(pairs) == 0:
@@ -321,9 +319,9 @@ class VideoFramework:
             #     for f in futures:
             #         print(f.result())
 
-            end_time = time.perf_counter()
-            print(f"Framework: All pairs processed in {end_time - start_time:.2f} seconds.")
-            print(f"Framework: Average time per video pair: {(end_time - start_time) / len(pairs):.2f} seconds.")
+            # end_time = time.perf_counter()
+            # print(f"Framework: All pairs processed in {end_time - start_time:.2f} seconds.")
+            # print(f"Framework: Average time per video pair: {(end_time - start_time) / len(pairs):.2f} seconds.")
             
             # 5. Push videos to Label Studio
             response = upload_new_batch(self.config.exp_group_name)

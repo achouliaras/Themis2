@@ -10,7 +10,7 @@ traj_gen_num_processes=1
 edit_videos_num_processes=8
 episode_num=6
 pair_num=8
-exp_group_name="cgroup"
+# exp_group_name="cgroup"
 chunk_size=64
 fps=5
 # training

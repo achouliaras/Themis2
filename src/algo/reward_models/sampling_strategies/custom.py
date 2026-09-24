@@ -52,60 +52,6 @@ class CustomSampling:
         length_cache[traj_id] = frame_count
         return frame_count
     
-    def _calculate_borda_counts_from_csv(self, traj_ids):
-        """
-        Reads match history and calculates simple win counts.
-        No Elo, no expected score — only wins, draws optional.
-        """
-        # 1. Reset state
-        pairings = set()  # To track which pairs have been compared
-        borda_counts = {tid: 0 for tid in traj_ids}
-        games_played = {tid: 0 for tid in traj_ids}
-        win_rates = {tid: 0.0 for tid in traj_ids}
-
-        try:
-            df = pd.read_csv(self.preferences_csv)
-            if df.empty:
-                self.round_number = 0
-                return pairings, games_played, borda_counts, win_rates
-
-            # 2. Extract IDs
-            names_series = df['filename'].str.replace('.mp4', '', regex=False).str.split('__')
-            df['left_traj_id'] = names_series.str[0]
-            df['right_traj_id'] = names_series.str[1]
-
-            # 3. Process matches grouped by round
-            for row in df.itertuples(index=False):
-                p1 = row.left_traj_id
-                p2 = row.right_traj_id
-                label = row.label
-
-                pair = tuple(sorted([p1, p2]))
-                pairings.add(pair)
-
-                # Update games played
-                games_played[p1] += 1
-                games_played[p2] += 1
-
-                # Update borda counts (Borda count = number of wins a video has)
-                if label == 'Left':
-                    borda_counts[p1] += 1
-                elif label == 'Right':
-                    borda_counts[p2] += 1
-                elif label == 'Equal':
-                    borda_counts[p1] += 0.5
-                    borda_counts[p2] += 0.5
-            
-            win_rates.update({
-                tid: (borda_counts[tid] / games_played[tid]) * 100 if games_played[tid] > 0 else 0.0
-                for tid in traj_ids
-            })
-
-            return pairings, games_played, borda_counts, win_rates
-
-        except FileNotFoundError:
-            pass
-
     def get_all_pairs(self, input_dir: str, traj_ids: list, new_episodes: list, *args, **kwargs) -> np.ndarray:
         """
         Exhaustive round-robin sampling among videos of the same agent seed and env seed
@@ -185,14 +131,14 @@ class CustomSampling:
         # # Sorting by index shows 0 frame difference, 1 frame difference, 2 frames, etc.
         # print(pair_diffs.value_counts().sort_index().head(15))
 
-        # Length frequency in the valid pairs
+        # # Length frequency in the valid pairs
         # print("--- Distribution of Video Lengths in Valid Pairs ---")
         # print(valid_pairs['VideoAlen'].value_counts().sort_index())
 
-        # if total_count > 0:
-        #     print(f"Percentage of pairs skipped (clear winner): {skipped_count}/{total_count} = {(skipped_count/total_count)*100:.2f}%")
-        #     print(f"Percentage of pairs to label (close calls): {tolabel_count}/{total_count} = {(tolabel_count/total_count)*100:.2f}%")
-        # else:
-        #     print("No pairs generated. Check if traj_ids are correct and if videos exist in the input directory.")
+        if total_count > 0:
+            print(f"Percentage of pairs skipped (clear winner): {skipped_count}/{total_count} = {(skipped_count/total_count)*100:.2f}%")
+            print(f"Percentage of pairs to label (close calls): {tolabel_count}/{total_count} = {(tolabel_count/total_count)*100:.2f}%")
+        else:
+            print("No pairs generated. Check if traj_ids are correct and if videos exist in the input directory.")
 
         return pairs_to_gen
