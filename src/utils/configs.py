@@ -56,13 +56,20 @@ class TrainingConfig():
         self.env_name = env_name
         self.project_name = env_name if project_name is None else project_name
 
+    def get_algo_name(self):
+        # RL algorithm of the run (PPO when not specified)
+        return getattr(self, 'algo', 'ppo').strip().lower()
+
     def init_logger(self):
+        algo_name = self.get_algo_name()
         if self.group_name is not None:
+            run_name = f'{self.int_rew_source}-run-id-{self.run_id}'
             self.wandb_run = wandb.init(
-                name=f'{self.int_rew_source}-run-id-{self.run_id}',
-                entity='dais-lab-university-college-dublin',  # your project name on wandb 
+                name=run_name if algo_name == 'ppo' else f'{algo_name.upper()}-{run_name}',
+                entity='dais-lab-university-college-dublin',  # your project name on wandb
                 project=self.project_name,
                 group=f'{self.group_name}',
+                config={'algo': algo_name},
                 settings=wandb.Settings(start_method="fork"),
                 sync_tensorboard=True,  # auto-upload sb3's tensorboard metrics
                 monitor_gym=True,  # auto-upload the videos of agents playing the game
@@ -78,7 +85,7 @@ class TrainingConfig():
         else:
             group_name=self.group_name
 
-        self.log_dir = os.path.join(self.log_dir, self.env_name, self.int_rew_source, group_name, str(self.run_id))
+        self.log_dir = os.path.join(self.log_dir, self.env_name, algo_name.upper(), self.int_rew_source, group_name, str(self.run_id))
         os.makedirs(self.log_dir, exist_ok=True)
         if self.write_local_logs:
             self.local_logger = LocalLogger(self.log_dir)

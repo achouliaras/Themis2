@@ -15,8 +15,8 @@ import torch as th
 
 # noinspection PyUnresolvedReferences
 from src.env.minigrid_envs import *
-from src.algo.ppo_model import PPOModel
-from src.algo.ppo_trainer import PPOTrainer
+from src.algo.algo_utils import algo_option, ppo_options, sac_options, set_config_options, get_algo_classes, \
+    get_policy_kwargs, get_trainer_kwargs, save_checkpoint
 from src.utils.configs import TrainingConfig
 
 from src.algo.reward_models.rm_trainer import RewardModelTrainer
@@ -41,95 +41,13 @@ def train(config):
         model_features_extractor_common_kwargs = \
         config.get_cnn_kwargs(cnn_activation_fn)
 
-    policy_kwargs = dict(
-        run_id=config.run_id,
-        n_envs=config.num_processes,
-        activation_fn=activation_fn,
-        learning_rate=config.learning_rate,
-        model_learning_rate=config.model_learning_rate,
-        features_extractor_class=policy_features_extractor_class,
-        features_extractor_kwargs=features_extractor_common_kwargs,
-        model_cnn_features_extractor_class=model_cnn_features_extractor_class,
-        model_cnn_features_extractor_kwargs=model_features_extractor_common_kwargs,
-        optimizer_class=optimizer_class,
-        optimizer_kwargs=optimizer_kwargs,
-        max_grad_norm=config.max_grad_norm,
-        model_features_dim=config.model_features_dim,
-        latents_dim=config.latents_dim,
-        model_latents_dim=config.model_latents_dim,
-        policy_mlp_norm=config.policy_mlp_norm,
-        model_mlp_norm=config.model_mlp_norm,
-        model_cnn_norm=config.model_cnn_norm,
-        model_mlp_layers=config.model_mlp_layers,
-        use_status_predictor=config.use_status_predictor,
-        gru_layers=config.gru_layers,
-        policy_mlp_layers=config.policy_mlp_layers,
-        policy_gru_norm=config.policy_gru_norm,
-        use_model_rnn=config.use_model_rnn,
-        model_gru_norm=config.model_gru_norm,
-        total_timesteps=config.total_steps,
-        n_steps=config.n_steps,
-        int_rew_source=config.int_rew_source,
-        icm_forward_loss_coef=config.icm_forward_loss_coef,
-        ngu_knn_k=config.ngu_knn_k,
-        ngu_dst_momentum=config.ngu_dst_momentum,
-        ngu_use_rnd=config.ngu_use_rnd,
-        rnd_err_norm=config.rnd_err_norm,
-        rnd_err_momentum=config.rnd_err_momentum,
-        rnd_use_policy_emb=config.rnd_use_policy_emb,
-        dsc_obs_queue_len=config.dsc_obs_queue_len,
-        log_dsc_verbose=config.log_dsc_verbose,
-        aegis_nov_exp_mem_capacity = config.aegis_nov_exp_mem_capacity,
-        aegis_knn_k=config.aegis_knn_k,
-        aegis_dst_momentum=config.aegis_knn_k,
+    policy_kwargs = get_policy_kwargs(
+        config, activation_fn, optimizer_class, optimizer_kwargs,
+        policy_features_extractor_class, features_extractor_common_kwargs,
+        model_cnn_features_extractor_class, model_features_extractor_common_kwargs,
     )
-
-    trainer_kwargs = dict(
-        policy=PPOModel,
-        env=venv,
-        seed=config.run_id,
-        run_id=config.run_id,
-        can_see_walls=config.can_see_walls,
-        image_noise_scale=config.image_noise_scale,
-        total_timesteps=config.total_steps,
-        n_steps=config.n_steps,
-        n_epochs=config.n_epochs,
-        model_n_epochs=config.model_n_epochs,
-        learning_rate=config.learning_rate,
-        model_learning_rate=config.model_learning_rate,
-        gamma=config.gamma,
-        gae_lambda=config.gae_lambda,
-        ent_coef=config.ent_coef,
-        batch_size=config.batch_size,
-        pg_coef=config.pg_coef,
-        vf_coef=config.vf_coef,
-        max_grad_norm=config.max_grad_norm,
-        ext_rew_coef=config.ext_rew_coef,
-        ext_rew_pretrain_coef=config.ext_rew_pretrain_coef,
-        rm_rew_coef=config.rm_rew_coef,
-        int_rew_source=config.int_rew_source,
-        int_rew_coef=config.int_rew_coef,
-        int_rew_norm=config.int_rew_norm,
-        int_rew_momentum=config.int_rew_momentum,
-        int_rew_eps=config.int_rew_eps,
-        int_rew_clip=config.int_rew_clip,
-        adv_momentum=config.adv_momentum,
-        adv_norm=config.adv_norm,
-        adv_eps=config.adv_eps,
-        clip_range=config.clip_range,
-        clip_range_vf=config.clip_range_vf,
-        policy_kwargs=policy_kwargs,
-        env_source=config.env_source,
-        env_render=config.env_render,
-        fixed_seed=config.fixed_seed,
-        use_wandb=config.use_wandb,
-        local_logger=config.local_logger,
-        enable_plotting=config.enable_plotting,
-        plot_interval=config.plot_interval,
-        plot_colormap=config.plot_colormap,
-        log_explored_states=config.log_explored_states,
-        verbose=0,
-    )
+    _, trainer_class = get_algo_classes(config.algo)
+    trainer_kwargs = get_trainer_kwargs(config, policy_kwargs, venv)
     # Save trainer kwargs for later loading of model checkpoints, while removing the env key which cannot be pickled.
     kwargs_to_save = trainer_kwargs.copy()
     if "env" in kwargs_to_save:
@@ -148,7 +66,7 @@ def train(config):
         if not matching_files:
             print('Model not found. Pretraining ...') 
             config.local_logger.flush_all()
-            model = PPOTrainer(
+            model = trainer_class(
                 **trainer_kwargs
             )
             if config.run_id == 0:
@@ -156,22 +74,22 @@ def train(config):
             model.pretrain_mode()
             model.learn(total_timesteps=pretrain_steps, callback=callbacks)
             num_timesteps_completed = model.num_timesteps
-            model.save(path=config.log_dir+f'/pretrain_model_{num_timesteps_completed}')
+            save_checkpoint(model, config.log_dir+f'/pretrain_model_{num_timesteps_completed}', config)
             if config.reward_learning_frequency >= config.total_steps or config.reward_learning_frequency == -1:
                 # It's Human Teacher setting. Stop script after pretraining, to allow manual annotation of preference pairs.
-                print("Pretraining completed. Run generate trajectories and video pipeline before resuming PPO training.")
+                print("Pretraining completed. Run generate trajectories and video pipeline before resuming RL training.")
                 return
         else:
             if config.reward_learning_frequency >= config.total_steps or config.reward_learning_frequency == -1 and config.curr_iter > 0:
                 # It's Human Teacher setting and there is at least one pretrained model.
                 # Load latest trained model chechpoint instead of pretrained model, to resume interrupted training.
-                search_pattern = os.path.join(config.log_dir, '/train_models/train_model_*')
+                search_pattern = os.path.join(config.log_dir, 'train_models', 'train_model_*')
                 train_matching_files = glob.glob(search_pattern)
                 if not train_matching_files:
                     raise ValueError(f"Training model checkpoint not found for resuming training at iteration {config.curr_iter}. Expected at least one file matching: {search_pattern}")
                 latest_model_path = max(train_matching_files, key=os.path.getmtime)
-                model = PPOTrainer.load(load_path=latest_model_path, **trainer_kwargs)
-                match = re.search(r'/train_models/train_model_(\d+)', os.path.basename(latest_model_path))
+                model = trainer_class.load(load_path=latest_model_path, **trainer_kwargs)
+                match = re.search(r'train_model_(?:step_)?(\d+)', os.path.basename(latest_model_path))
                 if match:
                     num_timesteps_completed = int(match.group(1))
                 else:
@@ -180,7 +98,7 @@ def train(config):
             else:
                 # Load latest pretrained model checkpoint.
                 latest_model_path = max(matching_files, key=os.path.getmtime)
-                model = PPOTrainer.load(load_path=latest_model_path, **trainer_kwargs)
+                model = trainer_class.load(load_path=latest_model_path, **trainer_kwargs)
                 match = re.search(r'pretrain_model_(\d+)', os.path.basename(latest_model_path))
                 if match:
                     num_timesteps_completed = int(match.group(1))
@@ -242,7 +160,7 @@ def train(config):
     if config.reward_learning_frequency >= config.total_steps or config.reward_learning_frequency == -1:
         # Trains reward model only once at the beginning (FOR HUMAN PARTICIPANTS)
         config.local_logger.truncate(target_value=num_timesteps_completed, prefix='rm')
-        preference_path = f"/home/achouliaras/crowdsourcing-platform/label-studio/data/{config.exp_group_name}"
+        preference_path = os.path.join(config.preference_dir, config.exp_group_name)
         r_model.init_encoder_from_rl_policy(model.policy)
         r_model.policy.freeze_encoders()
         r_model.learn_from_human(data_path=config.log_dir, preference_path=preference_path, curr_iter=config.curr_iter, timestep_log=num_timesteps_completed)
@@ -252,6 +170,7 @@ def train(config):
     
 @click.command()
 # Training params
+@algo_option
 @click.option('--run_id', default=0, type=int, help='Index (and seed) of the current run')
 @click.option('--group_name', type=str, help='Group name (wandb option), leave blank if not logging with wandb')
 @click.option('--exp_group_name', default='cgroup', type=str, help='Experimenal group name for organizing output videos')
@@ -279,22 +198,12 @@ def train(config):
 @click.option('--log_explored_states', default=0, type=int, help='Whether to log the number of explored states')
 @click.option('--fixed_seed', default=-1, type=int, help='Whether to use a fixed env seed (MiniGrid)')
 # Algo params
-@click.option('--n_epochs', default=4, type=int, help='Number of epochs to train policy and value nets')
-@click.option('--model_n_epochs', default=4, type=int, help='Number of epochs to train common_models')
 @click.option('--gamma', default=0.99, type=float, help='Discount factor')
-@click.option('--gae_lambda', default=0.95, type=float, help='GAE lambda')
-@click.option('--pg_coef', default=1.0, type=float, help='Coefficient of policy gradients')
-@click.option('--vf_coef', default=0.5, type=float, help='Coefficient of value function loss')
-@click.option('--ent_coef', default=0.01, type=float, help='Coefficient of policy entropy')
 @click.option('--max_grad_norm', default=0.5, type=float, help='Maximum norm of gradient')
-@click.option('--clip_range', default=0.2, type=float, help='PPO clip range of the policy network')
-@click.option('--clip_range_vf', default=-1, type=float,
-              help='PPO clip range of the value function (-1: disabled, >0: enabled)')
-@click.option('--adv_norm', default=2, type=int,
-              help='Normalized advantages by: [0] No normalization [1] Standardization per mini-batch [2] Standardization per rollout buffer [3] Standardization w.o. subtracting the mean per rollout buffer')
-@click.option('--adv_eps', default=1e-5, type=float, help='Epsilon for advantage normalization')
-@click.option('--adv_momentum', default=0.9, type=float, help='EMA smoothing factor for advantage normalization')
+@ppo_options
+@sac_options
 # Reward Model params
+@click.option('--preference_dir', default='/home/achouliaras/crowdsourcing-platform/label-studio/data', type=str, help='Directory with the human preference labels of each experimental group')
 @click.option('--reward_learning_frequency', default=int(0), type=int, help='Frequency of Reward Model updates per agent updates (0: no updates, -1: only once at the beginning, >=1: every X steps)')
 @click.option('--episode_num', default=64, type=int, help='Number of episodes to be generated for Reward Model training')
 @click.option('--tries_per_episode', default=5, type=int, help='Number of times the agent tries to solve each episode')
@@ -368,11 +277,10 @@ def train(config):
 @click.option('--env_render', default=0, type=int, help='Whether to render games in human mode')
 @click.option('--use_status_predictor', default=0, type=int, help='Whether to train status predictors for analysis (MiniGrid only)')
 def main(
-    run_id, group_name, exp_group_name, log_dir, total_steps, pretrain_percentage, features_dim, model_features_dim, learning_rate, model_learning_rate,
+    algo, run_id, group_name, exp_group_name, log_dir, total_steps, pretrain_percentage, features_dim, model_features_dim, learning_rate, model_learning_rate,
     num_processes, batch_size, n_steps, env_source, game_name, project_name, map_size, can_see_walls, fully_obs,
-    image_noise_scale, procgen_mode, procgen_num_threads, log_explored_states, fixed_seed, n_epochs, model_n_epochs,
-    gamma, gae_lambda, pg_coef, vf_coef, ent_coef, max_grad_norm, clip_range, clip_range_vf, adv_norm, adv_eps,
-    adv_momentum, reward_learning_frequency, episode_num, tries_per_episode, preference_buffer_capacity, sampling_strategy, pair_num, curr_iter, train_for,
+    image_noise_scale, procgen_mode, procgen_num_threads, log_explored_states, fixed_seed,
+    gamma, max_grad_norm, preference_dir, reward_learning_frequency, episode_num, tries_per_episode, preference_buffer_capacity, sampling_strategy, pair_num, curr_iter, train_for,
     reward_epochs, reward_batch_size, reward_learning_rate, reward_ensemble_size, reward_activation_fn,
     ext_rew_coef, ext_rew_pretrain_coef, rm_rew_coef, int_rew_coef, int_rew_source, int_rew_norm, int_rew_momentum, int_rew_eps, int_rew_clip,
     aegis_nov_exp_mem_capacity, aegis_knn_k, aegis_dst_momentum,
@@ -381,12 +289,13 @@ def main(
     policy_cnn_norm, policy_mlp_norm, policy_gru_norm, model_cnn_type, model_mlp_layers, model_cnn_norm, model_mlp_norm,
     model_gru_norm, activation_fn, cnn_activation_fn, gru_layers, optimizer, optim_eps, adam_beta1, adam_beta2,
     rmsprop_alpha, rmsprop_momentum, write_local_logs, enable_plotting, plot_interval, plot_colormap, record_video,
-    rec_interval, video_length, log_dsc_verbose, env_render, use_status_predictor
+    rec_interval, video_length, log_dsc_verbose, env_render, use_status_predictor, **algo_options
 ):
     set_random_seed(run_id, using_cuda=True)
     args = locals().items()
     config = TrainingConfig()
     for k, v in args: setattr(config, k, v)
+    set_config_options(config, algo_options)
 
     config.init_env_name(game_name, project_name)
     config.init_meta_info()

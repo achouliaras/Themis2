@@ -1,0 +1,421 @@
+import types
+
+import gymnasium as gym
+import numpy as np
+import pytest
+import torch as th
+from torch import nn
+
+from src.algo.buffers.sac_buffer import SACReplayBuffer
+from src.algo.common_models.cnns import BatchNormCnnFeaturesExtractor, CnnFeaturesExtractor, \
+    LayerNormCnnFeaturesExtractor
+from src.algo.reward_models.mlp_ensemble import MLPEnsemble
+from src.algo.sac_model import SACModel, MlpFeaturesExtractor, get_features_extractor_for_obs
+from src.algo.sac_trainer import SACTrainer
+from src.env.subproc_vec_env import CustomSubprocVecEnv
+from src.utils.enum_types import ModelType, NormType, EnvSrc
+from tests.common import FEATURES_DIM, ALL_INT_REW_SOURCES, make_policy_kwargs, make_minigrid_env
+
+
+def make_trainer(env, env_source, int_rew_source=ModelType.NoModel, **kwargs):
+    trainer_kwargs = dict(
+        policy=SACModel, env=env, run_id=0, n_steps=32, learning_starts=16, batch_size=16, buffer_size=1000,
+        policy_kwargs=make_policy_kwargs(int_rew_source, n_envs=env.num_envs), int_rew_source=int_rew_source,
+        int_rew_coef=1e-2, int_rew_norm=1, int_rew_momentum=0.9, env_source=env_source, seed=0,
+    )
+    trainer_kwargs.update(kwargs)
+    return SACTrainer(**trainer_kwargs)
+
+
+# ----------------------------------------------------------------------------------------------------
+# Replay buffer
+# ----------------------------------------------------------------------------------------------------
+
+def make_buffer(capacity=8, n_envs=2, action_space=gym.spaces.Discrete(3), **kwargs):
+    obs_space = gym.spaces.Box(0, 255, (3, 5, 5), dtype=np.uint8)
+    return SACReplayBuffer(
+        capacity, obs_space, action_space, "cpu", n_envs=n_envs,
+        dim_policy_traj=4, dim_model_traj=6, gru_layers=1, obs_dtype=np.uint8, **kwargs
+    )
+
+
+def add_steps(buffer, n_steps, true_reward=1.0, rm_reward=0.0, int_reward=0.0, dones=None, timeouts=None):
+    n_envs = buffer.n_envs
+    for step in range(n_steps):
+        buffer.add(
+            obs=np.full((n_envs, 3, 5, 5), step, dtype=np.float64),
+            new_obs=np.full((n_envs, 3, 5, 5), step + 1, dtype=np.float64),
+            last_policy_mem=th.zeros(n_envs, 1, 4),
+            next_policy_mem=th.ones(n_envs, 1, 4),
+            last_model_mem=th.zeros(n_envs, 1, 6),
+            action=np.full((n_envs, 1), step % 3),
+            true_reward=np.full(n_envs, true_reward),
+            rm_reward=np.full(n_envs, rm_reward),
+            intrinsic_reward=np.full(n_envs, int_reward) if np.isscalar(int_reward) else int_reward[step],
+            episode_start=np.zeros(n_envs),
+            episode_done=np.zeros(n_envs) if dones is None else dones,
+            timeout=np.zeros(n_envs) if timeouts is None else timeouts,
+            curr_key_status=None, curr_door_status=None, curr_target_dist=None,
+        )
+
+
+def test_buffer_capacity_split_and_wrap_around():
+    buffer = make_buffer(capacity=8, n_envs=2)
+    assert buffer.buffer_size == 4
+    add_steps(buffer, 3)
+    assert buffer.size() == 3 and not buffer.full
+    np.testing.assert_array_equal(buffer._last_positions(2), [1, 2])
+    add_steps(buffer, 3)
+    assert buffer.full and buffer.pos == 2 and buffer.size() == 4
+    # Last 3 insertions wrap around the end of the buffer
+    np.testing.assert_array_equal(buffer._last_positions(3), [3, 0, 1])
+    assert buffer.observations.dtype == np.uint8
+
+
+def test_buffer_sample_fields_and_shapes():
+    buffer = make_buffer()
+    add_steps(buffer, 4)
+    batch = buffer.sample(5)
+    assert batch.observations.shape == (5, 3, 5, 5) and batch.observations.dtype == th.float32
+    assert batch.new_observations.shape == (5, 3, 5, 5)
+    assert batch.last_policy_mems.shape == (5, 1, 4)
+    assert batch.next_policy_mems.shape == (5, 1, 4)
+    assert batch.last_model_mems.shape == (5, 1, 6)
+    assert batch.actions.shape == (5, 1)
+    for field in ["episode_starts", "episode_dones", "rewards", "dones", "true_rewards", "intrinsic_rewards"]:
+        assert getattr(batch, field).shape == (5, 1), field
+    # next observation is stored with the transition
+    th.testing.assert_close(batch.new_observations, batch.observations + 1)
+    assert batch.curr_key_status is None
+
+
+def test_buffer_timeouts_keep_bootstrapping():
+    buffer = make_buffer(capacity=2, n_envs=2)
+    add_steps(buffer, 1, dones=np.array([1.0, 1.0]), timeouts=np.array([0.0, 1.0]))
+    batch = buffer._get_samples(np.array([0, 0]), np.array([0, 1]))
+    np.testing.assert_array_equal(batch.episode_dones.flatten().numpy(), [1.0, 1.0])
+    # Truncated episodes are not treated as terminal for the TD target
+    np.testing.assert_array_equal(batch.dones.flatten().numpy(), [1.0, 0.0])
+
+    buffer.handle_timeout_termination = False
+    batch = buffer._get_samples(np.array([0, 0]), np.array([0, 1]))
+    np.testing.assert_array_equal(batch.dones.flatten().numpy(), [1.0, 1.0])
+
+
+def test_buffer_extrinsic_reward_phases():
+    buffer = make_buffer(ext_rew_coef=2.0, ext_rew_pretrain_coef=0.5)
+    add_steps(buffer, 2, true_reward=1.0)
+    buffer.pretrain
+    np.testing.assert_allclose(buffer.sample(4).rewards.numpy(), 0.5)
+    buffer.train
+    np.testing.assert_allclose(buffer.sample(4).rewards.numpy(), 2.0)
+
+
+def test_buffer_intrinsic_reward_normalization_and_decay():
+    int_rews = np.array([[1.0, 3.0], [5.0, 7.0]])
+    buffer = make_buffer(capacity=4, int_rew_coef=0.1, int_rew_norm=1, int_rew_momentum=None,
+                         ext_rew_coef=0.0, total_timesteps=100)
+    add_steps(buffer, 2, int_reward=int_rews)
+    buffer.update_reward_stats(2)
+    mean, std = int_rews.mean(), int_rews.std()
+    assert buffer.int_rew_mean == pytest.approx(mean, rel=1e-3)
+    assert buffer.int_rew_std == pytest.approx(std, rel=1e-3)
+
+    batch = buffer._get_samples(np.array([0, 1]), np.array([1, 0]))
+    expected = (np.array([3.0, 5.0]) - buffer.int_rew_mean) / (buffer.int_rew_std + buffer.int_rew_eps) * 0.1
+    np.testing.assert_allclose(batch.intrinsic_rewards.flatten().numpy(), expected, rtol=1e-5)
+    np.testing.assert_allclose(batch.rewards.flatten().numpy(), expected, rtol=1e-5)
+
+    # Decay of intrinsic rewards outside of pretraining
+    buffer.int_rew_decay = True
+    buffer.update_curr_timesteps(50)
+    assert buffer.get_curr_int_rew_coef() == pytest.approx(0.05)
+    buffer.pretrain
+    assert buffer.get_curr_int_rew_coef() == pytest.approx(0.1)
+
+
+class FakeRewardModel(nn.Module):
+    """Reward = action index + 10 * mean of the observation"""
+    def __init__(self):
+        super().__init__()
+        self.dummy = nn.Parameter(th.zeros(1))
+        self.calls = 0
+
+    def r_hat(self, obs, act, mems):
+        self.calls += 1
+        assert not self.training
+        return act.float() + 10 * obs.mean(dim=(1, 2, 3)) + self.dummy
+
+
+def test_buffer_relabel_rm_rewards():
+    buffer = make_buffer(capacity=6, n_envs=2, rm_rew_coef=1.0, rm_rew_norm=0, ext_rew_coef=1.0)
+    add_steps(buffer, 3, true_reward=100.0)
+    reward_model = FakeRewardModel().train()
+    buffer.relabel_rm_rewards(reward_model, batch_size=4)
+    assert reward_model.training  # Mode is restored
+    assert buffer.use_rm_rewards
+    expected = np.array([(step % 3) + 10 * step for step in range(3)], dtype=np.float32)
+    np.testing.assert_allclose(buffer.rm_rewards[:3], np.stack([expected, expected], axis=1))
+    assert buffer.rm_rew_mean == pytest.approx(expected.mean())
+
+    # Sampled rewards now come from the reward model instead of the environment
+    batch = buffer._get_samples(np.array([0, 1, 2]), np.array([0, 1, 0]))
+    np.testing.assert_allclose(batch.rewards.flatten().numpy(), expected)
+    np.testing.assert_allclose(batch.true_rewards.flatten().numpy(), 100.0)
+
+    # True rewards are only merged when requested
+    buffer.include_true_rewards
+    batch = buffer._get_samples(np.array([0, 1, 2]), np.array([0, 1, 0]))
+    np.testing.assert_allclose(batch.rewards.flatten().numpy(), expected + 100.0)
+
+
+# ----------------------------------------------------------------------------------------------------
+# Model
+# ----------------------------------------------------------------------------------------------------
+
+def make_model(obs_space, action_space, int_rew_source=ModelType.NoModel, norm=NormType.BatchNorm):
+    return SACModel(obs_space, action_space, lambda _: 3e-4, **make_policy_kwargs(int_rew_source, norm))
+
+
+def test_vector_observations_use_mlp_extractor():
+    obs_space = gym.spaces.Box(-1, 1, (5,), dtype=np.float32)
+    for cnn_cls, norm in [(BatchNormCnnFeaturesExtractor, NormType.BatchNorm),
+                          (LayerNormCnnFeaturesExtractor, NormType.LayerNorm),
+                          (CnnFeaturesExtractor, NormType.NoNorm)]:
+        cls, kwargs = get_features_extractor_for_obs(obs_space, cnn_cls, dict(features_dim=8, model_type=0))
+        assert cls is MlpFeaturesExtractor and kwargs["norm_type"] == norm
+    # Image observations keep the CNN extractor
+    img_space = gym.spaces.Box(0, 255, (3, 7, 7), dtype=np.uint8)
+    cls, _ = get_features_extractor_for_obs(img_space, BatchNormCnnFeaturesExtractor, dict(features_dim=8))
+    assert cls is BatchNormCnnFeaturesExtractor
+
+
+@pytest.mark.parametrize("action_space", [gym.spaces.Discrete(4), gym.spaces.Box(-2.0, 3.0, (2,), dtype=np.float32)])
+def test_model_forward(action_space):
+    obs_space = gym.spaces.Box(0, 255, (3, 7, 7), dtype=np.uint8)
+    model = make_model(obs_space, action_space).eval()
+    obs = th.randint(0, 10, (5, 3, 7, 7)).float()
+    mem = th.zeros(5, 1, FEATURES_DIM)
+    with th.no_grad():
+        actions, values, log_prob, memories = model.forward(obs, mem)
+    assert values.shape == (5, 1) and log_prob.shape == (5,) and memories.shape == (5, 1, FEATURES_DIM)
+    if isinstance(action_space, gym.spaces.Discrete):
+        assert actions.shape == (5,) and actions.dtype == th.int64
+        # Zero-initialized actor output layer: uniform policy
+        th.testing.assert_close(log_prob, th.full((5,), -np.log(4.0)))
+    else:
+        assert actions.shape == (5, 2) and actions.abs().max() <= 1.0
+        unscaled = model.unscale_action(actions.numpy())
+        assert np.all(unscaled >= -2.0) and np.all(unscaled <= 3.0)
+    with th.no_grad():
+        det_actions, _, _, _ = model.forward(obs, mem, deterministic=True)
+        det_actions_2, _, _, _ = model.forward(obs, mem, deterministic=True)
+    th.testing.assert_close(det_actions, det_actions_2)
+    # SB3's stateless predict
+    predicted, _ = model.predict(obs.numpy().astype(np.uint8), deterministic=True)
+    assert predicted.shape[0] == 5
+
+
+def test_model_target_networks():
+    obs_space = gym.spaces.Box(0, 255, (3, 7, 7), dtype=np.uint8)
+    model = make_model(obs_space, gym.spaces.Discrete(3))
+    model.train()
+    for module in model.critic_target_modules():
+        assert not module.training
+        assert all(not p.requires_grad for p in module.parameters())
+
+    # Encoder is optimized with the critics only
+    encoder_params = {id(p) for p in model.features_extractor.parameters()}
+    encoder_params |= {id(p) for rnn in model.policy_rnns for p in rnn.parameters()}
+    actor_opt_params = {id(p) for group in model.actor_optimizer.param_groups for p in group["params"]}
+    critic_opt_params = {id(p) for group in model.critic_optimizer.param_groups for p in group["params"]}
+    assert not (encoder_params & actor_opt_params)
+    assert encoder_params <= critic_opt_params
+    assert {id(p) for p in model.critic.parameters()} <= critic_opt_params
+
+    # Soft and hard updates
+    with th.no_grad():
+        for p in model.critic_parameters():
+            p.add_(1.0)
+    target_before = [p.clone() for m in model.critic_target_modules() for p in m.parameters()]
+    model.update_target_networks(tau=0.1)
+    online = model.critic_parameters()
+    target_after = [p for m in model.critic_target_modules() for p in m.parameters()]
+    for t0, t1, o in zip(target_before, target_after, online):
+        th.testing.assert_close(t1, 0.9 * t0 + 0.1 * o)
+    model.update_target_networks(tau=1.0)
+    for t, o in zip([p for m in model.critic_target_modules() for p in m.parameters()], model.critic_parameters()):
+        th.testing.assert_close(t, o)
+
+
+def test_continuous_actions_reject_action_dependent_int_rew_models():
+    obs_space = gym.spaces.Box(0, 255, (3, 7, 7), dtype=np.uint8)
+    action_space = gym.spaces.Box(-1, 1, (2,), dtype=np.float32)
+    with pytest.raises(NotImplementedError):
+        make_model(obs_space, action_space, int_rew_source=ModelType.ICM)
+    model = make_model(obs_space, action_space, int_rew_source=ModelType.RND)
+    assert model.int_rew_model is not None
+
+
+# ----------------------------------------------------------------------------------------------------
+# Trainer
+# ----------------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("int_rew_source", ALL_INT_REW_SOURCES)
+def test_learn_discrete_minigrid(minigrid_env, int_rew_source):
+    model = make_trainer(minigrid_env, EnvSrc.MiniGrid, int_rew_source, log_explored_states=1)
+    model.learn(total_timesteps=2 * 32 * 2)
+    assert model.num_timesteps == 128 and model.iteration == 2
+    # Updates start once more than `learning_starts` transitions are stored
+    assert model._n_updates == 64 - 8
+    assert model.replay_buffer.size() == 64
+    assert np.isfinite(model.get_ent_coef().item())
+    if int_rew_source != ModelType.NoModel:
+        assert np.any(model.replay_buffer.intrinsic_rewards[:64] != 0)
+
+
+def test_learn_with_subproc_vec_env():
+    # Same vec env as in `train.py` (float64 observations)
+    env = make_minigrid_env(vec_env_cls=CustomSubprocVecEnv)
+    try:
+        model = make_trainer(env, EnvSrc.MiniGrid, ModelType.DEIR)
+        model.learn(total_timesteps=64)
+        assert model._n_updates > 0
+    finally:
+        env.close()
+
+
+@pytest.mark.parametrize("int_rew_source", [ModelType.NoModel, ModelType.RND, ModelType.NovelD])
+def test_learn_continuous_pendulum(pendulum_env, int_rew_source):
+    model = make_trainer(pendulum_env, EnvSrc.ClassicControl, int_rew_source)
+    assert isinstance(model.policy.features_extractor, MlpFeaturesExtractor)
+    assert model.target_entropy == -1.0
+    model.learn(total_timesteps=2 * 32 * 2)
+    assert model._n_updates == 64 - 8
+    actions = model.replay_buffer.actions[:64]
+    assert actions.shape[-1] == 1 and np.abs(actions).max() <= 1.0
+
+
+def test_gradient_steps_and_train_freq(minigrid_env):
+    model = make_trainer(minigrid_env, EnvSrc.MiniGrid, learning_starts=0, train_freq=4, gradient_steps=-1)
+    model.learn(total_timesteps=64)
+    # 32 vec env steps, trained every 4 steps with as many gradient steps as env steps
+    assert model._n_updates == 32
+    model = make_trainer(minigrid_env, EnvSrc.MiniGrid, learning_starts=0, train_freq=4, gradient_steps=2)
+    model.learn(total_timesteps=64)
+    assert model._n_updates == 16
+
+
+def test_fixed_entropy_coefficient(minigrid_env):
+    model = make_trainer(minigrid_env, EnvSrc.MiniGrid, ent_coef=0.05)
+    model.learn(total_timesteps=64)
+    assert model.ent_coef_optimizer is None
+    assert model.get_ent_coef().item() == pytest.approx(0.05)
+
+
+@pytest.mark.parametrize("target_entropy_scale, increases", [(1.0, True), (0.0, False)])
+def test_entropy_coefficient_tuning_direction(minigrid_env, target_entropy_scale, increases):
+    # The entropy of a (near-)uniform policy is below log(n) and above 0
+    model = make_trainer(minigrid_env, EnvSrc.MiniGrid, target_entropy_scale=target_entropy_scale,
+                         ent_coef="auto_0.1", learning_starts=0)
+    model.learn(total_timesteps=64)
+    assert (model.get_ent_coef().item() > 0.1) == increases
+
+
+def test_pretrain_and_train_modes(minigrid_env):
+    model = make_trainer(minigrid_env, EnvSrc.MiniGrid, ext_rew_coef=1.0, ext_rew_pretrain_coef=0.0)
+    model.pretrain_mode()
+    assert model.replay_buffer.get_curr_ext_rew_coef() == 0.0
+    model.train_mode()
+    assert model.replay_buffer.get_curr_ext_rew_coef() == 1.0
+
+
+def test_save_and_load(minigrid_env, tmp_path):
+    model = make_trainer(minigrid_env, EnvSrc.MiniGrid, ModelType.DEIR)
+    model.learn(total_timesteps=128)
+    model.save(str(tmp_path / "sac_model"))
+    model.save_replay_buffer(str(tmp_path / "sac_buffer"))
+
+    loaded = SACTrainer.load(str(tmp_path / "sac_model"), env=minigrid_env)
+    assert loaded.run_id == 0
+    assert loaded.get_ent_coef().item() == pytest.approx(model.get_ent_coef().item())
+    assert loaded.target_entropy == pytest.approx(model.target_entropy)
+    for (name, p1), (_, p2) in zip(model.policy.state_dict().items(), loaded.policy.state_dict().items()):
+        th.testing.assert_close(p1, p2, msg=name)
+    # Optimizer states are restored
+    assert len(loaded.policy.critic_optimizer.state) == len(model.policy.critic_optimizer.state) > 0
+    assert len(loaded.ent_coef_optimizer.state) > 0
+
+    obs = th.as_tensor(np.random.randint(0, 10, (4, 3, 7, 7)), dtype=th.float32, device=model.device)
+    mem = th.zeros(4, 1, FEATURES_DIM, device=model.device)
+    model.policy.eval(); loaded.policy.eval()
+    with th.no_grad():
+        a1, v1, _, _ = model.policy.forward(obs, mem, deterministic=True)
+        a2, v2, _, _ = loaded.policy.forward(obs, mem, deterministic=True)
+    th.testing.assert_close(a1, a2)
+    th.testing.assert_close(v1, v2)
+
+    # Resume training with the saved replay buffer
+    loaded.load_replay_buffer(str(tmp_path / "sac_buffer"))
+    assert loaded.replay_buffer.size() == model.replay_buffer.size()
+    n_updates = loaded._n_updates
+    loaded.learn(total_timesteps=64, num_timesteps_completed=loaded.num_timesteps)
+    assert loaded._n_updates > n_updates
+
+
+def test_learn_with_reward_model(minigrid_env):
+    model = make_trainer(minigrid_env, EnvSrc.MiniGrid, rm_rew_coef=1.0, rm_rew_norm=1, rm_rew_momentum=0.9)
+    model.learn(total_timesteps=64)
+    assert not model.replay_buffer.use_rm_rewards
+
+    ensemble = MLPEnsemble(
+        model.observation_space, model.action_space,
+        optimizer_kwargs=dict(eps=1e-5),
+        model_cnn_features_extractor_class=BatchNormCnnFeaturesExtractor,
+        model_cnn_features_extractor_kwargs=dict(features_dim=FEATURES_DIM, activation_fn=nn.ReLU, model_type=0),
+        model_features_dim=FEATURES_DIM, model_latents_dim=32, use_model_rnn=1, ensemble_size=2,
+    ).to(model.device)
+    ensemble.init_encoder_from_rl_policy(model.policy)
+    reward_model = types.SimpleNamespace(policy=ensemble)
+
+    relabel_calls = []
+    original_relabel = model.replay_buffer.relabel_rm_rewards
+    model.replay_buffer.relabel_rm_rewards = lambda *a, **k: relabel_calls.append(1) or original_relabel(*a, **k)
+
+    model.learn(total_timesteps=64, init=False, reset_num_timesteps=False, reward_model=reward_model)
+    assert model.replay_buffer.use_rm_rewards and len(relabel_calls) == 1
+    n_stored = model.replay_buffer.size()
+    rm_rewards = model.replay_buffer.rm_rewards[:n_stored]
+    # All transitions, including those collected before the reward model existed, carry RM rewards
+    assert np.all((rm_rewards > 0) & (rm_rewards < 1))  # r_hat is squashed by a sigmoid
+
+    # Unchanged reward model: no relabelling
+    model.learn(total_timesteps=64, init=False, reset_num_timesteps=False, reward_model=reward_model)
+    assert len(relabel_calls) == 1
+    # Updated reward model: relabelling
+    with th.no_grad():
+        next(ensemble.parameters()).add_(0.1)
+    model.learn(total_timesteps=64, init=False, reset_num_timesteps=False, reward_model=reward_model)
+    assert len(relabel_calls) == 2
+
+
+@pytest.mark.parametrize("backup_entropy", [True, False])
+def test_backup_entropy(minigrid_env, backup_entropy):
+    model = make_trainer(minigrid_env, EnvSrc.MiniGrid, backup_entropy=backup_entropy, ent_coef=0.5)
+    ent_coefs = []
+    original = model.compute_target_q_values
+    model.compute_target_q_values = lambda data, ent_coef: ent_coefs.append(ent_coef.item()) or original(data, ent_coef)
+    model.learn(total_timesteps=64)
+    assert len(ent_coefs) == model._n_updates > 0
+    assert set(ent_coefs) == ({0.5} if backup_entropy else {0.0})
+
+    # Without entropy backup, the discrete target is r + gamma * (1 - d) * E_pi[min Q_target(s', .)]
+    data = model.replay_buffer.sample(8)
+    with th.no_grad():
+        target = model.compute_target_q_values(data, th.zeros(1, device=model.device))
+        next_features, _ = model.policy.extract_features(data.new_observations, data.next_policy_mems)
+        next_target_features, _ = model.policy.extract_features(data.new_observations, data.next_policy_mems, target=True)
+        probs, _ = model.policy.action_probs(next_features)
+        q1, q2 = model.policy.q_values(next_target_features, target=True)
+        expected = data.rewards + (1 - data.dones) * model.gamma * (probs * th.min(q1, q2)).sum(-1, keepdim=True)
+    th.testing.assert_close(target, expected)

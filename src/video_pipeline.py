@@ -17,6 +17,7 @@ import logging
 logging.getLogger("imageio").setLevel(logging.ERROR)
 os.environ["IMAGEIO_FFMPEG_EXE_LOG_LEVEL"] = "error"
 from src.algo.reward_models.sampling_strategies import UniformSampling, BordaCopelandSampling, SwissInfoGainSampling, TrueSkillSampling, CustomSampling
+from src.algo.algo_utils import algo_option
 from src.utils.configs import TrainingConfig
 from src.utils.enum_types import SamplingStrategy, VideoProcessingMode
 from src.utils.notifications import notify_new_round, notify_iteration_done, notify_new_iteration_started
@@ -354,6 +355,7 @@ class VideoFramework:
 
 @click.command()
 # Experiment params
+@algo_option
 @click.option('--run_id', default=0, type=int, help='Index (and seed) of the current run')
 @click.option('--group_name', type=str, help='Group name (wandb option), leave blank if not logging with wandb')
 @click.option('--log_dir', default='./logs', type=str, help='Directory for saving training logs')
@@ -381,7 +383,7 @@ class VideoFramework:
 @click.option('--traj_overwrite', default=True, type=bool, help='Whether the generated trajectory pairs should replace existing ones in the output directory (if 0, trajectories will be saved alongside existing ones, possibly overwriting ones with the same name)')
 @click.option('--record_video', default=0, type=int, help='Whether the environment should be wrapped in a video recorder (don\'t use for human feedback setting)')
 @click.option('--env_render', default=0, type=int, help='Whether to render games in human mode')
-def main(run_id, group_name, log_dir, notifications, env_source, game_name, project_name, fixed_seed, pair_num, curr_iter, int_rew_source, 
+def main(algo, run_id, group_name, log_dir, notifications, env_source, game_name, project_name, fixed_seed, pair_num, curr_iter, int_rew_source, 
          write_local_logs, exp_group_name, sampling_strategy, video_processing_mode, num_processes, add_xai_videos, traj_overwrite, record_video, env_render):
     
     set_random_seed(run_id, using_cuda=False)

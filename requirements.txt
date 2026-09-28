@@ -1,0 +1,3 @@
+# Additional dependencies for xplain_rm/semantic_ablation (the rest of the xdrl env is not captured here).
+pyarrow==25.0.1
+pytest==9.1.1

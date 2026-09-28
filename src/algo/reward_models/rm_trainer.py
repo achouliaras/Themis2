@@ -684,6 +684,7 @@ class RewardModelTrainer(BaseAlgorithm):
     def learn(self,
         episode_num: int,
         pair_num: int,
+        timestep_log: int = 0,
         callback: MaybeCallback = None,
         log_interval: int = 1,
         tb_log_name: str = "CustomOnPolicyAlgorithm",
@@ -694,6 +695,7 @@ class RewardModelTrainer(BaseAlgorithm):
         return self.learn_from_synthetic(
             episode_num=episode_num,
             pair_num=pair_num,
+            timestep_log=timestep_log,
             callback=callback,
             log_interval=log_interval,
             tb_log_name=tb_log_name,
@@ -705,6 +707,7 @@ class RewardModelTrainer(BaseAlgorithm):
     def learn_from_synthetic(self,
         episode_num: int,
         pair_num: int,
+        timestep_log: int = 0,
         callback: MaybeCallback = None,
         log_interval: int = 1,
         tb_log_name: str = "CustomOnPolicyAlgorithm",
@@ -788,7 +791,7 @@ class RewardModelTrainer(BaseAlgorithm):
         
         # Train the reward model
         train_start_time = time.time()
-        epochs_completed, best_val_loss = self.train()
+        epochs_completed, best_val_loss = self.train(timestep_log=timestep_log)
         train_end_time = time.time()
         
         # Print to the console
@@ -814,20 +817,28 @@ class RewardModelTrainer(BaseAlgorithm):
         preferences_input_path = os.path.join(preference_path, "labels/preferences_raw.csv")
 
         # Load Episode data from data_input_path
-        # Matches 'traj', then your run_id, then captures 3 digits, then '.npz'
+        # Trajectories are named 'traj{run_id:02}_{episode:02}_{trial:02}.npz' (e.g. traj00_03_01.npz),
+        # or 'traj{run_id:02}{index:03}.npz' (e.g. traj00012.npz) with the older naming scheme
         # run_id = self.run_id
         run_id = 0
-        pattern = re.compile(rf"^traj{run_id:02}(\d{{3}})\.npz$")
+        name_patterns = [
+            re.compile(rf"^traj{run_id:02}_\d{{2}}_\d{{2}}$"),
+            re.compile(rf"^traj{run_id:02}\d{{3}}$"),
+        ]
+        traj_names = []
+        for pattern in name_patterns:
+            traj_names = sorted(f.removesuffix(".npz") for f in os.listdir(data_input_path)
+                                if f.endswith(".npz") and pattern.match(f.removesuffix(".npz")))
+            if traj_names:
+                break
+        if not traj_names:
+            raise FileNotFoundError(f"No trajectory data of run {run_id} found in {data_input_path}")
+        episode_num = len(traj_names)
+        # Episodes are indexed in the preference buffer in the order they are added
+        traj_indices = {name: idx for idx, name in enumerate(traj_names)}
 
-        # pattern = re.compile(rf"^traj{run_id:02}_(\d{{2}})_(\d{{2}})\.npz$")
-        
-        # Extract all matching IDs into a set
-        matched_files = sorted([f for f in os.listdir(data_input_path) if pattern.match(f)])
-        existing_files = np.array(matched_files)
-        episode_num = len(existing_files)
-        
-        for file_path in existing_files:
-            with np.load(os.path.join(data_input_path, file_path)) as loaded:
+        for traj_name in traj_names:
+            with np.load(os.path.join(data_input_path, f"{traj_name}.npz")) as loaded:
                 data_dict = {key: loaded[key] for key in loaded.files}
             self.preference_buffer.add_traj(
                 traj_obs=data_dict['last_obs'],
@@ -839,14 +850,25 @@ class RewardModelTrainer(BaseAlgorithm):
                 traj_episode_dones=data_dict['dones'],
             )
         self.preference_buffer.separate_episodes()
+        n_separated = len(self.preference_buffer.episode_index)
+        if n_separated != episode_num:
+            raise ValueError(f"Expected one episode per trajectory file ({episode_num}), but found {n_separated} episodes in {data_input_path}")
         self.val_buffer = copy.deepcopy(self.preference_buffer)
 
         # Load preference data from preferences_input_path
-        preference_data = pd.read_csv(preferences_input_path, usecols=['filename', 'label']) 
-        names_series = preference_data['filename'].str.replace('.mp4', '', regex=False).str.split('_')
-        preference_data['left_traj_id'] = names_series.str[0].str.extract(rf"^traj{run_id:02}(\d{{3}})").astype(int)
-        preference_data['right_traj_id'] = names_series.str[1].str.extract(rf"^traj{run_id:02}(\d{{3}})").astype(int)
-        pair_indices = preference_data[['left_traj_id', 'right_traj_id']].to_numpy()
+        # Pairs are named '{left}__{right}.mp4' (or '{left}_{right}.mp4' with the older naming scheme)
+        preference_data = pd.read_csv(preferences_input_path, usecols=['filename', 'label'])
+        pair_names = preference_data['filename'].str.replace('.mp4', '', regex=False)
+        pair_names = pair_names.apply(lambda name: name.split('__') if '__' in name else name.split('_'))
+        preference_data['left_traj_id'] = pair_names.str[0].map(traj_indices)
+        preference_data['right_traj_id'] = pair_names.str[1].map(traj_indices)
+        is_known_pair = preference_data[['left_traj_id', 'right_traj_id']].notna().all(axis=1) & (pair_names.str.len() == 2)
+        if not is_known_pair.any():
+            raise ValueError(f"None of the labelled pairs in {preferences_input_path} refer to trajectories in {data_input_path}")
+        if not is_known_pair.all():
+            print(f"Warning: skipping {(~is_known_pair).sum()} labelled pairs with trajectories missing from {data_input_path}")
+            preference_data = preference_data[is_known_pair].reset_index(drop=True)
+        pair_indices = preference_data[['left_traj_id', 'right_traj_id']].to_numpy(dtype=int)
         label_mapping = {
             'Left': 0.0,
             'Right': 1.0,
@@ -1036,7 +1058,14 @@ class RewardModelTrainer(BaseAlgorithm):
             "_last_model_mems",
 
         ])
-        super(RewardModelTrainer, self).save(path, include=include_list, exclude=exclude)
+        # Only the reward model is needed to restore/deploy it: the preference and validation buffers are
+        # not saved (they can take tens of GBs, and are rebuilt empty by `_setup_model` when loading)
+        exclude_list = list(exclude) if exclude is not None else []
+        exclude_list.extend([
+            "preference_buffer",
+            "val_buffer",
+        ])
+        super(RewardModelTrainer, self).save(path, include=include_list, exclude=exclude_list)
 
     @classmethod
     def load(cls, load_path: str, env=None, device="auto", custom_objects=None, **kwargs):

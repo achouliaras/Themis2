@@ -1,0 +1,268 @@
+"""
+Helpers shared by the entry-point scripts (train.py, train_rm.py,
+generate_trajectories.py, video_pipeline.py) to build and switch between
+the supported RL algorithms (PPO and SAC).
+"""
+import os
+import click
+
+from src.algo.ppo_model import PPOModel
+from src.algo.ppo_trainer import PPOTrainer
+from src.algo.sac_model import SACModel
+from src.algo.sac_trainer import SACTrainer
+
+ALGOS = {
+    'ppo': (PPOModel, PPOTrainer),
+    'sac': (SACModel, SACTrainer),
+}
+
+# Reward settings that only some scripts define. They are passed to the trainers only when defined,
+# so that the trainer defaults (or the values saved in a loaded checkpoint) apply otherwise.
+OPTIONAL_TRAINER_KWARGS = ['rm_rew_coef', 'rm_rew_norm', 'rm_rew_momentum', 'merge_rm_true_rew', 'int_rew_decay']
+
+
+def get_algo_name(config) -> str:
+    algo = getattr(config, 'algo', 'ppo').strip().lower()
+    if algo not in ALGOS:
+        raise ValueError(f"Unknown algorithm '{algo}'. Choose one of {list(ALGOS)}.")
+    return algo
+
+
+def get_algo_classes(algo: str):
+    """Returns the (policy class, trainer class) of an algorithm."""
+    algo = algo.strip().lower()
+    if algo not in ALGOS:
+        raise ValueError(f"Unknown algorithm '{algo}'. Choose one of {list(ALGOS)}.")
+    return ALGOS[algo]
+
+
+def get_trainer_class(policy_class):
+    """Returns the trainer class matching a policy class (e.g. the one saved in `trainer_kwargs.pkl`)."""
+    for algo_policy_class, trainer_class in ALGOS.values():
+        if policy_class is algo_policy_class:
+            return trainer_class
+    raise ValueError(f"No trainer registered for the policy class {policy_class}.")
+
+
+def _add_options(func, options):
+    for option in reversed(options):
+        func = option(func)
+    return func
+
+
+def algo_option(func):
+    """Click option selecting the RL algorithm."""
+    return click.option('--algo', default='ppo', type=click.Choice(list(ALGOS), case_sensitive=False),
+                        help='RL algorithm')(func)
+
+
+def ppo_options(func):
+    """Click options of PPO-specific hyperparameters (ignored when running SAC)."""
+    return _add_options(func, [
+        click.option('--n_epochs', default=4, type=int, help='[PPO] Number of epochs to train policy and value nets'),
+        click.option('--model_n_epochs', default=4, type=int, help='[PPO] Number of epochs to train common_models'),
+        click.option('--gae_lambda', default=0.95, type=float, help='[PPO] GAE lambda'),
+        click.option('--pg_coef', default=1.0, type=float, help='[PPO] Coefficient of policy gradients'),
+        click.option('--vf_coef', default=0.5, type=float, help='[PPO] Coefficient of value function loss'),
+        click.option('--ent_coef', default=0.01, type=float, help='[PPO] Coefficient of policy entropy'),
+        click.option('--clip_range', default=0.2, type=float, help='[PPO] Clip range of the policy network'),
+        click.option('--clip_range_vf', default=-1, type=float,
+                     help='[PPO] Clip range of the value function (-1: disabled, >0: enabled)'),
+        click.option('--adv_norm', default=2, type=int,
+                     help='[PPO] Normalized advantages by: [0] No normalization [1] Standardization per mini-batch [2] Standardization per rollout buffer [3] Standardization w.o. subtracting the mean per rollout buffer'),
+        click.option('--adv_eps', default=1e-5, type=float, help='[PPO] Epsilon for advantage normalization'),
+        click.option('--adv_momentum', default=0.9, type=float, help='[PPO] EMA smoothing factor for advantage normalization'),
+    ])
+
+
+def sac_options(func):
+    """Click options of SAC-specific hyperparameters (ignored when running PPO)."""
+    return _add_options(func, [
+        click.option('--buffer_size', default=100_000, type=int, help='[SAC] Total capacity of the replay buffer (transitions)'),
+        click.option('--learning_starts', default=1_000, type=int, help='[SAC] Number of transitions to collect before training starts (random actions until then)'),
+        click.option('--train_freq', default=1, type=int, help='[SAC] Update the model every X steps (per env)'),
+        click.option('--gradient_steps', default=1, type=int, help='[SAC] Gradient steps per update (-1: as many as env steps collected)'),
+        click.option('--tau', default=0.005, type=float, help='[SAC] Soft update coefficient of the target networks'),
+        click.option('--target_update_interval', default=1, type=int, help='[SAC] Update the target networks every X gradient steps'),
+        click.option('--sac_ent_coef', default='auto', type=str, help="[SAC] Entropy coefficient: 'auto', 'auto_<init value>' or a fixed float"),
+        click.option('--target_entropy_scale', default=0.3, type=float, help='[SAC] Target entropy as a fraction of log(n_actions) (discrete actions)'),
+        click.option('--backup_entropy', default=True, type=bool, help='[SAC] Whether to include the entropy bonus in the TD targets (disable for sparse terminal rewards)'),
+        click.option('--sac_max_grad_norm', default=-1.0, type=float, help='[SAC] Maximum norm of gradients of the actor and critics (-1: disabled)'),
+        click.option('--save_replay_buffer', default=1, type=int, help='[SAC] Whether to save/load the latest replay buffer with the model checkpoints'),
+    ])
+
+
+def set_config_options(config, options: dict) -> None:
+    """Stores the options added by `ppo_options`/`sac_options` in the config."""
+    for key, value in options.items():
+        setattr(config, key, value)
+
+
+def get_policy_kwargs(
+    config,
+    activation_fn,
+    optimizer_class,
+    optimizer_kwargs,
+    features_extractor_class,
+    features_extractor_kwargs,
+    model_cnn_features_extractor_class,
+    model_cnn_features_extractor_kwargs,
+) -> dict:
+    """Policy arguments, shared by `PPOModel` and `SACModel`."""
+    return dict(
+        run_id=config.run_id,
+        n_envs=config.num_processes,
+        activation_fn=activation_fn,
+        learning_rate=config.learning_rate,
+        model_learning_rate=config.model_learning_rate,
+        features_extractor_class=features_extractor_class,
+        features_extractor_kwargs=features_extractor_kwargs,
+        model_cnn_features_extractor_class=model_cnn_features_extractor_class,
+        model_cnn_features_extractor_kwargs=model_cnn_features_extractor_kwargs,
+        optimizer_class=optimizer_class,
+        optimizer_kwargs=optimizer_kwargs,
+        max_grad_norm=config.max_grad_norm,
+        model_features_dim=config.model_features_dim,
+        latents_dim=config.latents_dim,
+        model_latents_dim=config.model_latents_dim,
+        policy_mlp_norm=config.policy_mlp_norm,
+        model_mlp_norm=config.model_mlp_norm,
+        model_cnn_norm=config.model_cnn_norm,
+        model_mlp_layers=config.model_mlp_layers,
+        use_status_predictor=config.use_status_predictor,
+        gru_layers=config.gru_layers,
+        policy_mlp_layers=config.policy_mlp_layers,
+        policy_gru_norm=config.policy_gru_norm,
+        use_model_rnn=config.use_model_rnn,
+        model_gru_norm=config.model_gru_norm,
+        total_timesteps=config.total_steps,
+        n_steps=config.n_steps,
+        int_rew_source=config.int_rew_source,
+        icm_forward_loss_coef=config.icm_forward_loss_coef,
+        ngu_knn_k=config.ngu_knn_k,
+        ngu_dst_momentum=config.ngu_dst_momentum,
+        ngu_use_rnd=config.ngu_use_rnd,
+        rnd_err_norm=config.rnd_err_norm,
+        rnd_err_momentum=config.rnd_err_momentum,
+        rnd_use_policy_emb=config.rnd_use_policy_emb,
+        dsc_obs_queue_len=config.dsc_obs_queue_len,
+        log_dsc_verbose=config.log_dsc_verbose,
+        aegis_nov_exp_mem_capacity=config.aegis_nov_exp_mem_capacity,
+        aegis_knn_k=config.aegis_knn_k,
+        # NOTE: kept as in the original scripts, although `config.aegis_dst_momentum` was probably intended
+        aegis_dst_momentum=config.aegis_knn_k,
+    )
+
+
+def _get_common_trainer_kwargs(config, policy_kwargs, env) -> dict:
+    trainer_kwargs = dict(
+        env=env,
+        seed=config.run_id,
+        run_id=config.run_id,
+        can_see_walls=config.can_see_walls,
+        image_noise_scale=config.image_noise_scale,
+        total_timesteps=config.total_steps,
+        n_steps=config.n_steps,
+        learning_rate=config.learning_rate,
+        model_learning_rate=config.model_learning_rate,
+        gamma=config.gamma,
+        batch_size=config.batch_size,
+        ext_rew_coef=config.ext_rew_coef,
+        ext_rew_pretrain_coef=config.ext_rew_pretrain_coef,
+        int_rew_source=config.int_rew_source,
+        int_rew_coef=config.int_rew_coef,
+        int_rew_norm=config.int_rew_norm,
+        int_rew_momentum=config.int_rew_momentum,
+        int_rew_eps=config.int_rew_eps,
+        int_rew_clip=config.int_rew_clip,
+        policy_kwargs=policy_kwargs,
+        env_source=config.env_source,
+        env_render=config.env_render,
+        fixed_seed=config.fixed_seed,
+        use_wandb=config.use_wandb,
+        local_logger=config.local_logger,
+        enable_plotting=config.enable_plotting,
+        plot_interval=config.plot_interval,
+        plot_colormap=config.plot_colormap,
+        log_explored_states=config.log_explored_states,
+        verbose=0,
+    )
+    trainer_kwargs.update({key: getattr(config, key) for key in OPTIONAL_TRAINER_KWARGS if hasattr(config, key)})
+    return trainer_kwargs
+
+
+def get_ppo_trainer_kwargs(config, policy_kwargs, env, **overrides) -> dict:
+    trainer_kwargs = _get_common_trainer_kwargs(config, policy_kwargs, env)
+    trainer_kwargs.update(dict(
+        policy=PPOModel,
+        n_epochs=config.n_epochs,
+        model_n_epochs=config.model_n_epochs,
+        gae_lambda=config.gae_lambda,
+        ent_coef=config.ent_coef,
+        pg_coef=config.pg_coef,
+        vf_coef=config.vf_coef,
+        max_grad_norm=config.max_grad_norm,
+        adv_momentum=config.adv_momentum,
+        adv_norm=config.adv_norm,
+        adv_eps=config.adv_eps,
+        clip_range=config.clip_range,
+        clip_range_vf=config.clip_range_vf,
+    ))
+    trainer_kwargs.update(overrides)
+    return trainer_kwargs
+
+
+def get_sac_trainer_kwargs(config, policy_kwargs, env, **overrides) -> dict:
+    sac_ent_coef = getattr(config, 'sac_ent_coef', 'auto')
+    if not str(sac_ent_coef).startswith('auto'):
+        sac_ent_coef = float(sac_ent_coef)
+    sac_max_grad_norm = getattr(config, 'sac_max_grad_norm', -1.0)
+    trainer_kwargs = _get_common_trainer_kwargs(config, policy_kwargs, env)
+    trainer_kwargs.update(dict(
+        policy=SACModel,
+        buffer_size=getattr(config, 'buffer_size', 100_000),
+        learning_starts=getattr(config, 'learning_starts', 1_000),
+        train_freq=getattr(config, 'train_freq', 1),
+        gradient_steps=getattr(config, 'gradient_steps', 1),
+        tau=getattr(config, 'tau', 0.005),
+        target_update_interval=getattr(config, 'target_update_interval', 1),
+        ent_coef=sac_ent_coef,
+        target_entropy_scale=getattr(config, 'target_entropy_scale', 0.3),
+        backup_entropy=getattr(config, 'backup_entropy', True),
+        max_grad_norm=sac_max_grad_norm if sac_max_grad_norm > 0 else None,
+    ))
+    trainer_kwargs.update(overrides)
+    return trainer_kwargs
+
+
+def get_trainer_kwargs(config, policy_kwargs, env, **overrides) -> dict:
+    """Trainer arguments of the algorithm selected by `config.algo`."""
+    if get_algo_name(config) == 'sac':
+        return get_sac_trainer_kwargs(config, policy_kwargs, env, **overrides)
+    return get_ppo_trainer_kwargs(config, policy_kwargs, env, **overrides)
+
+
+def get_replay_buffer_path(config) -> str:
+    """Latest SAC replay buffer, saved next to the model checkpoints."""
+    return os.path.join(config.log_dir, 'replay_buffer.pkl')
+
+
+def save_checkpoint(model, path: str, config) -> None:
+    """Saves the model, and the replay buffer for off-policy algorithms."""
+    model.save(path=path)
+    if isinstance(model, SACTrainer) and getattr(config, 'save_replay_buffer', 1):
+        model.save_replay_buffer(get_replay_buffer_path(config))
+        print(f"Replay buffer saved to {get_replay_buffer_path(config)}")
+
+
+def load_replay_buffer_if_available(model, config) -> None:
+    if isinstance(model, SACTrainer) and getattr(config, 'save_replay_buffer', 1):
+        buffer_path = get_replay_buffer_path(config)
+        if not os.path.exists(buffer_path):
+            print(f"No replay buffer found at {buffer_path}. Starting with an empty replay buffer.")
+            return
+        try:
+            model.load_replay_buffer(buffer_path)
+            print(f"Replay buffer loaded from {buffer_path} ({model.replay_buffer.size() * model.n_envs} transitions)")
+        except AssertionError as e:
+            print(f"Replay buffer not loaded ({e}). Starting with an empty replay buffer.")

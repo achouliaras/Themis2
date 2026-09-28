@@ -10,9 +10,9 @@ from captum.attr import (
     LayerGradCam, NoiseTunnel, LayerAttribution, LRP
 )
 
-class NetworkWrapper(nn.Module):
+class PPONetworkWrapper(nn.Module):
     def __init__(self, sb3_model, explain_model='value'):
-        super(NetworkWrapper, self).__init__()
+        super(PPONetworkWrapper, self).__init__()
         # Store the SB3 model as a submodule so Captum can find its layers
         self.sb3_model = sb3_model
         self.explain_model = explain_model
@@ -30,7 +30,28 @@ class NetworkWrapper(nn.Module):
             return log_probs
         else:
             raise ValueError(f"Unsupported explanation model: {self.explain_model}")
-    
+
+class SACNetworkWrapper(PPONetworkWrapper):
+    """`PPONetworkWrapper` counterpart for SAC policies (same inputs and outputs)."""
+    def forward(self, obs_in, policy_mems_in, actions_in=None):
+        policy = self.sb3_model.policy
+        features, _ = policy.extract_features(obs_in, policy_mems_in)
+        if self.explain_model == 'value':
+            # Expected Q-value of the current state under the (deterministic, if continuous) policy
+            if policy.is_discrete:
+                probs, _ = policy.action_probs(features)
+                return (probs * policy.min_q_values(features)).sum(dim=-1)
+            mean_actions, _ = policy.actor(features)
+            return policy.min_q_values(features, th.tanh(mean_actions)).squeeze(-1)
+        elif self.explain_model == 'policy':
+            if policy.is_discrete:
+                _, log_probs = policy.action_probs(features)
+                return log_probs.gather(1, actions_in.long().view(-1, 1)).squeeze(-1)
+            mean_actions, log_std = policy.actor(features)
+            return policy.action_dist.proba_distribution(mean_actions, log_std).log_prob(actions_in.float())
+        else:
+            raise ValueError(f"Unsupported explanation model: {self.explain_model}")
+         
 def fetch_captum_explainer(enum_method, wrapper, model=None, kwargs=None):
     kwargs = kwargs or {}
     if enum_method == XplainMethod.Saliency:
