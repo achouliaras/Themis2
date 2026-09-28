@@ -277,9 +277,9 @@ class PPORollout(BaseAlgorithm):
                 self.global_has_keys[env_id] = int(isinstance(agent_carryings[env_id], Key))
 
                 # Door, Key, Goal positions
-                for env_id, grid in enumerate(env_grids[env_id].grid):
-                    col = env_id % self.width
-                    row = env_id // self.width
+                for cell_idx, grid in enumerate(env_grids[env_id].grid):
+                    col = cell_idx % self.width
+                    row = cell_idx // self.width
                     if isinstance(grid, Door):
                         self.curr_door_pos[env_id] = np.array((col, row))
                         self.global_open_doors[env_id] = int(grid.is_open)
