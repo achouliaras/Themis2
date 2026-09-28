@@ -1059,11 +1059,13 @@ class RewardModelTrainer(BaseAlgorithm):
 
         ])
         # Only the reward model is needed to restore/deploy it: the preference and validation buffers are
-        # not saved (they can take tens of GBs, and are rebuilt empty by `_setup_model` when loading)
+        # not saved (they can take tens of GBs, and are rebuilt empty by `_setup_model` when loading), and
+        # neither is the RL policy (saved in its own checkpoint, and passed to `load` when needed)
         exclude_list = list(exclude) if exclude is not None else []
         exclude_list.extend([
             "preference_buffer",
             "val_buffer",
+            "rl_policy",
         ])
         super(RewardModelTrainer, self).save(path, include=include_list, exclude=exclude_list)
 
@@ -1073,6 +1075,10 @@ class RewardModelTrainer(BaseAlgorithm):
         # the memories you just saved! Only use custom_objects if you are changing 
         # self.n_envs between pretraining and training and need to reshape the arrays.
         
+        # The RL policy is not saved with the reward model (see `save`)
+        if kwargs.get("rl_policy") is None:
+            raise ValueError("`rl_policy` must be passed to RewardModelTrainer.load (e.g. the policy of the loaded RL agent)")
+
         # We let SB3's BaseAlgorithm load everything automatically
         model = super().load(
             path = load_path, 

@@ -154,9 +154,10 @@ def train(config):
             local_logger=config.local_logger,
             sampling_strategy = config.sampling_strategy,
         )
+        # The env cannot be pickled, and the RL policy is saved in its own checkpoints
         kwargs_to_save = r_model_kwargs.copy()
-        if "env" in kwargs_to_save:
-            del kwargs_to_save["env"]
+        for key in ["env", "rl_policy"]:
+            kwargs_to_save.pop(key, None)
         with open(f"{config.log_dir}/r_model_kwargs.pkl", "wb") as file:
             pickle.dump(kwargs_to_save, file)
             print("r_model_kwargs saved to r_model_kwargs.pkl")

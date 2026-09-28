@@ -328,7 +328,13 @@ def test_reward_model_save_excludes_buffers(reward_trainer, tmp_path):
     with zipfile.ZipFile(tmp_path / "reward_model.zip") as archive:
         saved_attributes = json.loads(archive.read("data"))
     assert "preference_buffer" not in saved_attributes and "val_buffer" not in saved_attributes
+    assert "rl_policy" not in saved_attributes
+    assert (tmp_path / "reward_model.zip").stat().st_size < 5e6
     assert "reward_epochs" in saved_attributes
+
+    # The RL policy must be provided when loading
+    with pytest.raises(ValueError, match="rl_policy"):
+        RewardModelTrainer.load(str(tmp_path / "reward_model"), env=reward_trainer.env)
 
     # The reward model parameters are restored
     loaded = RewardModelTrainer.load(str(tmp_path / "reward_model"), env=reward_trainer.env,
