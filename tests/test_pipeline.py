@@ -254,17 +254,18 @@ def episode_lengths(trainer):
 def test_load_preference_data_new_naming(reward_trainer, tmp_path):
     # Distinct lengths identify each trajectory in the preference buffer
     trajectories = [("traj00_00_00", 3), ("traj00_00_01", 4), ("traj00_01_00", 5), ("traj00_01_01", 6)]
-    write_trajectories(tmp_path, trajectories + [("traj01_00_00", 7)])  # Other runs are ignored
+    write_trajectories(tmp_path, trajectories + [("traj01_00_00", 7)])  # Trajectories of every run are loaded
     write_labels(tmp_path, [
         ("traj00_00_00__traj00_01_01.mp4", "Right", 0, 0),
         ("traj00_00_01__traj00_01_00.mp4", "Left", 0, 0),
         ("traj00_01_00__traj00_00_00.mp4", "Equal", 0, 0),
         ("traj00_00_01__traj00_00_00.mp4", "Skip", 0, 0),
+        ("traj01_00_00__traj00_00_01.mp4", "Left", 0, 0),
     ])
     pairs, episode_num, pair_num = load_pairs(reward_trainer, tmp_path, tmp_path)
-    assert episode_num == 4 and pair_num == 4
-    assert episode_lengths(reward_trainer) == [3, 4, 5, 6]
-    assert pairs == {(0, 3): 1.0, (1, 2): 0.0, (2, 0): 0.5, (1, 0): -1.0}
+    assert episode_num == 5 and pair_num == 5
+    assert episode_lengths(reward_trainer) == [3, 4, 5, 6, 7]
+    assert pairs == {(0, 3): 1.0, (1, 2): 0.0, (2, 0): 0.5, (1, 0): -1.0, (4, 1): 0.0}
 
 
 def test_load_preference_data_old_naming(reward_trainer, tmp_path):

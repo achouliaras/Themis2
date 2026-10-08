@@ -1,3 +1,4 @@
+import functools
 import os
 import time
 import numpy as np
@@ -9,12 +10,15 @@ from minigrid.wrappers import ImgObsWrapper, FullyObsWrapper, ReseedWrapper
 # from procgen import ProcgenEnv
 from stable_baselines3.common.callbacks import CallbackList
 from stable_baselines3.common.env_util import make_vec_env
-from stable_baselines3.common.vec_env import VecMonitor, DummyVecEnv, VecTransposeImage
+from stable_baselines3.common.preprocessing import is_image_space, is_image_space_channels_first
+from stable_baselines3.common.vec_env import VecMonitor, DummyVecEnv, VecTransposeImage, VecFrameStack
 from stable_baselines3.common.vec_env.vec_video_recorder import VecVideoRecorder
 from datetime import datetime
 
 from src.algo.common_models.cnns import BatchNormCnnFeaturesExtractor, LayerNormCnnFeaturesExtractor, \
     CnnFeaturesExtractor
+from src.env.atari_envs import ATARI_FRAME_STACK, make_ale_env, wrap_atari_env
+from src.env.box2d_envs import make_box2d_env
 from src.env.subproc_vec_env import CustomSubprocVecEnv
 from src.utils.enum_types import EnvSrc, NormType, ModelType
 from wandb.integration.sb3 import WandbCallback
@@ -54,7 +58,10 @@ class TrainingConfig():
         if self.env_source == EnvSrc.Box2D and not game_name.endswith('-v3'):
             env_name = f'{game_name}-v3'
         self.env_name = env_name
-        self.project_name = env_name if project_name is None else project_name
+        # Env ids may contain '/' (e.g. 'ALE/Pong-v5'), which is not allowed in wandb project names
+        # and would nest the log directories
+        self.env_log_name = env_name.replace('/', '-')
+        self.project_name = self.env_log_name if project_name is None else project_name
 
     def get_algo_name(self):
         # RL algorithm of the run (PPO when not specified)
@@ -85,7 +92,7 @@ class TrainingConfig():
         else:
             group_name=self.group_name
 
-        self.log_dir = os.path.join(self.log_dir, self.env_name, algo_name.upper(), self.int_rew_source, group_name, str(self.run_id))
+        self.log_dir = os.path.join(self.log_dir, self.env_log_name, algo_name.upper(), self.int_rew_source, group_name, str(self.run_id))
         os.makedirs(self.log_dir, exist_ok=True)
         if self.write_local_logs:
             self.local_logger = LocalLogger(self.log_dir)
@@ -115,6 +122,8 @@ class TrainingConfig():
                 _seeds = [self.fixed_seed]
                 wrapper_class = lambda x: ImgObsWrapper(ReseedWrapper(x, seeds=_seeds))
             return wrapper_class
+        if self.env_source == EnvSrc.Atari:
+            return wrap_atari_env
         return None
 
     def get_env(self, wrapper_class=None, num_processes=1, seed=None, chunk=None, lock_runs=False, lock_tries=False):
@@ -125,7 +134,10 @@ class TrainingConfig():
             def make_single_env(rank):
                 def _init():
                     kwargs = {"render_mode": "rgb_array"}
-                    env = gym.make(self.env_name, **kwargs)
+                    if self.env_source == EnvSrc.Atari:
+                        env = make_ale_env(self.env_name, **kwargs)
+                    else:
+                        env = gym.make(self.env_name, **kwargs)
                     
                     # Extract specific metadata for this execution thread
                     env_id, trial = chunk[rank] if chunk is not None else (None, None)
@@ -155,7 +167,10 @@ class TrainingConfig():
             # Replacing make_vec_env with direct DummyVecEnv instantiation
             env = DummyVecEnv([make_single_env(i) for i in range(num_processes)])
         
-            if self.env_source == EnvSrc.MiniGrid:
+            if self.env_source == EnvSrc.Atari:
+                env = VecFrameStack(env, n_stack=ATARI_FRAME_STACK)
+            # Image observations are fed to the models channel-first (as in the trainers)
+            if is_image_space(env.observation_space) and not is_image_space_channels_first(env.observation_space):
                 env = VecTransposeImage(env)
         else:
             raise NotImplementedError                
@@ -171,7 +186,27 @@ class TrainingConfig():
                 monitor_dir=self.log_dir,
                 seed=self.run_id,
             )
-        elif self.env_source in [EnvSrc.MuJoCo, EnvSrc.Atari, EnvSrc.ClassicControl, EnvSrc.Box2D]:
+        elif self.env_source == EnvSrc.Atari:
+            venv = make_vec_env(
+                functools.partial(make_ale_env, self.env_name),
+                wrapper_class=wrapper_class,
+                vec_env_cls=CustomSubprocVecEnv,
+                n_envs=self.num_processes,
+                monitor_dir=self.log_dir,
+                seed=self.run_id,
+                env_kwargs=dict(render_mode="rgb_array"),
+            )
+            venv = VecFrameStack(venv, n_stack=ATARI_FRAME_STACK)
+        elif self.env_source == EnvSrc.Box2D:
+            venv = make_vec_env(
+                functools.partial(make_box2d_env, self.env_name),
+                wrapper_class=wrapper_class,
+                vec_env_cls=CustomSubprocVecEnv,
+                n_envs=self.num_processes,
+                monitor_dir=self.log_dir,
+                seed=self.run_id,
+            )
+        elif self.env_source in [EnvSrc.MuJoCo, EnvSrc.ClassicControl]:
             venv = make_vec_env(
                 self.env_name,
                 wrapper_class=wrapper_class,

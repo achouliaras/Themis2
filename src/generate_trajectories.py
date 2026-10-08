@@ -258,8 +258,8 @@ def generate_trajectories(config):
 
         for i in range(current_batch_size):
             data = {
-                "last_obs": np.array(last_obs_list[i], dtype=np.uint8),
-                "next_obs": np.array(next_obs_list[i], dtype=np.uint8),
+                "last_obs": np.array(last_obs_list[i], dtype=env.observation_space.dtype),
+                "next_obs": np.array(next_obs_list[i], dtype=env.observation_space.dtype),
                 "last_policy_mems": np.array(last_policy_mems_list[i], dtype=np.float32),
                 "actions": np.array(action_list[i]),
                 "rewards": np.array(reward_list[i], dtype=np.float32), # Downcast to save space

@@ -10,6 +10,7 @@ from src.algo.intrinsic_rewards.plain_inverse import PlainInverseModel
 from src.algo.intrinsic_rewards.aegis import AEGIS
 from src.algo.intrinsic_rewards.rnd import RNDModel
 from src.algo.common_models.gru_cell import CustomGRUCell
+from src.algo.common_models.mlp_extractors import get_features_extractor_for_obs
 from src.algo.common_models.mlps import *
 from src.utils.common_func import init_module_with_name
 from src.utils.enum_types import ModelType, NormType
@@ -123,6 +124,12 @@ class PPOModel(ActorCriticCnnPolicy):
 
         if isinstance(observation_space, gym.spaces.Dict):
             observation_space = observation_space["rgb"]
+
+        # The CNN extractors require image observations: use MLPs for vector observations (e.g. Box2D, classic control)
+        self.features_extractor_class, self.features_extractor_kwargs = get_features_extractor_for_obs(
+            observation_space, self.features_extractor_class, self.features_extractor_kwargs)
+        self.model_cnn_features_extractor_class, self.model_cnn_features_extractor_kwargs = get_features_extractor_for_obs(
+            observation_space, self.model_cnn_features_extractor_class, self.model_cnn_features_extractor_kwargs)
 
         self.dim_policy_features = self.features_extractor_kwargs['features_dim']
         self.dim_model_features = self.model_features_dim

@@ -818,12 +818,12 @@ class RewardModelTrainer(BaseAlgorithm):
 
         # Load Episode data from data_input_path
         # Trajectories are named 'traj{run_id:02}_{episode:02}_{trial:02}.npz' (e.g. traj00_03_01.npz),
-        # or 'traj{run_id:02}{index:03}.npz' (e.g. traj00012.npz) with the older naming scheme
-        # run_id = self.run_id
-        run_id = 0
+        # or 'traj{run_id:02}{index:03}.npz' (e.g. traj00012.npz) with the older naming scheme.
+        # The labels refer to trajectories of every run (the run id is part of each name), so all runs are
+        # loaded; the directory may hold one run's trajectories or all runs' (e.g. an aggregated test/0).
         name_patterns = [
-            re.compile(rf"^traj{run_id:02}_\d{{2}}_\d{{2}}$"),
-            re.compile(rf"^traj{run_id:02}\d{{3}}$"),
+            re.compile(r"^traj\d{2}_\d{2}_\d{2}$"),
+            re.compile(r"^traj\d{2}\d{3}$"),
         ]
         traj_names = []
         for pattern in name_patterns:
@@ -832,7 +832,7 @@ class RewardModelTrainer(BaseAlgorithm):
             if traj_names:
                 break
         if not traj_names:
-            raise FileNotFoundError(f"No trajectory data of run {run_id} found in {data_input_path}")
+            raise FileNotFoundError(f"No trajectory data found in {data_input_path}")
         episode_num = len(traj_names)
         # Episodes are indexed in the preference buffer in the order they are added
         traj_indices = {name: idx for idx, name in enumerate(traj_names)}

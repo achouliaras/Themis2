@@ -106,11 +106,14 @@ class AEGIS(IntrinsicRewardBaseModel):
 
         # `obs_diff{1,2}`: whether the ture observation at t+1 (`next_obs`)
         #                  differs from the {1st,2nd} fake sample (`random_obs{1,2}`)
-        obs_diff1 = th.abs(next_obs - random_obs1).sum((1, 2, 3))
-        obs_diff2 = th.abs(next_obs - random_obs2).sum((1, 2, 3))
-        obs_diff1 = th.gt(obs_diff1, th.zeros_like(obs_diff1)).long().view(-1, 1, 1, 1)
-        obs_diff2 = th.gt(obs_diff2, th.zeros_like(obs_diff2)).long().view(-1, 1, 1, 1)
-        obs_diff = th.logical_or(obs_diff1, obs_diff2).long().view(-1, 1, 1, 1)
+        # Observations can be images [B, C, H, W] or vectors [B, D]
+        obs_dims = tuple(range(1, next_obs.dim()))
+        per_sample_shape = (-1,) + (1,) * len(obs_dims)
+        obs_diff1 = th.abs(next_obs - random_obs1).sum(obs_dims)
+        obs_diff2 = th.abs(next_obs - random_obs2).sum(obs_dims)
+        obs_diff1 = th.gt(obs_diff1, th.zeros_like(obs_diff1)).long().view(per_sample_shape)
+        obs_diff2 = th.gt(obs_diff2, th.zeros_like(obs_diff2)).long().view(per_sample_shape)
+        obs_diff = th.logical_or(obs_diff1, obs_diff2).long().view(per_sample_shape)
 
         # return `random_obs1` when `next_obs` differs from `random_obs1`, otherwise `random_obs2`
         rand_obs = random_obs1 * obs_diff1 + random_obs2 * (1 - obs_diff1)
@@ -368,7 +371,7 @@ class AEGIS(IntrinsicRewardBaseModel):
         n_valid_samples, n_valid_pos_samples, n_valid_neg_samples, \
         avg_likelihood, pos_avg_likelihood, neg_avg_likelihood, dsc_accuracy = \
             self._get_training_losses(
-                curr_obs.tile((2, 1, 1, 1)),
+                curr_obs.tile((2,) + (1,) * (curr_obs.dim() - 1)),
                 th.cat([next_obs, fake_obs], dim=0),
                 rollout_data.last_model_mems.tile((2, 1, 1)),
                 actions.tile(2),

@@ -162,9 +162,13 @@ def train(config):
         # Trains reward model only once at the beginning (FOR HUMAN PARTICIPANTS)
         config.local_logger.truncate(target_value=num_timesteps_completed, prefix='rm')
         preference_path = os.path.join(config.preference_dir, config.exp_group_name)
+        data_path = config.traj_data_dir or config.log_dir
+        if not os.path.isdir(os.path.join(data_path, "traj_data")):
+            raise FileNotFoundError(f"No traj_data/ directory in {data_path} (set --traj_data_dir)")
+        print(f"Loading labelled trajectories from {os.path.join(data_path, 'traj_data')}")
         r_model.init_encoder_from_rl_policy(model.policy)
         r_model.policy.freeze_encoders()
-        r_model.learn_from_human(data_path=config.log_dir, preference_path=preference_path, curr_iter=config.curr_iter, timestep_log=num_timesteps_completed)
+        r_model.learn_from_human(data_path=data_path, preference_path=preference_path, curr_iter=config.curr_iter, timestep_log=num_timesteps_completed)
         r_model.save(path=config.log_dir+f'/reward_models/reward_model_step_{num_timesteps_completed}')
     else:
         raise ValueError("Reward learning frequency settings not compatible for experiments with human feedback.")
@@ -205,6 +209,7 @@ def train(config):
 @sac_options
 # Reward Model params
 @click.option('--preference_dir', default='/home/achouliaras/crowdsourcing-platform/label-studio/data', type=str, help='Directory with the human preference labels of each experimental group')
+@click.option('--traj_data_dir', default=None, type=str, help='Directory whose traj_data/ holds the labelled trajectories (default: this run\'s log dir). Point every seed at the aggregated one (e.g. <int_rew_source>/test/0) so each seed trains on the whole preference dataset')
 @click.option('--reward_learning_frequency', default=int(0), type=int, help='Frequency of Reward Model updates per agent updates (0: no updates, -1: only once at the beginning, >=1: every X steps)')
 @click.option('--episode_num', default=64, type=int, help='Number of episodes to be generated for Reward Model training')
 @click.option('--tries_per_episode', default=5, type=int, help='Number of times the agent tries to solve each episode')
@@ -281,7 +286,7 @@ def main(
     algo, run_id, group_name, exp_group_name, log_dir, total_steps, pretrain_percentage, features_dim, model_features_dim, learning_rate, model_learning_rate,
     num_processes, batch_size, n_steps, env_source, game_name, project_name, map_size, can_see_walls, fully_obs,
     image_noise_scale, procgen_mode, procgen_num_threads, log_explored_states, fixed_seed,
-    gamma, max_grad_norm, preference_dir, reward_learning_frequency, episode_num, tries_per_episode, preference_buffer_capacity, sampling_strategy, pair_num, curr_iter, train_for,
+    gamma, max_grad_norm, preference_dir, traj_data_dir, reward_learning_frequency, episode_num, tries_per_episode, preference_buffer_capacity, sampling_strategy, pair_num, curr_iter, train_for,
     reward_epochs, reward_batch_size, reward_learning_rate, reward_ensemble_size, reward_activation_fn,
     ext_rew_coef, ext_rew_pretrain_coef, rm_rew_coef, int_rew_coef, int_rew_source, int_rew_norm, int_rew_momentum, int_rew_eps, int_rew_clip,
     aegis_nov_exp_mem_capacity, aegis_knn_k, aegis_dst_momentum,
