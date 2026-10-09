@@ -24,6 +24,9 @@ from src.algo.reward_models.mlp_ensemble import MLPEnsemble
 
 from stable_baselines3.common.utils import set_random_seed
 
+# Seed offset of the envs used by the reward model trainer to collect episodes (synthetic teacher)
+RM_ENV_SEED_OFFSET = 10_000
+
 def train(config):
     th.autograd.set_detect_anomaly(False)
     th.set_default_dtype(th.float32)
@@ -80,7 +83,7 @@ def train(config):
                 print("Pretraining completed. Run generate trajectories and video pipeline before resuming RL training.")
                 return
         else:
-            if config.reward_learning_frequency >= config.total_steps or config.reward_learning_frequency == -1 and config.curr_iter > 0:
+            if (config.reward_learning_frequency >= config.total_steps or config.reward_learning_frequency == -1) and config.curr_iter > 0:
                 # It's Human Teacher setting and there is at least one pretrained model.
                 # Load latest trained model chechpoint instead of pretrained model, to resume interrupted training.
                 search_pattern = os.path.join(config.log_dir, 'train_models', 'train_model_*')
@@ -105,7 +108,7 @@ def train(config):
                 else:
                     raise ValueError(f"Could not extract pretrain steps from filename: {latest_model_path}")
                 print(f'Pretrained model loaded from: {latest_model_path} with {num_timesteps_completed} pretrain steps completed.')
-            load_replay_buffer_if_available(model, config)
+            load_replay_buffer_if_available(model, config, latest_model_path)
             config.local_logger.truncate(target_value=num_timesteps_completed)
     else:
         model = trainer_class(
@@ -153,6 +156,8 @@ def train(config):
             policy_kwargs = rew_policy_kwargs,
             local_logger=config.local_logger,
             sampling_strategy = config.sampling_strategy,
+            rm_init_from_rl=config.rm_init_from_rl,
+            env_source=config.env_source,
         )
         # The env cannot be pickled, and the RL policy is saved in its own checkpoints
         kwargs_to_save = r_model_kwargs.copy()
@@ -182,7 +187,11 @@ def train(config):
         num_timesteps_completed = model.num_timesteps
         save_checkpoint(model, config.log_dir+f'/train_models/train_model_{num_timesteps_completed}', config)
     else:
-        r_model = RewardModelTrainer(**r_model_kwargs)
+        # The reward model trainer collects its episodes in its own envs (own seeds and monitor files), so that it
+        # neither resets nor steps the envs of the agent, which continues from where it left off
+        rm_venv = config.get_venv(wrapper_class, seed=config.run_id + RM_ENV_SEED_OFFSET,
+                                  monitor_subdir='rm_monitor', record_video=False)
+        r_model = RewardModelTrainer(**dict(r_model_kwargs, env=rm_venv))
         if pretrain_steps == 0:
             raise ValueError("Training a reward model requires pretrained agent.")
         # Train reward model every <reward_learning_frequency> steps (FOR SYNTHETIC TEACHERS)
@@ -244,6 +253,7 @@ def train(config):
 @click.option('--episode_num', default=64, type=int, help='Number of episodes to be generated for Reward Model training')
 @click.option('--preference_buffer_capacity', default=int(1e4), type=int, help='Number of episodes that can be stored in the preference buffer')
 @click.option('--sampling_strategy', default='Uniform', type=str, help='Sampling strategy for generating preference pairs: [Uniform|SwissInfoGain]')
+@click.option('--rm_init_from_rl', default='none', type=click.Choice(['none', 'policy', 'value']), help='Start the reward model from the RL agent: its encoder plus the hidden layers of its policy network, or of its value network and value head (none: random initialisation)')
 @click.option('--pair_num', default=128, type=int, help='Number of preference pairs to be generated for Reward Model training (used for relevant strategies)')
 @click.option('--curr_iter', default=-1, type=int, help='Current iteration of reward model training (used for sampling strategy state management). Set to -1 when using synthetic teachers, and to the current iteration number when using human teachers (for resuming interrupted training).')
 @click.option('--train_for', default=0, type=int, help='Total number of steps to train the agent for after the reward model is trained (used when reward_learning_frequency is set to a positive value)')
@@ -317,7 +327,7 @@ def main(
     num_processes, batch_size, n_steps, env_source, game_name, project_name, map_size, can_see_walls, fully_obs,
     image_noise_scale, procgen_mode, procgen_num_threads, log_explored_states, fixed_seed,
     gamma, max_grad_norm, rm_rew_norm, rm_rew_momentum,
-    reward_learning_frequency, merge_rm_true_rew, episode_num, preference_buffer_capacity, sampling_strategy, pair_num, curr_iter, train_for,
+    reward_learning_frequency, merge_rm_true_rew, episode_num, preference_buffer_capacity, sampling_strategy, rm_init_from_rl, pair_num, curr_iter, train_for,
     reward_epochs, reward_batch_size, reward_learning_rate, reward_ensemble_size, reward_activation_fn,
     ext_rew_coef, ext_rew_pretrain_coef, rm_rew_coef, int_rew_coef, int_rew_source, int_rew_norm, int_rew_momentum, int_rew_decay,
     int_rew_eps, int_rew_clip, aegis_nov_exp_mem_capacity, aegis_knn_k, aegis_dst_momentum,

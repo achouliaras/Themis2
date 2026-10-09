@@ -176,15 +176,18 @@ class TrainingConfig():
             raise NotImplementedError                
         return env
 
-    def get_venv(self, wrapper_class=None):
+    def get_venv(self, wrapper_class=None, seed=None, monitor_subdir=None, record_video=True):
+        # Defaults: seeded with the run id, monitor files in the log dir (or one of its subdirs), video if enabled
+        seed = self.run_id if seed is None else seed
+        monitor_dir = self.log_dir if monitor_subdir is None else os.path.join(self.log_dir, monitor_subdir)
         if self.env_source == EnvSrc.MiniGrid:
             venv = make_vec_env(
                 self.env_name,
                 wrapper_class=wrapper_class,
                 vec_env_cls=CustomSubprocVecEnv,
                 n_envs=self.num_processes,
-                monitor_dir=self.log_dir,
-                seed=self.run_id,
+                monitor_dir=monitor_dir,
+                seed=seed,
             )
         elif self.env_source == EnvSrc.Atari:
             venv = make_vec_env(
@@ -192,8 +195,8 @@ class TrainingConfig():
                 wrapper_class=wrapper_class,
                 vec_env_cls=CustomSubprocVecEnv,
                 n_envs=self.num_processes,
-                monitor_dir=self.log_dir,
-                seed=self.run_id,
+                monitor_dir=monitor_dir,
+                seed=seed,
                 env_kwargs=dict(render_mode="rgb_array"),
             )
             venv = VecFrameStack(venv, n_stack=ATARI_FRAME_STACK)
@@ -203,8 +206,8 @@ class TrainingConfig():
                 wrapper_class=wrapper_class,
                 vec_env_cls=CustomSubprocVecEnv,
                 n_envs=self.num_processes,
-                monitor_dir=self.log_dir,
-                seed=self.run_id,
+                monitor_dir=monitor_dir,
+                seed=seed,
             )
         elif self.env_source in [EnvSrc.MuJoCo, EnvSrc.ClassicControl]:
             venv = make_vec_env(
@@ -212,24 +215,24 @@ class TrainingConfig():
                 wrapper_class=wrapper_class,
                 vec_env_cls=CustomSubprocVecEnv,
                 n_envs=self.num_processes,
-                monitor_dir=self.log_dir,
-                seed=self.run_id,
+                monitor_dir=monitor_dir,
+                seed=seed,
             )
         elif self.env_source == EnvSrc.ProcGen:
             venv = ProcgenEnv(
                 num_envs=self.num_processes,
                 env_name=self.env_name,
-                rand_seed=self.run_id,
+                rand_seed=seed,
                 num_threads=self.procgen_num_threads,
                 distribution_mode=self.procgen_mode,
-                seed=self.run_id,
+                seed=seed,
             )
             venv = VecMonitor(venv=venv)
         else:
             raise NotImplementedError
 
-        if (self.record_video == 2) or \
-                (self.record_video == 1 and self.run_id == 0):
+        if record_video and ((self.record_video == 2) or
+                             (self.record_video == 1 and self.run_id == 0)):
             _trigger = lambda x: x > 0 and x % (self.n_steps * self.rec_interval) == 0
             venv = VecVideoRecorder(
                 venv,

@@ -232,8 +232,14 @@ def test_learn_with_reward_model(minigrid_env):
     ).to(model.device)
     ensemble.init_encoder_from_rl_policy(model.policy)
     reward_model = types.SimpleNamespace(policy=ensemble)
+    ensemble.train()  # As after training or loading
+    bn_stats = {k: v.clone() for k, v in ensemble.state_dict().items() if 'running' in k}
 
     model.learn(total_timesteps=2 * N_STEPS * 2, reward_model=reward_model)
+    # The RM gives rewards in eval mode: its normalisation layers keep their learned statistics
+    assert not ensemble.training
+    for k, v in bn_stats.items():
+        th.testing.assert_close(ensemble.state_dict()[k], v, msg=k)
     buffer = model.ppo_rollout_buffer
     # Rewards of the last rollout come from the reward model (normalized), not from the environment
     assert buffer.rm_rew_mean is not None and 0 < buffer.rm_rew_mean < 1  # r_hat is squashed by a sigmoid

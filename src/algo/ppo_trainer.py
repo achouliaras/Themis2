@@ -359,6 +359,9 @@ class PPOTrainer(PPORollout):
     def train_mode(self) -> None:
         self.ppo_rollout_buffer.train
 
+    def _get_optimizer_state_names(self):
+        return ["policy.optimizer"] + super(PPOTrainer, self)._get_optimizer_state_names()
+
     def save(self, path: str) -> None:
         super(PPOTrainer, self).save(path, include=["run_id"])
     

@@ -78,14 +78,19 @@ def plot_all_envs_modes(
     algos: List[str],
     data_to_plot: str = "rollout/ep_rew_mean",
     base_path: str = "logs",
+    rl_algo: str = "PPO",
     out_file_name: str = "all_envs_modes.png",
     n_seeds: int = 10,
+    seeds: Optional[List[int]] = None,
+    partial: bool = False,
     figsize: Tuple[int, int] = (15, 10),
     save_kwargs: Optional[dict] = None,
 ):
     """
     Create a subplot grid with rows=modes and cols=envs.
     Each subplot shows algo comparison for (env, mode).
+    With `partial`, runs still in progress are shown as far as they got: each step is aggregated over the seeds that
+    reached it (otherwise all seeds of a group are cut to the shortest one).
     """
     if save_kwargs is None:
         save_kwargs = {}
@@ -118,8 +123,9 @@ def plot_all_envs_modes(
             
             for algo in algos:
                 seed_dfs = []
-                for seed in range(n_seeds):
-                    csv_path = os.path.join(base_path, env, algo, mode, str(seed), "rollout.csv")
+                seed_progress = []
+                for seed in (seeds if seeds is not None else range(n_seeds)):
+                    csv_path = os.path.join(base_path, env, rl_algo, algo, mode, str(seed), "rollout.csv")
                     if not os.path.exists(csv_path):
                         print(f"Warning: Missing rollout.csv for {env}-{mode}-{algo}-seed{seed} at {csv_path}")
                         continue
@@ -134,11 +140,12 @@ def plot_all_envs_modes(
                         continue
                     if "rollout/ext_rew_coef" in df.columns:
                         mask = df["rollout/ext_rew_coef"] == 0
-                        if mask.any():
+                        # In progress plots, a run still pretraining does not show where pretraining ends
+                        if mask.any() and not (partial and mask.all()):
                             # Grab the first timestep where the mask is True
                             pretrain_end_steps.add(df.loc[mask, "time/total_timesteps"].iloc[-1])
 
-                    rm_csv_path = os.path.join(base_path, env, algo, mode, str(seed), "rm_train.csv")
+                    rm_csv_path = os.path.join(base_path, env, rl_algo, algo, mode, str(seed), "rm_train.csv")
                     if os.path.exists(rm_csv_path):
                         try:
                             rm_df = pd.read_csv(rm_csv_path)
@@ -150,9 +157,12 @@ def plot_all_envs_modes(
 
                     df = df[["time/total_timesteps", data_to_plot]]
                     seed_dfs.append(df)
+                    seed_progress.append(f"{seed}: {int(df['time/total_timesteps'].max()):_}")
 
                 if not seed_dfs:
                     continue
+                if partial:
+                    print(f"{env}-{mode}-{algo}: {len(seed_dfs)} seeds, last step per seed {{{', '.join(seed_progress)}}}")
 
                 merged = seed_dfs[0].rename(columns={data_to_plot: f"seed0"})
                 for k, df in enumerate(seed_dfs[1:], start=1):
@@ -160,8 +170,9 @@ def plot_all_envs_modes(
                         merged,
                         df.rename(columns={data_to_plot: f"seed{k}"}),
                         on="time/total_timesteps",
-                        how="inner"
+                        how="outer" if partial else "inner"
                     )
+                merged = merged.sort_values("time/total_timesteps").reset_index(drop=True)
 
                 rewards = merged.drop(columns=["time/total_timesteps"])
                 merged["mean"] = rewards.mean(axis=1)
@@ -242,11 +253,21 @@ def plot_all_envs_modes(
     return  # No return of data here, as multiple subplots
 
 if __name__ == "__main__":
-    envs = ["MiniGrid-BlockedUnlockPickup-v0",
-            ]
-    modes = ['XAI_EVAL'] # "NoPreTrain", "QuarterPreTrain", "HalfPreTrain", "ThreeQuarterPreTrain"
-    algos_to_compare = ["AEGIS_Ext_Int_decay", "AEGIS_Ext_only",  "AEGIS_test", "AEGIS_Pure_RL"] # "AEGIS_C_group", "AEGIS_B_group", "AEGIS_A_group" 
-    plot_all_envs_modes(envs, modes, algos_to_compare, data_to_plot="rollout/ep_info_true_rew_mean", base_path="logs", out_file_name="reward_test.png", n_seeds=10,
+    import argparse
+    parser = argparse.ArgumentParser(description="Plot the episode rewards of experimental groups (logs/<env>/<rl_algo>/<group>/<mode>/<seed>)")
+    parser.add_argument("--envs", nargs="+", default=["MiniGrid-BlockedUnlockPickup-v0"])
+    parser.add_argument("--modes", nargs="+", default=['XAI_EVAL']) # "NoPreTrain", "QuarterPreTrain", "HalfPreTrain", "ThreeQuarterPreTrain"
+    parser.add_argument("--groups", nargs="+", default=["AEGIS_Ext_Int_decay", "AEGIS_Ext_only",  "AEGIS_test", "AEGIS_Pure_RL"]) # "AEGIS_C_group", "AEGIS_B_group", "AEGIS_A_group"
+    parser.add_argument("--base_path", default="logs")
+    parser.add_argument("--rl_algo", default="PPO")
+    parser.add_argument("--out", default="reward_test.png", help="Figure file name (saved in figures/)")
+    parser.add_argument("--n_seeds", type=int, default=10, help="Plots seeds 0..n_seeds-1, unless --seeds is given")
+    parser.add_argument("--seeds", nargs="+", type=int, default=None)
+    parser.add_argument("--partial", action="store_true",
+                        help="Progress plot: include runs in progress, aggregating each step over the seeds that reached it")
+    args = parser.parse_args()
+    plot_all_envs_modes(args.envs, args.modes, args.groups, data_to_plot="rollout/ep_info_true_rew_mean", base_path=args.base_path,
+                        rl_algo=args.rl_algo, out_file_name=args.out, n_seeds=args.n_seeds, seeds=args.seeds, partial=args.partial,
                         figsize=(9, 5), save_kwargs={"dpi": 400})
 
     # plot_all_envs_modes(envs, modes, algos_to_compare, data_to_plot="rollout/ep_info_rew_mean", base_path="logs", out_file_name="reward_all_envs_modes.png", n_seeds=10,

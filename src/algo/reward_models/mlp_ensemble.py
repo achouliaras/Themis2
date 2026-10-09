@@ -71,8 +71,75 @@ class MLPEnsemble(BaseRewardModel):
         if self.use_model_rnn:
             for i, module in enumerate(self.model_rnns):
                 self.model_rnns[i].load_state_dict(rl_policy.policy_rnns[i].state_dict())
+
+    @staticmethod
+    def _rl_heads(rl_policy, source: str) -> Tuple[nn.Sequential, Optional[nn.Linear]]:
+        # Hidden layers of the RL agent's policy or value network, and its output layer when it has a single output
+        if hasattr(rl_policy, 'mlp_extractor'):  # PPO
+            if source == 'policy':
+                return rl_policy.mlp_extractor.policy_latent_nn, None
+            return rl_policy.mlp_extractor.value_latent_nn, rl_policy.value_net
+        # SAC: the policy is the actor, and the value network is the first critic
+        if source == 'policy':
+            return rl_policy.actor.latent_pi, None
+        q_network = rl_policy.critic.q_networks[0]
+        output_layer = q_network[-1] if q_network[-1].out_features == 1 else None  # Q(s, .) of discrete actions: no
+        return q_network[:-1], output_layer
+
+    def init_from_rl_model(self, rl_policy, source: str) -> None:
+        """
+        Starts the reward model from a trained RL agent ('jump-starting' the RM, as RMs for LLMs start from the
+        policy model): the encoder (CNN and GRU) of the agent, and the hidden layers of its policy or value network
+        (`source`) in every ensemble member. With 'value' (PPO), the output layer is the value head too, so that each
+        member starts from V(s) plus the action term of its first layer, which keeps its own random initialisation
+        (otherwise identical members would get identical gradients and stay identical). The encoder is frozen.
+        """
+        if source not in ('policy', 'value'):
+            raise ValueError(f"Unknown RL model to start the reward model from: '{source}' (expected 'policy' or 'value')")
+        if not self.use_model_rnn:
+            raise ValueError("Starting the reward model from the RL agent needs use_model_rnn=1: the agent's policy and "
+                             "value layers take the outputs of its GRU, not its CNN features")
+        self.init_encoder_from_rl_policy(rl_policy)
+        self.freeze_encoders()
+        rl_hidden, rl_output = self._rl_heads(rl_policy, source)
+        for member in self.ensemble_nn:
+            member_hidden, member_output = member.nn[:-1], member.nn[-1]
+            if len(member_hidden) != len(rl_hidden):
+                raise ValueError(f"The reward model's members have {len(member_hidden)} hidden modules and the RL "
+                                 f"agent's {source} network {len(rl_hidden)} (they need the same mlp layers and norm)")
+            for i, (rm_module, rl_module) in enumerate(zip(member_hidden, rl_hidden)):
+                if type(rm_module) is not type(rl_module):
+                    raise ValueError(f"Module {i} of the reward model's members is a {type(rm_module).__name__}, "
+                                     f"but a {type(rl_module).__name__} in the RL agent's {source} network")
+                with th.no_grad():
+                    if i == 0:
+                        # The first layer also takes the action (one-hot) after the features
+                        n_features = rl_module.in_features
+                        if rm_module.weight.shape != (rl_module.out_features, n_features + self.action_num):
+                            raise ValueError(f"The first layer of the reward model's members has shape "
+                                             f"{tuple(rm_module.weight.shape)}, which does not match the RL agent's "
+                                             f"{tuple(rl_module.weight.shape)} plus {self.action_num} actions")
+                        rm_module.weight[:, :n_features].copy_(rl_module.weight)
+                        rm_module.bias.copy_(rl_module.bias)
+                    else:
+                        rm_module.load_state_dict(rl_module.state_dict())
+            if rl_output is not None:
+                member_output.load_state_dict(rl_output.state_dict())
     
+    def train(self, mode: bool = True) -> "MLPEnsemble":
+        super().train(mode)
+        if getattr(self, '_encoders_frozen', False):
+            # A frozen encoder also keeps the statistics of its normalisation layers (in train mode, BatchNorm would
+            # normalise with each batch's statistics and overwrite the running ones)
+            self.model_cnn_extractor.eval()
+            if self.use_model_rnn:
+                for rnn in self.model_rnns:
+                    rnn.eval()
+        return self
+
     def freeze_encoders(self) -> None:
+        self._encoders_frozen = True
+        self.train(self.training)
         # Freeze the CNN encoder weights
         for param in self.model_cnn_extractor.parameters():
             param.requires_grad = False
@@ -130,42 +197,62 @@ class MLPEnsemble(BaseRewardModel):
         curr_cnn_embs, curr_rnn_embs, _ = self._get_embedding(curr_obs, last_mems)
         curr_embs = curr_rnn_embs if self.use_model_rnn else curr_cnn_embs
         return th.stack([m(curr_embs, curr_act) for m in self.ensemble_nn])
-        
+
+    def _r_hat_members_of_steps(self, curr_obs: Tensor, curr_act: Tensor, last_mems: Optional[Tensor],
+                                valid: Optional[Tensor]) -> Tensor:
+        # Rewards of the episode steps only: padding steps get 0 and do not pass through the network
+        # (so they neither add to the episode returns nor enter the batch statistics of the normalisation layers)
+        if valid is None:
+            return self.r_hat_members(curr_obs, curr_act, last_mems)
+        r_hat_valid = self.r_hat_members(curr_obs[valid], curr_act[valid],
+                                         last_mems[valid] if last_mems is not None else None)
+        r_hat = r_hat_valid.new_zeros((r_hat_valid.shape[0], valid.shape[0]) + r_hat_valid.shape[2:])
+        r_hat[:, valid] = r_hat_valid
+        return r_hat
     
     def _get_training_losses(self, 
         curr_obs1: Tensor, curr_obs2: Tensor,
         curr_act1: Tensor, curr_act2: Tensor,
         labels: Tensor,
-        last_mems1: Optional[Tensor] = None, last_mems2: Optional[Tensor] = None
+        last_mems1: Optional[Tensor] = None, last_mems2: Optional[Tensor] = None,
+        mask1: Optional[Tensor] = None, mask2: Optional[Tensor] = None,
     ) -> Tensor:
-        batch_size, ep_len = curr_obs1.shape[:2]
+        # The episodes of each side are padded to the longest one of that side
+        batch_size, ep_len1 = curr_obs1.shape[:2]
+        ep_len2 = curr_obs2.shape[1]
                 
         # Flatten for network forward
-        batch_obs1 = curr_obs1.reshape(batch_size * ep_len, *curr_obs1.shape[2:]).to(labels.device)
-        batch_act1 = curr_act1.reshape(batch_size * ep_len, *curr_act1.shape[2:]).to(labels.device)
-        batch_obs2 = curr_obs2.reshape(batch_size * ep_len, *curr_obs2.shape[2:]).to(labels.device)
-        batch_act2 = curr_act2.reshape(batch_size * ep_len, *curr_act2.shape[2:]).to(labels.device)
-        batch_mems1 = last_mems1.reshape(batch_size * ep_len, *last_mems1.shape[2:]).to(labels.device) if last_mems1 is not None else None
-        batch_mems2 = last_mems2.reshape(batch_size * ep_len, *last_mems2.shape[2:]).to(labels.device) if last_mems2 is not None else None
+        batch_obs1 = curr_obs1.reshape(batch_size * ep_len1, *curr_obs1.shape[2:]).to(labels.device)
+        batch_act1 = curr_act1.reshape(batch_size * ep_len1, *curr_act1.shape[2:]).to(labels.device)
+        batch_obs2 = curr_obs2.reshape(batch_size * ep_len2, *curr_obs2.shape[2:]).to(labels.device)
+        batch_act2 = curr_act2.reshape(batch_size * ep_len2, *curr_act2.shape[2:]).to(labels.device)
+        batch_mems1 = last_mems1.reshape(batch_size * ep_len1, *last_mems1.shape[2:]).to(labels.device) if last_mems1 is not None else None
+        batch_mems2 = last_mems2.reshape(batch_size * ep_len2, *last_mems2.shape[2:]).to(labels.device) if last_mems2 is not None else None
 
         # print(f"Batch Curr Obs: {batch_obs1.shape}, {batch_obs2.shape}")
         # print(f"Batch Actions: {batch_act1.shape}, {batch_act2.shape}")
         # print(f"Batch Last Mems: {batch_mems1.shape}, {batch_mems2.shape}")
         # print(f"Labels: {labels.shape}")
 
+        # Steps of the episodes; the rest is padding up to the longest episode of the pairs
+        valid1 = mask1.reshape(batch_size * ep_len1).to(labels.device) if mask1 is not None else None
+        valid2 = mask2.reshape(batch_size * ep_len2).to(labels.device) if mask2 is not None else None
+
         # Forward through reward model
-        r_hat1 = self.r_hat_members(batch_obs1, batch_act1, batch_mems1) # [ensemble_size, batch_size * ep_len]
-        r_hat2 = self.r_hat_members(batch_obs2, batch_act2, batch_mems2) # [ensemble_size, batch_size * ep_len]
-        r_hat1 = r_hat1.view(self.ensemble_size, batch_size, ep_len) # [ensemble_size, batch_size, ep_len]
-        r_hat2 = r_hat2.view(self.ensemble_size, batch_size, ep_len) # [ensemble_size, batch_size, ep_len]
-        r_hat1_mean = r_hat1.mean(dim=0) # [batch_size, ep_len]
-        r_hat2_mean = r_hat2.mean(dim=0) # [batch_size, ep_len]
+        r_hat1 = self._r_hat_members_of_steps(batch_obs1, batch_act1, batch_mems1, valid1) # [ensemble_size, batch_size * ep_len1]
+        r_hat2 = self._r_hat_members_of_steps(batch_obs2, batch_act2, batch_mems2, valid2) # [ensemble_size, batch_size * ep_len2]
+        r_hat1 = r_hat1.view(self.ensemble_size, batch_size, ep_len1) # [ensemble_size, batch_size, ep_len1]
+        r_hat2 = r_hat2.view(self.ensemble_size, batch_size, ep_len2) # [ensemble_size, batch_size, ep_len2]
+        r_hat1_mean = r_hat1.mean(dim=0) # [batch_size, ep_len1]
+        r_hat2_mean = r_hat2.mean(dim=0) # [batch_size, ep_len2]
         
         r_hat1_traj = r_hat1_mean.sum(dim=1) # [batch]
         r_hat2_traj = r_hat2_mean.sum(dim=1) # [batch]
 
         # Compute difference and loss
-        r_diff = r_hat1_traj - r_hat2_traj  # [batch_size]
+        # Labels are the probability that the second trajectory is preferred (human 'Right' = 1, synthetic teacher
+        # 1*(return1 < return2)), so the logit is the return of the second trajectory minus that of the first
+        r_diff = r_hat2_traj - r_hat1_traj  # [batch_size]
         main_loss = F.binary_cross_entropy_with_logits(
             r_diff,
             labels,
@@ -175,14 +262,16 @@ class MLPEnsemble(BaseRewardModel):
         # === Diagnostics: per-member BCEs ===
         loss_per_member = []
         for i in range(self.ensemble_size):
-            r_diff_i = r_hat1[i].sum(dim=(1)) - r_hat2[i].sum(dim=(1))  # [batch_size]
+            r_diff_i = r_hat2[i].sum(dim=(1)) - r_hat1[i].sum(dim=(1))  # [batch_size]
             l_i = F.binary_cross_entropy_with_logits(r_diff_i, labels, reduction="mean")
             loss_per_member.append(l_i)
         loss_per_member = th.stack(loss_per_member)  # [ensemble_size]
 
-        # === Ensemble diversity metric (variance of per-member predictions) ===
+        # === Ensemble diversity metric (variance of per-member predictions, over the episode steps) ===
+        def mean_over_steps(values, valid):
+            return values.mean() if valid is None else values.reshape(-1)[valid].mean()
         diversity_penalty = (
-            (r_hat1.var(dim=0).mean() + r_hat2.var(dim=0).mean())
+            mean_over_steps(r_hat1.var(dim=0), valid1) + mean_over_steps(r_hat2.var(dim=0), valid2)
         )
 
         # You can optionally regularize with it:
@@ -205,6 +294,7 @@ class MLPEnsemble(BaseRewardModel):
                 actions1, actions2,
                 traj_data.labels,
                 traj_data1.last_mems, traj_data2.last_mems,
+                traj_data1.mask, traj_data2.mask,
             )
         
         self.model_optimizer.zero_grad()
@@ -235,6 +325,7 @@ class MLPEnsemble(BaseRewardModel):
                 actions1, actions2,
                 traj_data.labels,
                 traj_data1.last_mems, traj_data2.last_mems,
+                traj_data1.mask, traj_data2.mask,
             )
         return rew_model_loss, loss_per_member, rew_model_diversity
 

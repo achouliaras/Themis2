@@ -62,6 +62,7 @@ class RewardModelTrainer(BaseAlgorithm):
         use_wandb: bool = False,
         sampling_strategy: str = "Uniform",
         synthetic_teacher: Optional[bool] = True,
+        rm_init_from_rl: str = "none",
     ):
         super(RewardModelTrainer, self).__init__(
             policy=policy,
@@ -75,6 +76,11 @@ class RewardModelTrainer(BaseAlgorithm):
             support_multi_env=True,
             seed=seed,
         )
+        # 'policy' / 'value': start the reward model from the RL agent's policy / value network (see
+        # `MLPEnsemble.init_from_rl_model`); 'none': a randomly initialised reward model
+        if rm_init_from_rl not in ('none', 'policy', 'value'):
+            raise ValueError(f"rm_init_from_rl must be 'none', 'policy' or 'value', not '{rm_init_from_rl}'")
+        self.rm_init_from_rl = rm_init_from_rl
         self.run_id = run_id
         self.reward_epochs = reward_epochs
         self.reward_batch_size = reward_batch_size
@@ -119,7 +125,9 @@ class RewardModelTrainer(BaseAlgorithm):
             return max_steps
         except (AttributeError, IndexError):
             pass
-        
+        # TODO: only MiniGrid envs have `max_steps`, so synthetic reward learning fails for Atari/Box2D/MuJoCo/ProcGen.
+        #  Fall back to the env spec's `max_episode_steps` (or a config value where there is none).
+
         raise AttributeError("Could not determine max episode length from environment.")
 
     def _setup_model(self) -> None:
@@ -130,6 +138,9 @@ class RewardModelTrainer(BaseAlgorithm):
             **self.policy_kwargs
         )
         self.policy = self.policy.to(self.device)
+        # Older checkpoints have no such attribute
+        if getattr(self, 'rm_init_from_rl', 'none') != 'none':
+            self.policy.init_from_rl_model(self.rl_policy, self.rm_init_from_rl)
 
         if self.verbose>0: print(f"Max episode length: {self.max_episode_length}")
         self.preference_buffer = PreferenceBuffer(
@@ -224,9 +235,6 @@ class RewardModelTrainer(BaseAlgorithm):
         self.episodic_obs_emb_history = [None for _ in range(self.n_envs)]
         self.episodic_trj_emb_history = [None for _ in range(self.n_envs)]
 
-        if self.int_rew_source in [ModelType.DEIR, ModelType.PlainDiscriminator]:
-            self.rl_policy.int_rew_model.init_obs_queue(self._last_obs)
-
         def float_zeros(tensor_shape):
             return th.zeros(tensor_shape, device=self.device, dtype=th.float32)
 
@@ -234,11 +242,6 @@ class RewardModelTrainer(BaseAlgorithm):
         self._last_model_mems = float_zeros([self.n_envs, self.rl_policy.gru_layers, self.rl_policy.dim_model_features])
 
         if self.int_rew_source in [ModelType.AEGIS, ModelType.AEGIS_alt, ModelType.AEGIS_global_only, ModelType.AEGIS_local_only]:
-            self.rl_policy.int_rew_model.init_obs_queue(self._last_obs)
-            # last_obs_tensor = obs_as_tensor(self._last_obs, self.device)
-            # self.rl_policy.int_rew_model.init_novel_experience_memory(last_obs_tensor, 
-            #                                                        self._last_model_mems,
-            #                                                        device=self.device)
             self._last_global_novelty = np.zeros(self.n_envs, dtype=np.float32)
         
     def init_on_rollout_start(self):
@@ -454,134 +457,6 @@ class RewardModelTrainer(BaseAlgorithm):
             if self.local_logger is not None:
                 self.local_logger.write(log_data, log_type='rm_rollout')
 
-    def create_intrinsic_rewards(self, new_obs, actions, dones):
-        if self.int_rew_source == ModelType.NoModel:
-            intrinsic_rewards = np.zeros([self.n_envs], dtype=float)
-            model_mems = None
-            return intrinsic_rewards, model_mems
-
-        # Prepare input tensors for IR generation
-        with th.no_grad():
-            curr_obs_tensor = obs_as_tensor(self._last_obs, self.device)
-            next_obs_tensor = obs_as_tensor(new_obs, self.device)
-            curr_act_tensor = th.as_tensor(actions, dtype=th.int64, device=self.device)
-            done_tensor = th.as_tensor(dones, dtype=th.int64, device=self.device)
-
-            if self.rl_policy.use_model_rnn:
-                last_model_mem_tensor = self._last_model_mems
-                if self.int_rew_source in [ModelType.RND, ModelType.NGU, ModelType.NovelD]:
-                    if self.rl_policy.rnd_use_policy_emb:
-                        last_model_mem_tensor = self._last_policy_mems
-            else:
-                last_model_mem_tensor = None
-
-            if self.rl_policy.use_status_predictor:
-                key_status_tensor = th.as_tensor(self.curr_key_status, dtype=th.int64, device=self.device)
-                door_status_tensor = th.as_tensor(self.curr_door_status, dtype=th.int64, device=self.device)
-                target_dists_tensor = th.as_tensor(self.curr_target_dists, dtype=th.float32, device=self.device)
-            else:
-                key_status_tensor = None
-                door_status_tensor = None
-                target_dists_tensor = None
-
-        # Aegis
-        if self.int_rew_source in [ModelType.AEGIS, ModelType.AEGIS_alt, ModelType.AEGIS_global_only, ModelType.AEGIS_local_only]:
-            intrinsic_rewards, model_mems, last_global_novelty = self.rl_policy.int_rew_model.get_intrinsic_rewards(
-                curr_obs=curr_obs_tensor,
-                next_obs=next_obs_tensor,
-                last_mems=last_model_mem_tensor,
-                curr_act=curr_act_tensor,
-                curr_dones=done_tensor,
-                obs_history=self.episodic_obs_emb_history,
-                trj_history=self.episodic_trj_emb_history,
-                last_global_novelty=self._last_global_novelty,
-                stats_logger=self.rollout_stats,
-                int_rew_source=self.int_rew_source
-            )
-            self._last_global_novelty = last_global_novelty # update global novelty for next step
-            self.rl_policy.int_rew_model.update_obs_queue(
-                iteration=self.iteration,
-                intrinsic_rewards=intrinsic_rewards,
-                ir_mean=self.preference_buffer.int_rew_stats.mean,
-                new_obs=new_obs,
-                stats_logger=self.rollout_stats
-            )
-        # DEIR / Plain discriminator model
-        elif self.int_rew_source in [ModelType.DEIR, ModelType.PlainDiscriminator]:
-            intrinsic_rewards, model_mems = self.rl_policy.int_rew_model.get_intrinsic_rewards(
-                curr_obs=curr_obs_tensor,
-                next_obs=next_obs_tensor,
-                last_mems=last_model_mem_tensor,
-                obs_history=self.episodic_obs_emb_history,
-                trj_history=self.episodic_trj_emb_history,
-                plain_dsc=bool(self.int_rew_source == ModelType.PlainDiscriminator),
-            )
-            # Insert obs into the Discriminator's obs queue
-            # Algorithm A2 in the Technical Appendix of DEIR paper
-            self.rl_policy.int_rew_model.update_obs_queue(
-                iteration=self.iteration,
-                intrinsic_rewards=intrinsic_rewards,
-                ir_mean=self.preference_buffer.int_rew_stats.mean,
-                new_obs=new_obs,
-                stats_logger=self.rollout_stats
-            )
-        # Plain forward / inverse model
-        elif self.int_rew_source in [ModelType.PlainForward, ModelType.PlainInverse]:
-            intrinsic_rewards, model_mems = self.rl_policy.int_rew_model.get_intrinsic_rewards(
-                curr_obs=curr_obs_tensor,
-                next_obs=next_obs_tensor,
-                last_mems=last_model_mem_tensor,
-                curr_act=curr_act_tensor,
-                curr_dones=done_tensor,
-                obs_history=self.episodic_obs_emb_history,
-                key_status=key_status_tensor,
-                door_status=door_status_tensor,
-                target_dists=target_dists_tensor,
-                stats_logger=self.rollout_stats
-            )
-        # ICM
-        elif self.int_rew_source == ModelType.ICM:
-            intrinsic_rewards, model_mems = self.rl_policy.int_rew_model.get_intrinsic_rewards(
-                curr_obs=curr_obs_tensor,
-                next_obs=next_obs_tensor,
-                last_mems=last_model_mem_tensor,
-                curr_act=curr_act_tensor,
-                curr_dones=done_tensor,
-                stats_logger=self.rollout_stats
-            )
-        # RND
-        elif self.int_rew_source == ModelType.RND:
-            intrinsic_rewards, model_mems = self.rl_policy.int_rew_model.get_intrinsic_rewards(
-                curr_obs=curr_obs_tensor,
-                last_mems=last_model_mem_tensor,
-                curr_dones=done_tensor,
-                stats_logger=self.rollout_stats
-            )
-        # NGU
-        elif self.int_rew_source == ModelType.NGU:
-            intrinsic_rewards, model_mems = self.rl_policy.int_rew_model.get_intrinsic_rewards(
-                curr_obs=curr_obs_tensor,
-                next_obs=next_obs_tensor,
-                last_mems=last_model_mem_tensor,
-                curr_act=curr_act_tensor,
-                curr_dones=done_tensor,
-                obs_history=self.episodic_obs_emb_history,
-                stats_logger=self.rollout_stats
-            )
-        # NovelD
-        elif self.int_rew_source == ModelType.NovelD:
-            return self.rl_policy.int_rew_model.get_intrinsic_rewards(
-                curr_obs=curr_obs_tensor,
-                next_obs=next_obs_tensor,
-                last_mems=last_model_mem_tensor,
-                curr_dones=done_tensor,
-                stats_logger=self.rollout_stats
-            )
-        else:
-            raise NotImplementedError
-        
-        return intrinsic_rewards, model_mems
-
     def collect_rollouts(
         self,
         env: VecEnv,
@@ -632,11 +507,12 @@ class RewardModelTrainer(BaseAlgorithm):
             if self.env_render:
                 env.render()
 
-            # IR Generation
-            intrinsic_rewards, model_mems = \
-                self.create_intrinsic_rewards(new_obs, actions, dones)
+            # Reward learning does not use intrinsic rewards: the RL agent's intrinsic reward model (and its
+            # novelty memory, shared with RL training) is not involved in collecting preference data
+            intrinsic_rewards = np.zeros(self.n_envs, dtype=np.float32)
+            model_mems = None
 
-            # Log after the transition and IR generation
+            # Log after the transition
             self.log_after_transition(rewards, intrinsic_rewards)
 
             # Clear episodic memories when an episode ends
@@ -997,12 +873,16 @@ class RewardModelTrainer(BaseAlgorithm):
         # Train Reward model
         for epoch in range(self.reward_epochs):
             # --- Training phase ---
+            self.policy.train()
             for traj_data in self.preference_buffer.get(self.reward_batch_size):
                 self.policy.optimize(traj_data=traj_data, stats_logger=self.training_stats)
             train_losses=self.training_stats.data['rew_model_loss']
             avg_train_loss = sum(train_losses) / len(train_losses)
             
             # --- Validation phase ---
+            # In eval mode, so that the validation data neither uses nor updates the batch statistics of the
+            # normalisation layers
+            self.policy.eval()
             val_losses = []
             for val_traj_data in self.val_buffer.get(self.reward_batch_size):  # separate validation buffer
                 val_loss, _, _ = self.policy.evaluate(val_traj_data)
@@ -1043,6 +923,8 @@ class RewardModelTrainer(BaseAlgorithm):
                 self.local_logger.write(log_data, log_type='rm_train')
         if best_model_state is not None:
             self.policy.load_state_dict(best_model_state)
+        # The trained model is used for inference (rewards for RL), see `PPORollout.collect_rollouts`
+        self.policy.eval()
         return epoch+1, best_val_loss
         
     def save(self, path: str, include: Optional[Iterable[str]] = None, exclude: Optional[Iterable[str]] = None,) -> None:

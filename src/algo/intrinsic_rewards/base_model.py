@@ -1,3 +1,4 @@
+import copy
 import gymnasium as gym
 import numpy as np
 
@@ -74,6 +75,34 @@ class IntrinsicRewardBaseModel(nn.Module):
         self.constant_zero = th.zeros(1, dtype=th.float)
         self.constant_one = th.ones(1, dtype=th.float)
 
+
+    # Non-parameter state accumulated during training (the weights are saved with the policy's state_dict, and the
+    # optimizers by the trainers): running statistics and episodic records of the different methods
+    CHECKPOINT_ATTRIBUTES = ('obs_queue_filled', 'obs_queue_pos', 'aegis_moving_avg_dists',
+                             'rnd_err_running_stats', 'ngu_moving_avg_dists', 'noveld_visited_obs')
+
+    def get_checkpoint_state(self) -> Dict[str, Any]:
+        """State to save with model checkpoints, so that a loaded model continues exactly as before saving."""
+        state = {name: copy.deepcopy(getattr(self, name)) for name in self.CHECKPOINT_ATTRIBUTES if hasattr(self, name)}
+        if hasattr(self, 'obs_queue'):
+            # Observation queue (AEGIS / DEIR): only the filled entries
+            queue = self.obs_queue[:min(self.obs_queue_filled, len(self.obs_queue))]
+            if queue.size and queue.min() >= 0 and queue.max() <= 255 and np.array_equal(queue, np.round(queue)):
+                queue = queue.astype(np.uint8)  # Lossless for integer observations (e.g. MiniGrid without noise)
+            state['obs_queue'] = queue.copy()
+        return state
+
+    def set_checkpoint_state(self, state: Dict[str, Any]) -> None:
+        for name, value in state.items():
+            if name != 'obs_queue':
+                setattr(self, name, value)
+        if 'obs_queue' in state:
+            queue = state['obs_queue']
+            if len(queue) > len(self.obs_queue):
+                raise ValueError(f"The saved observation queue ({len(queue)} entries) does not fit in the current "
+                                 f"one ({len(self.obs_queue)} entries)")
+            self.obs_queue[:] = 0
+            self.obs_queue[:len(queue)] = queue
 
     def _build(self) -> None:
         self.model_cnn_features_extractor_kwargs.update(dict(

@@ -21,6 +21,8 @@ class TrajectoryData(NamedTuple):
     curr_obs: th.Tensor
     actions: th.Tensor
     last_mems: th.Tensor
+    # True for the steps of the episode, False for the padding up to the longest episode
+    mask: Optional[th.Tensor] = None
 
 class PreferenceBufferSamples(NamedTuple):
     data1: TrajectoryData

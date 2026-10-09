@@ -3,6 +3,7 @@ import numpy as np
 import time
 import torch as th
 import wandb
+import warnings
 
 from minigrid.core.world_object import Key, Door, Goal
 from matplotlib import pyplot as plt
@@ -19,8 +20,15 @@ from stable_baselines3.common.type_aliases import GymEnv, MaybeCallback, Schedul
 from stable_baselines3.common.utils import obs_as_tensor, safe_mean
 from stable_baselines3.common.vec_env import VecEnv
 from stable_baselines3.common.callbacks import EvalCallback
+from stable_baselines3.common.save_util import load_from_zip_file
 
-from typing import Any, Dict, Iterable, Optional, Tuple, Type, Union
+from typing import Any, Dict, Iterable, List, Optional, Tuple, Type, Union
+
+# Statistics that the rollout buffer accumulates across rollouts (its other attributes are configuration,
+# or data that is reset at the start of every rollout)
+ROLLOUT_BUFFER_STATE = ('int_rew_stats', 'rm_rew_stats', 'advantage_stats', 'int_rew_mean', 'int_rew_std',
+                        'rm_rew_mean', 'rm_rew_std', 'adv_mean', 'adv_std', 'ir_mean_buffer', 'ir_std_buffer',
+                        'first_update', 'curr_timesteps')
 
 
 class PPORollout(BaseAlgorithm):
@@ -131,6 +139,9 @@ class PPORollout(BaseAlgorithm):
             self._setup_model()
 
     def _setup_model(self) -> None:
+        # Rollout buffer of a loaded checkpoint (SB3's `load` restores the saved attributes before `_setup_model`)
+        restored_buffer = self.__dict__.get("ppo_rollout_buffer")
+
         self._setup_lr_schedule()
         set_random_seed(self.seed)
         self.policy = self.policy_class(  # pytype:disable=not-instantiable
@@ -174,6 +185,18 @@ class PPORollout(BaseAlgorithm):
             curr_timesteps = self.num_timesteps,
             total_timesteps = self.total_timesteps
         )
+        if restored_buffer is not None:
+            self._restore_rollout_buffer_state(restored_buffer)
+
+    def _restore_rollout_buffer_state(self, restored_buffer: PPORolloutBuffer) -> None:
+        # Continue with the statistics accumulated before saving (as a run that was never saved and loaded)
+        for name in ROLLOUT_BUFFER_STATE:
+            if hasattr(restored_buffer, name):
+                setattr(self.ppo_rollout_buffer, name, getattr(restored_buffer, name))
+        # Their momentums follow the current configuration
+        self.ppo_rollout_buffer.int_rew_stats.momentum = self.int_rew_momentum
+        self.ppo_rollout_buffer.rm_rew_stats.momentum = self.rm_rew_momentum
+        self.ppo_rollout_buffer.advantage_stats.momentum = self.adv_momentum
 
 
     def on_training_start(self):
@@ -689,6 +712,10 @@ class PPORollout(BaseAlgorithm):
         # For Debugging: if reward model is not used, set it to None to avoid unnecessary computation
         if reward_model is not None and self.rm_rew_coef == 0:
             reward_model = None
+        if reward_model is not None:
+            # Rewards from the trained model: the normalisation layers must use their learned statistics, not the
+            # statistics of each step's batch of envs (and must not update them)
+            reward_model.policy.eval()
             
         n_steps = 0
         self.ppo_rollout_buffer.reset()
@@ -884,33 +911,52 @@ class PPORollout(BaseAlgorithm):
         callback.on_training_end()
         return self
 
+    def _get_optimizer_state_names(self) -> List[str]:
+        """Optimizers saved with checkpoints, in addition to the policy (and IR model) parameters."""
+        names = []
+        int_rew_model = getattr(getattr(self, "policy", None), "int_rew_model", None)
+        for name in ("model_optimizer", "predictor_optimizer"):
+            if int_rew_model is not None and hasattr(int_rew_model, name):
+                names.append(f"policy.int_rew_model.{name}")
+        return names
+
     def _get_torch_save_params(self):
-        """
-        Overrides the default save behavior to ensure the custom 
-        intrinsic reward models and RNNs are included in the .zip file.
-        """
-        # Get the standard PPO policy parameters
+        # The policy's state_dict includes the parameters of the IR model and of the RNNs (submodules)
         state_dicts, pytorch_variables = super()._get_torch_save_params()
-        
-        # Tell SB3 to save the intrinsic reward model!
-        if hasattr(self, 'policy.int_rew_model'):
-            state_dicts.append('policy.int_rew_model')
-            
-        # Also ensure your custom RNNs are saved, just in case!
-        if hasattr(self, 'policy.policy_rnns'):
-            state_dicts.append('policy.policy_rnns')
-            
+        missing = getattr(self, "_missing_state_dicts", ())
+        state_dicts = state_dicts + [name for name in self._get_optimizer_state_names() if name not in missing]
         return state_dicts, pytorch_variables
-    
+
+    def set_parameters(self, load_path_or_dict, exact_match: bool = True, device: Union[th.device, str] = "auto") -> None:
+        # Checkpoints saved by earlier versions do not contain the optimizers' states
+        params = load_path_or_dict
+        if not isinstance(params, dict):
+            _, params, _ = load_from_zip_file(params, device=device)
+        self._missing_state_dicts = [name for name in self._get_optimizer_state_names() if name not in params]
+        if self._missing_state_dicts:
+            warnings.warn(f"The checkpoint does not contain {self._missing_state_dicts} (saved by an earlier version): "
+                          f"these optimizers start from scratch.")
+        try:
+            super().set_parameters(params, exact_match=exact_match, device=device)
+        finally:
+            self._missing_state_dicts = []
+
     def save(self, save_path: str, include: Optional[Iterable[str]] = None, exclude: Optional[Iterable[str]] = None,) -> None:
         include_list = list(include) if include is not None else []
         include_list.extend([
             "episodic_obs_emb_history", 
             "episodic_trj_emb_history", 
             "_last_policy_mems", 
-            "_last_model_mems"
+            "_last_model_mems",
+            "_int_rew_model_state",
         ])
-        super().save(save_path, include=include_list, exclude=exclude)
+        # Non-parameter state of the IR model (e.g. AEGIS/DEIR observation queue, running statistics)
+        int_rew_model = getattr(self.policy, "int_rew_model", None)
+        self._int_rew_model_state = int_rew_model.get_checkpoint_state() if int_rew_model is not None else None
+        try:
+            super().save(save_path, include=include_list, exclude=exclude)
+        finally:
+            self._int_rew_model_state = None
 
     @classmethod
     def load(cls, load_path: str, env=None, device="auto", custom_objects=None, **kwargs):
@@ -926,4 +972,13 @@ class PPORollout(BaseAlgorithm):
             custom_objects=custom_objects, 
             **kwargs
         )
+        # Restore the IR model's non-parameter state
+        int_rew_model_state = model.__dict__.pop("_int_rew_model_state", None)
+        int_rew_model = getattr(model.policy, "int_rew_model", None)
+        if int_rew_model is not None:
+            if int_rew_model_state is None:
+                warnings.warn("The checkpoint does not contain the IR model's state (e.g. the AEGIS/DEIR observation "
+                              "queue), as it was saved by an earlier version: it starts from scratch.")
+            else:
+                int_rew_model.set_checkpoint_state(int_rew_model_state)
         return model

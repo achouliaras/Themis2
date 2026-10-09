@@ -123,7 +123,7 @@ def generate_trajectories(config):
             # No training here, so a minimal replay buffer is allocated
             trainer_kwargs['buffer_size'] = 1
 
-        if config.reward_learning_frequency >= config.total_steps or config.reward_learning_frequency == -1 and config.curr_iter > 0:
+        if (config.reward_learning_frequency >= config.total_steps or config.reward_learning_frequency == -1) and config.curr_iter > 0:
             # It's Human Teacher setting and there is at least one pretrained model.
             # Load latest trained model chechpoint instead of pretrained model, to resume interrupted training.
             search_pattern = os.path.join(config.log_dir, 'train_models', 'train_model_*')

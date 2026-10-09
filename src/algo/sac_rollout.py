@@ -284,6 +284,10 @@ class SACRollout(PPORollout):
         # For Debugging: if reward model is not used, set it to None to avoid unnecessary computation
         if reward_model is not None and self.rm_rew_coef == 0:
             reward_model = None
+        if reward_model is not None:
+            # Rewards from the trained model: the normalisation layers must use their learned statistics, not the
+            # statistics of each step's batch of envs (and must not update them)
+            reward_model.policy.eval()
 
         n_steps = 0
         callback.on_rollout_start()
@@ -402,6 +406,7 @@ class SACRollout(PPORollout):
         # Relabel the replay buffer whenever the reward model has changed since last time
         if reward_model is None or self.rm_rew_coef == 0:
             return
+        reward_model.policy.eval()  # As in `collect_rollouts`
         fingerprint = self._get_reward_model_fingerprint(reward_model)
         if fingerprint != self._rm_fingerprint:
             self.replay_buffer.relabel_rm_rewards(reward_model.policy, batch_size=max(self.batch_size, 1024))

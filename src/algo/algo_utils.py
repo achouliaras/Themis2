@@ -88,7 +88,7 @@ def sac_options(func):
         click.option('--target_entropy_scale', default=0.3, type=float, help='[SAC] Target entropy as a fraction of log(n_actions) (discrete actions)'),
         click.option('--backup_entropy', default=True, type=bool, help='[SAC] Whether to include the entropy bonus in the TD targets (disable for sparse terminal rewards)'),
         click.option('--sac_max_grad_norm', default=-1.0, type=float, help='[SAC] Maximum norm of gradients of the actor and critics (-1: disabled)'),
-        click.option('--save_replay_buffer', default=1, type=int, help='[SAC] Whether to save/load the latest replay buffer with the model checkpoints'),
+        click.option('--save_replay_buffer', default=1, type=int, help='[SAC] Whether to save/load the replay buffer with each model checkpoint'),
     ])
 
 
@@ -242,24 +242,42 @@ def get_trainer_kwargs(config, policy_kwargs, env, **overrides) -> dict:
     return get_ppo_trainer_kwargs(config, policy_kwargs, env, **overrides)
 
 
-def get_replay_buffer_path(config) -> str:
-    """Latest SAC replay buffer, saved next to the model checkpoints."""
-    return os.path.join(config.log_dir, 'replay_buffer.pkl')
+def get_replay_buffer_path(config, checkpoint_path: str) -> str:
+    """
+    SAC replay buffer saved with a model checkpoint: <log_dir>/replay_buffers/<checkpoint name>.pkl.
+    Each checkpoint has its own buffer, so that loading a checkpoint restores the buffer of that moment.
+    (A separate folder keeps the buffers out of the `pretrain_model_*` / `train_model_*` checkpoint searches.)
+    """
+    name = os.path.basename(checkpoint_path)
+    if name.endswith('.zip'):
+        name = name[:-len('.zip')]
+    return os.path.join(config.log_dir, 'replay_buffers', f'{name}.pkl')
 
 
 def save_checkpoint(model, path: str, config) -> None:
     """Saves the model, and the replay buffer for off-policy algorithms."""
+    buffer_path = get_replay_buffer_path(config, path)
+    if isinstance(model, SACTrainer) and os.path.exists(buffer_path):
+        # A buffer left by an earlier save of this checkpoint must not be loaded with the new one
+        # (when this save skips the buffer or is interrupted before writing it)
+        os.remove(buffer_path)
     model.save(path=path)
     if isinstance(model, SACTrainer) and getattr(config, 'save_replay_buffer', 1):
-        model.save_replay_buffer(get_replay_buffer_path(config))
-        print(f"Replay buffer saved to {get_replay_buffer_path(config)}")
+        os.makedirs(os.path.dirname(buffer_path), exist_ok=True)
+        model.save_replay_buffer(buffer_path)
+        print(f"Replay buffer saved to {buffer_path}")
 
 
-def load_replay_buffer_if_available(model, config) -> None:
+def load_replay_buffer_if_available(model, config, checkpoint_path: str) -> None:
+    """Loads the replay buffer saved with the checkpoint at `checkpoint_path`, if there is one."""
     if isinstance(model, SACTrainer) and getattr(config, 'save_replay_buffer', 1):
-        buffer_path = get_replay_buffer_path(config)
+        buffer_path = get_replay_buffer_path(config, checkpoint_path)
         if not os.path.exists(buffer_path):
-            print(f"No replay buffer found at {buffer_path}. Starting with an empty replay buffer.")
+            message = f"No replay buffer saved with {checkpoint_path} (expected at {buffer_path})."
+            if os.path.exists(os.path.join(config.log_dir, 'replay_buffer.pkl')):
+                # Earlier versions kept a single buffer per run, overwritten at every checkpoint
+                message += " The replay_buffer.pkl of earlier versions is not used, as it may belong to a later checkpoint."
+            print(f"{message} Starting with an empty replay buffer.")
             return
         try:
             model.load_replay_buffer(buffer_path)

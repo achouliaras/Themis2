@@ -99,6 +99,13 @@ class PreferenceBuffer(BaseBuffer):
             self.curr_door_status = np.zeros((self.buffer_size, self.n_envs), dtype=np.int32)
             self.curr_target_dists = np.zeros((self.buffer_size, self.n_envs, 3), dtype=np.float32)
         # self.generator_ready = False
+        # The episode index refers to positions in the arrays above, so it is cleared with them
+        # (episode ids are local to the data collected since the last reset)
+        self.episode_index_dict = {}
+        self.next_episode_id = 0
+        self.episode_ids = np.array([], dtype=np.int32)
+        self.episode_index = np.empty((0, 2), dtype=np.int32)
+        self.episode_envs = np.array([], dtype=np.int32)
         super(PreferenceBuffer, self).reset()
     
 
@@ -191,12 +198,14 @@ class PreferenceBuffer(BaseBuffer):
             curr_obs=th.tensor(self.obs1_array[batch_inds], dtype=th.float32).to(self.device),
             actions=th.tensor(self.acts1_array[batch_inds], dtype=th.float32).to(self.device),
             last_mems=th.tensor(self.mems1_array[batch_inds], dtype=th.float32).to(self.device),
+            mask=th.tensor(self.mask1_array[batch_inds], dtype=th.bool).to(self.device),
         )
 
         data2 = TrajectoryData(
             curr_obs=th.tensor(self.obs2_array[batch_inds], dtype=th.float32).to(self.device),
             actions=th.tensor(self.acts2_array[batch_inds], dtype=th.float32).to(self.device),
             last_mems=th.tensor(self.mems2_array[batch_inds], dtype=th.float32).to(self.device),
+            mask=th.tensor(self.mask2_array[batch_inds], dtype=th.bool).to(self.device),
         )
 
         labels = th.tensor(self.labels_array[batch_inds], dtype=th.float32).to(self.device)
@@ -259,20 +268,20 @@ class PreferenceBuffer(BaseBuffer):
         done_envs = done_envs[done_order]
         done_steps = done_steps[done_order]
 
-        # Split by environment
-        env_start_splits = np.split(start_steps, np.flatnonzero(np.diff(start_envs)) + 1)
-        env_done_splits = np.split(done_steps, np.flatnonzero(np.diff(done_envs)) + 1)
-        env_ids_unique = np.unique(start_envs)
-
         self.episode_index_dict = getattr(self, "episode_index_dict", {})
         next_id = getattr(self, "next_episode_id", 0)
         new_episodes = []
 
-        # Vectorized matching: first done after each start
-        for env_idx, starts_env, dones_env in zip(env_ids_unique, env_start_splits, env_done_splits):
-            # For each start, find first done > start
+        # Vectorized matching: first done after each start, within the same environment
+        # (an env can have starts without dones, e.g. an episode still running when collection ended)
+        for env_idx in np.unique(start_envs):
+            starts_env = start_steps[start_envs == env_idx]
+            dones_env = done_steps[done_envs == env_idx]
+            if dones_env.size == 0:
+                continue  # incomplete episode
+            # For each start, find first done >= start (an episode of one step starts and ends on the same row)
             # Broadcasting comparison -> (n_starts, n_dones)
-            after_mask = dones_env[None, :] > starts_env[:, None]
+            after_mask = dones_env[None, :] >= starts_env[:, None]
             # Get index of first True per row (if any)
             first_done_idx = after_mask.argmax(axis=1)
             valid_mask = after_mask.any(axis=1)
@@ -328,6 +337,14 @@ class PreferenceBuffer(BaseBuffer):
         return pair_indices
 
 
+    def _check_episode_slice(self, episode_id, start, end, env) -> None:
+        # Each indexed slice must hold exactly one complete episode of the collected data
+        upper_bound = self.buffer_size if self.full else self.pos
+        if not (0 <= start < end <= upper_bound) or not self.episode_starts[start, env] \
+                or not self.episode_dones[end - 1, env]:
+            raise ValueError(f"Episode {episode_id} indexes rows [{start}, {end}) of env {env}, which do not hold "
+                             f"a complete collected episode (collected rows: {upper_bound})")
+
     def prepare_pair_data(self, 
         pair_indices: np.ndarray,
         pair_mask: Optional[np.ndarray] = None,
@@ -353,6 +370,8 @@ class PreferenceBuffer(BaseBuffer):
             start2, end2 = self.episode_index[idx2]
             env1 = self.episode_envs[idx1]
             env2 = self.episode_envs[idx2]
+            self._check_episode_slice(idx1, start1, end1, env1)
+            self._check_episode_slice(idx2, start2, end2, env2)
 
             # Observations
             obs1_list.append(self.observations[start1:end1, env1])
@@ -403,6 +422,8 @@ class PreferenceBuffer(BaseBuffer):
         self.acts2_array = acts2_padded.copy()
         self.mems1_array = mems1_padded.copy()
         self.mems2_array = mems2_padded.copy()
+        self.mask1_array = mask1.copy()
+        self.mask2_array = mask2.copy()
         self.labels_array = labels.copy()
 
         # # # --- Convert all to tensors on device ---

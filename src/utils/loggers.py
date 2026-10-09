@@ -53,8 +53,12 @@ class LocalLogger(object):
         self.created.clear()
         print(f"Flushed target logs in {self.path}")
     
-    def truncate(self, target_value: float, prefix: str = None):
-        """Truncates rollout.csv and train.csv in the logger's directory based on the time/total_timesteps column."""
+    def truncate(self, target_value: float, prefix: str = None, keep_target: bool = True):
+        """
+        Truncates rollout.csv and train.csv in the logger's directory based on the time/total_timesteps column.
+        Keeps the rows up to the first one at (or past) `target_value`, or, without `keep_target`, only the rows before
+        `target_value` (to replace everything logged at that step).
+        """
         prefix = prefix + '_' if prefix else ''
         files_to_truncate = [f'{prefix}rollout.csv', f'{prefix}train.csv']
         
@@ -74,6 +78,9 @@ class LocalLogger(object):
             
             with open(log_path, 'w') as f:
                 for i, line in enumerate(lines):
+                    if not keep_target and i > 0 and float(line.strip().split(',')[col_idx]) >= target_value:
+                        print(f"Truncated {filename} before timestep {target_value}")
+                        break
                     f.write(line)
                     # Stop writing if we hit or pass the target timestep
                     if i > 0 and float(line.strip().split(',')[col_idx]) >= target_value:

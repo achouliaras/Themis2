@@ -382,8 +382,14 @@ def test_learn_with_reward_model(minigrid_env):
     original_relabel = model.replay_buffer.relabel_rm_rewards
     model.replay_buffer.relabel_rm_rewards = lambda *a, **k: relabel_calls.append(1) or original_relabel(*a, **k)
 
+    ensemble.train()  # As after training or loading
+    bn_stats = {k: v.clone() for k, v in ensemble.state_dict().items() if 'running' in k}
     model.learn(total_timesteps=64, init=False, reset_num_timesteps=False, reward_model=reward_model)
     assert model.replay_buffer.use_rm_rewards and len(relabel_calls) == 1
+    # The RM gives rewards in eval mode: its normalisation layers keep their learned statistics
+    assert not ensemble.training
+    for k, v in bn_stats.items():
+        th.testing.assert_close(ensemble.state_dict()[k], v, msg=k)
     n_stored = model.replay_buffer.size()
     rm_rewards = model.replay_buffer.rm_rewards[:n_stored]
     # All transitions, including those collected before the reward model existed, carry RM rewards

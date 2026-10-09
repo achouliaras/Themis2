@@ -13,6 +13,7 @@ from stable_baselines3.common.vec_env import VecTransposeImage
 from torch import nn
 
 from src.algo import algo_utils
+from src.algo.buffers.preference_buffer import PreferenceBuffer
 from src.algo.common_models.cnns import BatchNormCnnFeaturesExtractor
 from src.algo.ppo_model import PPOModel
 from src.algo.ppo_trainer import PPOTrainer
@@ -191,37 +192,45 @@ def test_log_dir_defaults_to_ppo(tmp_path):
 # Human preference data
 # ----------------------------------------------------------------------------------------------------
 
-@pytest.fixture
-def reward_trainer():
+def make_reward_trainer(int_rew_source=ModelType.NoModel, rm_init_from_rl='none'):
     # Image observations are transposed to channel-first, as done by the RL trainers
     env = VecTransposeImage(make_minigrid_env(n_envs=1))
-    rl_policy = PPOModel(env.observation_space, env.action_space, lambda _: 3e-4, **make_policy_kwargs(n_envs=1))
+    rl_policy = PPOModel(env.observation_space, env.action_space, lambda _: 3e-4,
+                         **make_policy_kwargs(int_rew_source, n_envs=1))
     rm_policy_kwargs = dict(
         optimizer_kwargs=dict(eps=1e-5),
         model_cnn_features_extractor_class=BatchNormCnnFeaturesExtractor,
         model_cnn_features_extractor_kwargs=dict(features_dim=FEATURES_DIM, activation_fn=nn.ReLU, model_type=0),
         model_features_dim=FEATURES_DIM, model_latents_dim=32, use_model_rnn=1, ensemble_size=2,
     )
+    # Same intrinsic reward source as the RL agent, as in `train.py`
     trainer = RewardModelTrainer(policy=MLPEnsemble, env=env, rl_policy=rl_policy, preference_buffer_capacity=20,
-                                 policy_kwargs=rm_policy_kwargs, _init_setup_model=False)
+                                 policy_kwargs=rm_policy_kwargs, int_rew_source=int_rew_source,
+                                 rm_init_from_rl=rm_init_from_rl, _init_setup_model=False)
     rl_policy.to(trainer.device)  # As the policy of a trained RL agent
     # Same setup as in `learn_from_human`
     trainer.n_envs = 1
     trainer.synthetic_teacher = False
     trainer._setup_model()
+    return trainer
+
+
+@pytest.fixture
+def reward_trainer():
+    trainer = make_reward_trainer()
     yield trainer
-    env.close()
+    trainer.env.close()
 
 
-def write_trajectories(data_dir, names_and_lengths):
-    """Writes trajectories in the format of `generate_trajectories.py`."""
+def write_trajectories(data_dir, names_and_lengths, incomplete=()):
+    """Writes trajectories in the format of `generate_trajectories.py` (those named in `incomplete` never end)."""
     traj_dir = data_dir / "traj_data"
     traj_dir.mkdir(parents=True, exist_ok=True)
     for name, length in names_and_lengths:
         episode_starts = np.zeros(length, dtype=bool)
         episode_starts[0] = True
         dones = np.zeros(length, dtype=bool)
-        dones[-1] = True
+        dones[-1] = name not in incomplete
         np.savez_compressed(
             traj_dir / f"{name}.npz",
             last_obs=np.zeros((length, 3, 7, 7), dtype=np.uint8),
@@ -296,11 +305,18 @@ def test_load_preference_data_errors(reward_trainer, tmp_path):
 
 
 def test_load_preference_data_requires_complete_episodes(reward_trainer, tmp_path):
-    # A single-step trajectory is not separated into an episode by the preference buffer
-    write_trajectories(tmp_path, [("traj00_00_00", 3), ("traj00_00_01", 1)])
+    # A trajectory without a done is not separated into an episode by the preference buffer
+    write_trajectories(tmp_path, [("traj00_00_00", 3), ("traj00_00_01", 4)], incomplete=["traj00_00_01"])
     write_labels(tmp_path, [("traj00_00_00__traj00_00_01.mp4", "Left", 0, 0)])
     with pytest.raises(ValueError, match="one episode per trajectory file"):
         reward_trainer.load_preference_data(str(tmp_path), str(tmp_path))
+
+
+def test_load_preference_data_accepts_single_step_episodes(reward_trainer, tmp_path):
+    write_trajectories(tmp_path, [("traj00_00_00", 3), ("traj00_00_01", 1)])
+    write_labels(tmp_path, [("traj00_00_00__traj00_00_01.mp4", "Left", 0, 0)])
+    reward_trainer.load_preference_data(str(tmp_path), str(tmp_path))
+    np.testing.assert_array_equal(reward_trainer.preference_buffer.episode_index, [[0, 3], [3, 4]])
 
 
 # ----------------------------------------------------------------------------------------------------
@@ -320,6 +336,272 @@ def test_synthetic_reward_learning_logs_rl_timesteps(reward_trainer, monkeypatch
     reward_trainer.add_rl_policy_models(rl_policy=reward_trainer.rl_policy)  # As in `train.py`
     reward_trainer.learn_from_synthetic(episode_num=8, pair_num=16, timestep_log=12345)
     assert received['timestep_log'] == 12345
+
+
+def test_reward_model_loss_ignores_padding(reward_trainer):
+    # Episodes are padded to the longest episode of the pairs: the loss of a pair must not depend on the padding
+    policy = reward_trainer.policy
+    policy.eval()
+    device = reward_trainer.device
+    rng = np.random.default_rng(0)
+    lengths = (3, 5)
+    obs = [th.as_tensor(rng.integers(0, 10, (n, 3, 7, 7)), dtype=th.float32) for n in lengths]
+    acts = [th.as_tensor(rng.integers(0, 3, n), dtype=th.int64) for n in lengths]
+    mems = [th.as_tensor(rng.normal(size=(n, 1, FEATURES_DIM)), dtype=th.float32) for n in lengths]
+    labels = th.ones(1, device=device)
+
+    def padded(x, max_len):
+        out = th.zeros((max_len,) + tuple(x.shape[1:]), dtype=x.dtype)
+        out[:len(x)] = x
+        return out[None].to(device)
+
+    def loss(max_len1, max_len2):
+        # Each side of the pairs is padded to its own longest episode
+        masks = [(th.arange(m) < n)[None].to(device) for m, n in zip((max_len1, max_len2), lengths)]
+        with th.no_grad():
+            return policy._get_training_losses(
+                padded(obs[0], max_len1), padded(obs[1], max_len2),
+                padded(acts[0], max_len1).flatten(), padded(acts[1], max_len2).flatten(), labels,
+                padded(mems[0], max_len1), padded(mems[1], max_len2), masks[0], masks[1])[0]
+
+    # The loss of the episode returns, computed without any padding
+    with th.no_grad():
+        returns = [policy.r_hat_members(o.to(device), a.to(device), m.to(device)).mean(dim=0).sum()
+                   for o, a, m in zip(obs, acts, mems)]
+    # Label 1: the second trajectory is preferred
+    expected = th.nn.functional.binary_cross_entropy_with_logits((returns[1] - returns[0]).reshape(1), labels)
+    for max_lens in [(3, 5), (12, 12), (4, 9)]:
+        th.testing.assert_close(loss(*max_lens), expected)
+
+
+def test_reward_model_learns_the_labelled_preferences(reward_trainer):
+    # Preferences as stored by both teachers: 'Left' = 0 and 'Right' = 1 for humans, 1*(return1 < return2) for the
+    # synthetic teacher. After training, the RM must rank the preferred episode of each pair higher.
+    trainer = reward_trainer
+    add_episodes(trainer.preference_buffer, [4] * 8)
+    trainer.preference_buffer.separate_episodes()
+    rng = np.random.default_rng(0)
+    obs = trainer.preference_buffer.observations
+    # Episode k has observations filled with k, so the episodes are told apart by their content
+    for k, (start, end) in enumerate(trainer.preference_buffer.episode_index):
+        obs[start:end] = k
+    pairs = np.array([[i, j] for i in range(8) for j in range(8) if i != j])
+    rng.shuffle(pairs)
+    labels = (pairs[:, 0] < pairs[:, 1]).astype(np.float32)  # Episodes with higher ids are preferred
+    trainer.preference_buffer.prepare_pair_data(pairs, pair_labels=labels, pair_mask=np.ones(len(pairs), dtype=bool))
+    trainer.val_buffer = trainer.preference_buffer
+    trainer.train(timestep_log=0)
+
+    policy = trainer.policy
+    with th.no_grad():
+        returns = []
+        for start, end in trainer.preference_buffer.episode_index:
+            o = th.as_tensor(obs[start:end, 0], dtype=th.float32, device=trainer.device)
+            a = th.as_tensor(trainer.preference_buffer.actions[start:end, 0], dtype=th.int64, device=trainer.device).flatten()
+            m = th.as_tensor(trainer.preference_buffer.last_policy_mems[start:end, 0], dtype=th.float32, device=trainer.device)
+            returns.append(policy.r_hat_members(o, a, m).mean(dim=0).sum().item())
+    preferred = [returns[j] > returns[i] for (i, j), label in zip(pairs, labels) if label == 1.0] + \
+                [returns[i] > returns[j] for (i, j), label in zip(pairs, labels) if label == 0.0]
+    assert np.mean(preferred) > 0.9
+
+
+def test_reward_model_training_modes(reward_trainer, monkeypatch):
+    # Gradient steps in train mode; validation, and the trained model, in eval mode
+    trainer = reward_trainer
+    add_episodes(trainer.preference_buffer, [3, 4, 5, 6])
+    trainer.preference_buffer.separate_episodes()
+    trainer.preference_buffer.prepare_pair_data(np.array([[0, 1], [2, 3]]), pair_labels=np.array([1.0, 0.0], dtype=np.float32),
+                                                pair_mask=np.array([True, True]))
+    trainer.val_buffer = trainer.preference_buffer
+    modes = {'optimize': set(), 'evaluate': set()}
+    optimize, evaluate = trainer.policy.optimize, trainer.policy.evaluate
+    monkeypatch.setattr(trainer.policy, "optimize", lambda *a, **k: modes['optimize'].add(trainer.policy.training) or optimize(*a, **k))
+    monkeypatch.setattr(trainer.policy, "evaluate", lambda *a, **k: modes['evaluate'].add(trainer.policy.training) or evaluate(*a, **k))
+    trainer.policy.eval()
+    trainer.train(timestep_log=0)
+    assert modes == {'optimize': {True}, 'evaluate': {False}}
+    assert not trainer.policy.training
+
+
+def randomize_(module):
+    # Trained-like weights (PPO starts its output layers at zero)
+    with th.no_grad():
+        for param in module.parameters():
+            param.normal_(0.0, 0.3)
+
+
+def rm_inputs(trainer, n=6, seed=0):
+    rng = np.random.default_rng(seed)
+    obs = th.as_tensor(rng.integers(0, 10, (n, 3, 7, 7)), dtype=th.float32, device=trainer.device)
+    mems = th.as_tensor(rng.normal(size=(n, 1, FEATURES_DIM)), dtype=th.float32, device=trainer.device)
+    acts = th.as_tensor(rng.integers(0, trainer.action_space.n, n), dtype=th.int64, device=trainer.device)
+    return obs, mems, acts
+
+
+def assert_same_encoder(rm_policy, rl_policy):
+    for (name, p_rm), p_rl in zip(rm_policy.model_cnn_extractor.state_dict().items(),
+                                  rl_policy.features_extractor.state_dict().values()):
+        th.testing.assert_close(p_rm, p_rl, msg=name)
+    for rm_rnn, rl_rnn in zip(rm_policy.model_rnns, rl_policy.policy_rnns):
+        for (name, p_rm), p_rl in zip(rm_rnn.state_dict().items(), rl_rnn.state_dict().values()):
+            th.testing.assert_close(p_rm, p_rl, msg=name)
+    assert not any(p.requires_grad for p in rm_policy.model_cnn_extractor.parameters())
+    assert not any(p.requires_grad for rnn in rm_policy.model_rnns for p in rnn.parameters())
+
+
+def test_reward_model_starts_from_rl_value_network():
+    trainer = make_reward_trainer(rm_init_from_rl='value')
+    try:
+        rl_policy = trainer.rl_policy
+        randomize_(rl_policy.mlp_extractor.value_latent_nn)
+        randomize_(rl_policy.value_net)
+        trainer._setup_model()  # Rebuilt as in `learn_from_human`: the RM still starts from the RL agent
+        rm_policy = trainer.policy
+        assert_same_encoder(rm_policy, rl_policy)
+
+        obs, mems, acts = rm_inputs(trainer)
+        rl_policy.eval(); rm_policy.eval()
+        with th.no_grad():
+            _, values, _, _ = rl_policy.forward(obs, mems)
+            rewards = rm_policy.r_hat_members(obs, acts, mems).squeeze(-1)  # [ensemble_size, n]
+            # The members differ only in the action term of their first layer, which keeps its own initialisation
+            assert not th.allclose(rewards[0], rewards[1])
+            n_features = rl_policy.mlp_extractor.value_latent_nn[0].in_features
+            for member in rm_policy.ensemble_nn:
+                member.nn[0].weight[:, n_features:] = 0.0
+            rewards = rm_policy.r_hat_members(obs, acts, mems).squeeze(-1)
+        # Without the action term, each member is the agent's value function
+        for member_rewards in rewards:
+            th.testing.assert_close(member_rewards, values.flatten())
+    finally:
+        trainer.env.close()
+
+
+def test_reward_model_starts_from_rl_policy_network():
+    trainer = make_reward_trainer(rm_init_from_rl='policy')
+    try:
+        rl_policy = trainer.rl_policy
+        randomize_(rl_policy.mlp_extractor.policy_latent_nn)
+        trainer._setup_model()
+        rm_policy = trainer.policy
+        assert_same_encoder(rm_policy, rl_policy)
+        rl_hidden = rl_policy.mlp_extractor.policy_latent_nn
+        n_features = rl_hidden[0].in_features
+        for member in rm_policy.ensemble_nn:
+            th.testing.assert_close(member.nn[0].weight[:, :n_features], rl_hidden[0].weight)
+            th.testing.assert_close(member.nn[0].bias, rl_hidden[0].bias)
+            for (name, p_rm), p_rl in zip(member.nn[1:-1].state_dict().items(), rl_hidden[1:].state_dict().values()):
+                th.testing.assert_close(p_rm, p_rl, msg=name)
+        # The output layers (one reward per member) keep their own initialisation
+        assert not th.allclose(rm_policy.ensemble_nn[0].nn[-1].weight, rm_policy.ensemble_nn[1].nn[-1].weight)
+    finally:
+        trainer.env.close()
+
+
+def test_reward_model_starts_from_rl_by_default_only_when_asked():
+    trainer = make_reward_trainer()
+    try:
+        rm_cnn = trainer.policy.model_cnn_extractor.state_dict()
+        rl_cnn = trainer.rl_policy.features_extractor.state_dict()
+        assert any(not th.allclose(rm_cnn[k], rl_cnn[k]) for k in rm_cnn if rm_cnn[k].is_floating_point())
+        with pytest.raises(ValueError, match="rm_init_from_rl"):
+            make_reward_trainer(rm_init_from_rl='critic')
+    finally:
+        trainer.env.close()
+
+
+def test_reward_model_from_rl_model_rejects_different_networks():
+    trainer = make_reward_trainer()
+    try:
+        rm_policy = MLPEnsemble(
+            trainer.observation_space, trainer.action_space, optimizer_kwargs=dict(eps=1e-5),
+            model_cnn_features_extractor_class=BatchNormCnnFeaturesExtractor,
+            model_cnn_features_extractor_kwargs=dict(features_dim=FEATURES_DIM, activation_fn=nn.ReLU, model_type=0),
+            model_features_dim=FEATURES_DIM, model_latents_dim=16, use_model_rnn=1, ensemble_size=2,
+        ).to(trainer.device)
+        with pytest.raises(ValueError, match="first layer"):
+            rm_policy.init_from_rl_model(trainer.rl_policy, 'value')
+    finally:
+        trainer.env.close()
+
+
+def test_reward_model_starts_from_sac_networks():
+    env = VecTransposeImage(make_minigrid_env(n_envs=1))
+    try:
+        sac = SACTrainer(policy=SACModel, env=env, run_id=0, seed=0, n_steps=16, batch_size=16, learning_starts=16,
+                         buffer_size=100, policy_kwargs=make_policy_kwargs(n_envs=1))
+        randomize_(sac.policy.actor.latent_pi)
+        randomize_(sac.policy.critic)
+        trainer = make_reward_trainer()
+        trainer.rl_policy = sac.policy.to(trainer.device)
+        for source, rl_hidden in [('policy', sac.policy.actor.latent_pi), ('value', sac.policy.critic.q_networks[0][:-1])]:
+            trainer.rm_init_from_rl = source
+            trainer._setup_model()
+            assert_same_encoder(trainer.policy, sac.policy)
+            n_features = rl_hidden[0].in_features
+            for member in trainer.policy.ensemble_nn:
+                th.testing.assert_close(member.nn[0].weight[:, :n_features], rl_hidden[0].weight)
+        trainer.env.close()
+    finally:
+        env.close()
+
+
+def test_reward_model_from_rl_model_keeps_the_encoder_during_training():
+    # The copied encoder is frozen: neither its weights nor the statistics of its normalisation layers change
+    trainer = make_reward_trainer(rm_init_from_rl='value')
+    try:
+        encoder = {k: v.clone() for k, v in trainer.policy.model_cnn_extractor.state_dict().items()}
+        add_episodes(trainer.preference_buffer, [3, 4, 5, 6])
+        trainer.preference_buffer.separate_episodes()
+        trainer.preference_buffer.prepare_pair_data(np.array([[0, 1], [2, 3]]), pair_labels=np.array([1.0, 0.0], dtype=np.float32),
+                                                    pair_mask=np.array([True, True]))
+        trainer.val_buffer = trainer.preference_buffer
+        trainer.policy.train()
+        assert not trainer.policy.model_cnn_extractor.training and trainer.policy.ensemble_nn.training
+        trainer.train(timestep_log=0)
+        for k, v in trainer.policy.model_cnn_extractor.state_dict().items():
+            th.testing.assert_close(v, encoder[k], msg=k)
+        assert_same_encoder(trainer.policy, trainer.rl_policy)
+    finally:
+        trainer.env.close()
+
+
+def test_reward_model_from_rl_model_needs_the_rm_gru():
+    trainer = make_reward_trainer()
+    try:
+        rm_policy = MLPEnsemble(
+            trainer.observation_space, trainer.action_space, optimizer_kwargs=dict(eps=1e-5),
+            model_cnn_features_extractor_class=BatchNormCnnFeaturesExtractor,
+            model_cnn_features_extractor_kwargs=dict(features_dim=FEATURES_DIM, activation_fn=nn.ReLU, model_type=0),
+            model_features_dim=FEATURES_DIM, model_latents_dim=32, use_model_rnn=0, ensemble_size=2,
+        ).to(trainer.device)
+        with pytest.raises(ValueError, match="use_model_rnn"):
+            rm_policy.init_from_rl_model(trainer.rl_policy, 'value')
+    finally:
+        trainer.env.close()
+
+
+def test_logger_truncate_can_replace_the_target_step(tmp_path):
+    from src.utils.loggers import LocalLogger
+    rows = "time/total_timesteps,loss\n10,0.1\n20,0.2\n20,0.3\n30,0.4\n"
+    for keep_target, expected in [(True, "time/total_timesteps,loss\n10,0.1\n20,0.2\n"),
+                                  (False, "time/total_timesteps,loss\n10,0.1\n")]:
+        (tmp_path / "rm_train.csv").write_text(rows)
+        LocalLogger(str(tmp_path)).truncate(target_value=20, prefix='rm', keep_target=keep_target)
+        assert (tmp_path / "rm_train.csv").read_text() == expected
+
+
+def test_reward_model_from_rl_model_saves_and_loads(tmp_path):
+    trainer = make_reward_trainer(rm_init_from_rl='value')
+    try:
+        randomize_(trainer.policy.ensemble_nn)  # As after training
+        trainer.save(str(tmp_path / "reward_model"))
+        loaded = RewardModelTrainer.load(str(tmp_path / "reward_model"), env=trainer.env, rl_policy=trainer.rl_policy)
+        assert loaded.rm_init_from_rl == 'value'
+        for (name, p1), p2 in zip(trainer.policy.state_dict().items(), loaded.policy.state_dict().values()):
+            th.testing.assert_close(p1, p2, msg=name)
+    finally:
+        trainer.env.close()
 
 
 def test_reward_model_save_excludes_buffers(reward_trainer, tmp_path):
@@ -342,3 +624,97 @@ def test_reward_model_save_excludes_buffers(reward_trainer, tmp_path):
                                      rl_policy=reward_trainer.rl_policy)
     for (name, p1), (_, p2) in zip(reward_trainer.policy.state_dict().items(), loaded.policy.state_dict().items()):
         th.testing.assert_close(p1.cpu(), p2.cpu(), msg=name)
+
+
+@pytest.mark.parametrize("int_rew_source", [ModelType.AEGIS, ModelType.DEIR])
+def test_synthetic_reward_learning_ignores_int_rew_model(int_rew_source, monkeypatch):
+    # Reward learning does not use intrinsic rewards: collecting preference data must neither query the RL agent's
+    # intrinsic reward model nor add to its novelty memory (shared with RL training)
+    trainer = make_reward_trainer(int_rew_source)
+    try:
+        int_rew_model = trainer.rl_policy.int_rew_model
+        int_rew_model.init_obs_queue(np.zeros((3,) + trainer.observation_space.shape))  # As filled by RL training
+        queue_before = (int_rew_model.obs_queue_filled, int_rew_model.obs_queue_pos, int_rew_model.obs_queue.copy())
+
+        def fail(*args, **kwargs):
+            raise AssertionError("The intrinsic reward model was used during reward learning")
+        for method in ["get_intrinsic_rewards", "update_obs_queue", "init_obs_queue", "optimize"]:
+            monkeypatch.setattr(int_rew_model, method, fail)
+        monkeypatch.setattr(trainer, "train", lambda timestep_log: (1, 0.0))
+
+        trainer.synthetic_teacher = True
+        trainer._setup_model()
+        trainer.add_rl_policy_models(rl_policy=trainer.rl_policy)
+        trainer.learn_from_synthetic(episode_num=8, pair_num=16)
+
+        assert int_rew_model.obs_queue_filled == queue_before[0] and int_rew_model.obs_queue_pos == queue_before[1]
+        np.testing.assert_array_equal(int_rew_model.obs_queue, queue_before[2])
+        assert np.all(trainer.preference_buffer.intrinsic_rewards == 0)
+    finally:
+        trainer.env.close()
+
+
+def add_episodes(buffer, lengths, reward_offset=0.0):
+    """Adds one episode per length to a single-env preference buffer; each episode's rewards identify it."""
+    for k, length in enumerate(lengths):
+        starts = np.zeros(length, dtype=bool)
+        starts[0] = True
+        dones = np.zeros(length, dtype=bool)
+        dones[-1] = True
+        buffer.add_traj(
+            traj_obs=np.zeros((length, 3, 7, 7), dtype=np.uint8), traj_new_obs=np.zeros((length, 3, 7, 7), dtype=np.uint8),
+            traj_last_policy_mems=np.zeros((length, 1, FEATURES_DIM), dtype=np.float32),
+            traj_actions=np.zeros(length, dtype=np.int64),
+            traj_rewards=np.full(length, reward_offset + k, dtype=np.float32),
+            traj_episode_starts=starts, traj_episode_dones=dones,
+        )
+
+
+def test_preference_buffer_episode_index_is_per_round(reward_trainer):
+    # The synthetic teacher reuses one preference buffer across reward-learning rounds (reset in between)
+    buffer = reward_trainer.preference_buffer
+    add_episodes(buffer, [3, 4])
+    assert buffer.separate_episodes() == [0, 1]
+    np.testing.assert_array_equal(buffer.episode_index, [[0, 3], [3, 7]])
+
+    buffer.reset()
+    add_episodes(buffer, [5, 2, 6], reward_offset=10.0)
+    assert buffer.separate_episodes() == [0, 1, 2]
+    np.testing.assert_array_equal(buffer.episode_ids, [0, 1, 2])
+    np.testing.assert_array_equal(buffer.episode_index, [[0, 5], [5, 7], [7, 13]])
+    # Each pair reads the episodes collected in this round
+    for idx in range(3):
+        start, end = buffer.episode_index[idx]
+        np.testing.assert_array_equal(buffer.rewards[start:end, 0], 10.0 + idx)
+    buffer.prepare_pair_data(np.array([[0, 1], [2, 0]]), pair_labels=np.array([1.0, 0.0], dtype=np.float32),
+                             pair_mask=np.array([True, True]))
+
+
+def test_preference_buffer_separates_episodes_per_env(reward_trainer):
+    trainer = reward_trainer
+    buffer = PreferenceBuffer(10, trainer.observation_space, trainer.action_space, trainer.device, n_envs=3,
+                              features_dim=trainer.rl_policy.features_dim,
+                              dim_policy_traj=trainer.rl_policy.dim_policy_features,
+                              dim_model_traj=trainer.rl_policy.dim_model_features)
+    # env 0: an episode still running when collection ended (start without done)
+    # env 1: an episode inherited from earlier collection (done without start), then episodes of 1 and 3 steps
+    # env 2: episodes of 2 and 4 steps
+    buffer.episode_starts[[2], 0] = 1
+    buffer.episode_dones[[0, 1, 4], 1] = 1
+    buffer.episode_starts[[1, 2], 1] = 1
+    buffer.episode_starts[[0, 2], 2] = 1
+    buffer.episode_dones[[1, 5], 2] = 1
+    buffer.pos = 6
+    buffer.separate_episodes()
+    episodes = sorted(zip(buffer.episode_envs.tolist(), map(tuple, buffer.episode_index.tolist())))
+    assert episodes == [(1, (1, 2)), (1, (2, 5)), (2, (0, 2)), (2, (2, 6))]
+
+
+def test_preference_buffer_rejects_invalid_episode_slices(reward_trainer):
+    buffer = reward_trainer.preference_buffer
+    add_episodes(buffer, [3, 4])
+    buffer.separate_episodes()
+    buffer.episode_index = np.array([[0, 3], [2, 7]], dtype=np.int32)  # Second slice does not start an episode
+    with pytest.raises(ValueError, match="complete collected episode"):
+        buffer.prepare_pair_data(np.array([[0, 1]]), pair_labels=np.array([1.0], dtype=np.float32),
+                                 pair_mask=np.array([True]))
