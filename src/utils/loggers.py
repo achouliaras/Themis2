@@ -90,11 +90,29 @@ class LocalLogger(object):
 
     def write(self, log_data: dict, log_type: str):
         log_path = os.path.join(self.path, log_type + '.csv')
-        if log_type not in self.created:
-            if not os.path.exists(log_path):
+        header = None
+        if os.path.exists(log_path):
+            with open(log_path, 'r') as log_file:
+                first_line = log_file.readline().strip()
+            header = first_line.split(',') if first_line else None
+        if header is None:
+            header = list(log_data.keys())
+            with open(log_path, 'w') as log_file:
+                log_file.write(','.join(header) + '\n')
+        else:
+            # Columns that are new to this file (e.g. a metric of the training phase only) extend its header; the
+            # earlier rows get empty values for them
+            new_keys = [k for k in log_data.keys() if k not in header]
+            if new_keys:
+                with open(log_path, 'r') as log_file:
+                    lines = log_file.read().splitlines()
+                header = header + new_keys
                 with open(log_path, 'w') as log_file:
-                    log_file.write(','.join(log_data.keys()) + '\n')
-            self.created.add(log_type)
+                    log_file.write(','.join(header) + '\n')
+                    for line in lines[1:]:
+                        log_file.write(line + ',' * len(new_keys) + '\n')
+        self.created.add(log_type)
 
+        # Values in the order of the file's columns (empty for the columns this row does not have)
         with open(log_path, 'a') as log_file:
-            log_file.write(','.join(str(v) for v in log_data.values()) + '\n')
+            log_file.write(','.join(str(log_data[k]) if k in log_data else '' for k in header) + '\n')

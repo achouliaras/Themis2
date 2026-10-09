@@ -392,8 +392,15 @@ def test_learn_with_reward_model(minigrid_env):
         th.testing.assert_close(ensemble.state_dict()[k], v, msg=k)
     n_stored = model.replay_buffer.size()
     rm_rewards = model.replay_buffer.rm_rewards[:n_stored]
-    # All transitions, including those collected before the reward model existed, carry RM rewards
-    assert np.all((rm_rewards > 0) & (rm_rewards < 1))  # r_hat is squashed by a sigmoid
+    # All transitions, including those collected before the reward model existed, carry the RM's (unsquashed) reward
+    buffer = model.replay_buffer
+    with th.no_grad():
+        expected = ensemble.r_hat(
+            th.as_tensor(buffer.observations[:n_stored].reshape(-1, *buffer.obs_shape), dtype=th.float32, device=model.device),
+            th.as_tensor(buffer.actions[:n_stored].reshape(-1), dtype=th.int64, device=model.device),
+            th.as_tensor(buffer.last_policy_mems[:n_stored].reshape(-1, buffer.gru_layers, buffer.dim_policy_traj), device=model.device),
+        ).cpu().numpy()
+    np.testing.assert_allclose(rm_rewards.reshape(-1), expected, rtol=1e-5, atol=1e-6)
 
     # Unchanged reward model: no relabelling
     model.learn(total_timesteps=64, init=False, reset_num_timesteps=False, reward_model=reward_model)

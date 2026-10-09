@@ -16,6 +16,8 @@ class RolloutBufferSamples(NamedTuple):
     curr_key_status: Optional[th.Tensor]
     curr_door_status: Optional[th.Tensor]
     curr_target_dists: Optional[th.Tensor]
+    # Log-probabilities of every action under the KL reference policy (only with a KL penalty)
+    ref_log_probs: Optional[th.Tensor] = None
 
 class TrajectoryData(NamedTuple):
     curr_obs: th.Tensor

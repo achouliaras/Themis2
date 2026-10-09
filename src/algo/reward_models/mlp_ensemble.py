@@ -1,3 +1,4 @@
+import contextlib
 from typing import Type, Tuple, Optional, Dict, Any, List
 from src.algo.reward_models.base_reward_model import BaseRewardModel
 from gymnasium import spaces
@@ -37,6 +38,7 @@ class MLPEnsemble(BaseRewardModel):
         gru_layers: int = 1,
         # Method-specific params
         ensemble_size: int = 3,
+        own_memories: bool = False,
     ):
         super().__init__(observation_space, action_space, activation_fn, normalize_images,
             optimizer_class, optimizer_kwargs, max_grad_norm, model_learning_rate,
@@ -44,6 +46,11 @@ class MLPEnsemble(BaseRewardModel):
             model_features_dim, model_latents_dim, model_mlp_norm, model_cnn_norm,
             model_gru_norm, use_model_rnn, model_mlp_layers, gru_layers)
         self.ensemble_size = ensemble_size
+        # With its own memories, the reward model's GRU runs over each trajectory from zero memories at the episode
+        # start (`rm_memories_of_trajectories`, `r_hat_and_memories`), instead of taking the RL agent's memories
+        if own_memories and not use_model_rnn:
+            raise ValueError("A reward model with its own memories needs use_model_rnn=1")
+        self.own_memories = bool(own_memories)
 
         self._build()
         self._init_modules()
@@ -151,6 +158,14 @@ class MLPEnsemble(BaseRewardModel):
                     param.requires_grad = False
             
     
+    @property
+    def encoder_frozen(self) -> bool:
+        # Frozen when copied from the RL agent (`init_from_rl_model`); otherwise trained with the reward model
+        return getattr(self, '_encoders_frozen', False)
+
+    def _encoder_grad_context(self):
+        return th.no_grad() if self.encoder_frozen else contextlib.nullcontext()
+
     def _get_embedding(self, 
         curr_obs: Tensor, 
         last_mems: Optional[Tensor] = None, 
@@ -159,13 +174,13 @@ class MLPEnsemble(BaseRewardModel):
         if not isinstance(curr_obs, Tensor):
             curr_obs = obs_as_tensor(curr_obs, device)
 
-        with th.no_grad():
+        with self._encoder_grad_context():
             # Get CNN embeddings
             curr_cnn_embs = self._get_cnn_embeddings(curr_obs)
 
         # If RNN enabled
         if self.use_model_rnn:
-            with th.no_grad():
+            with self._encoder_grad_context():
                 curr_mems = self._get_rnn_embeddings(last_mems, curr_cnn_embs, self.model_rnns)
                 # curr_rnn_embs = th.squeeze(curr_mems[:, -1, :]) # Worked for training, but not for evaluation with batch size 1
                 curr_rnn_embs = curr_mems[:, -1, :]
@@ -178,15 +193,52 @@ class MLPEnsemble(BaseRewardModel):
     def r_hat(self, curr_obs: Tensor, curr_act: Tensor, last_mems: Optional[Tensor] = None, get_disagreement: bool = False) -> Tensor:
         # Return the average rewards from all ensemble members for a single (obs, act) pair. 
         # If get_disagreement is True, also return the variance across members as an uncertainty measure.
+        # `last_mems`: the memories before this step (the RL agent's, or the RM's own with `own_memories`)
         curr_cnn_embs, curr_rnn_embs, _ = self._get_embedding(curr_obs, last_mems)
         curr_embs = curr_rnn_embs if self.use_model_rnn else curr_cnn_embs
-        
-        r_hat_all = th.stack([m(curr_embs, curr_act) for m in self.ensemble_nn])
-        mean_r_hat = r_hat_all.mean(dim=0).squeeze(-1) # [batch_size]
-        mean_r_hat_squashed = None
-        mean_r_hat_squashed = th.sigmoid(mean_r_hat)  # Squash to [0, 1] for reward scaling
+        return self._r_hat_of_embeddings(curr_embs, curr_act, get_disagreement)
 
-        r_hat = mean_r_hat_squashed if mean_r_hat_squashed is not None else mean_r_hat
+    def r_hat_and_memories(self, curr_obs: Tensor, curr_act: Tensor, last_rm_mems: Tensor) -> Tuple[Tensor, Tensor]:
+        """Rewards of one step of a reward model with its own memories, and its memories after the step."""
+        _, curr_rnn_embs, curr_mems = self._get_embedding(curr_obs, last_rm_mems)
+        return self._r_hat_of_embeddings(curr_rnn_embs, curr_act), curr_mems
+
+    def next_memories(self, curr_obs: Tensor, last_mems: Tensor) -> Tensor:
+        """The reward model's own memories after a step (from those before it)."""
+        return self._get_embedding(curr_obs, last_mems)[2]
+
+    def init_memories(self, n: int, device: th.device) -> Tensor:
+        # The reward model's own memories at the start of an episode
+        return th.zeros((n, self.gru_layers, self.model_features_dim), dtype=th.float32, device=device)
+
+    def rm_memories_of_trajectories(self, curr_obs: Tensor, valid: Tensor) -> Tensor:
+        """
+        Memories of the reward model's own GRU before each step of padded trajectories [batch, steps, ...] that start
+        at the beginning of an episode (`valid`: [batch, steps], False for the padding at the end): [batch, steps,
+        gru_layers, model_features_dim]. Unless the encoder is frozen, gradients flow through the whole unroll.
+        """
+        batch_size, n_steps = curr_obs.shape[:2]
+        flat_valid = valid.reshape(batch_size * n_steps)
+        with self._encoder_grad_context():
+            flat_obs = curr_obs.reshape(batch_size * n_steps, *curr_obs.shape[2:])
+            # Only the steps of the episodes go through the CNN (padding stays out of its batch statistics)
+            cnn_embs_valid = self._get_cnn_embeddings(flat_obs[flat_valid])
+            cnn_embs = cnn_embs_valid.new_zeros((batch_size * n_steps, cnn_embs_valid.shape[-1]))
+            cnn_embs[flat_valid] = cnn_embs_valid
+            cnn_embs = cnn_embs.view(batch_size, n_steps, -1)
+            mems = self.init_memories(batch_size, cnn_embs.device)
+            all_mems = []
+            for t in range(n_steps):
+                all_mems.append(mems)
+                mems = self._get_rnn_embeddings(mems, cnn_embs[:, t], self.model_rnns)
+        return th.stack(all_mems, dim=1)
+
+    def _r_hat_of_embeddings(self, curr_embs: Tensor, curr_act: Tensor, get_disagreement: bool = False):
+        r_hat_all = th.stack([m(curr_embs, curr_act) for m in self.ensemble_nn])
+        # The reward of a step is the members' mean output, unsquashed: it is what the preference loss sums over an
+        # episode (`_get_training_losses`). A sigmoid per step would make every step's reward positive, so that
+        # longer episodes would earn more, reversing a learned per-step cost.
+        r_hat = r_hat_all.mean(dim=0).squeeze(-1) # [batch_size]
         if get_disagreement:
             disagreement = r_hat_all.var(dim=0)
             return r_hat, disagreement
@@ -237,6 +289,16 @@ class MLPEnsemble(BaseRewardModel):
         # Steps of the episodes; the rest is padding up to the longest episode of the pairs
         valid1 = mask1.reshape(batch_size * ep_len1).to(labels.device) if mask1 is not None else None
         valid2 = mask2.reshape(batch_size * ep_len2).to(labels.device) if mask2 is not None else None
+
+        if self.own_memories:
+            # The reward model's own memories over each trajectory, instead of those of the agent that produced it
+            if mask1 is None or mask2 is None:
+                raise ValueError("A reward model with its own memories needs the padding masks of the trajectories")
+            obs_shape = curr_obs1.shape[2:]
+            batch_mems1 = self.rm_memories_of_trajectories(
+                batch_obs1.view(batch_size, ep_len1, *obs_shape), mask1.to(labels.device)).reshape(batch_size * ep_len1, self.gru_layers, -1)
+            batch_mems2 = self.rm_memories_of_trajectories(
+                batch_obs2.view(batch_size, ep_len2, *obs_shape), mask2.to(labels.device)).reshape(batch_size * ep_len2, self.gru_layers, -1)
 
         # Forward through reward model
         r_hat1 = self._r_hat_members_of_steps(batch_obs1, batch_act1, batch_mems1, valid1) # [ensemble_size, batch_size * ep_len1]

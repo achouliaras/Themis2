@@ -26,7 +26,7 @@ from src.utils.enum_types import ModelType
 from tests.common import FEATURES_DIM, make_policy_kwargs, make_minigrid_env
 
 PPO_OPTIONS = dict(n_epochs=4, model_n_epochs=4, gae_lambda=0.95, pg_coef=1.0, vf_coef=0.5, ent_coef=0.01,
-                   clip_range=0.2, clip_range_vf=-1, adv_norm=2, adv_eps=1e-5, adv_momentum=0.9)
+                   clip_range=0.2, clip_range_vf=-1, adv_norm=2, adv_eps=1e-5, adv_momentum=0.9, kl_coef=0.0)
 SAC_OPTIONS = dict(buffer_size=100_000, learning_starts=1_000, train_freq=1, gradient_steps=1, tau=0.005,
                    target_update_interval=1, sac_ent_coef='auto', target_entropy_scale=0.3, backup_entropy=True,
                    sac_max_grad_norm=-1.0, save_replay_buffer=1)
@@ -192,7 +192,7 @@ def test_log_dir_defaults_to_ppo(tmp_path):
 # Human preference data
 # ----------------------------------------------------------------------------------------------------
 
-def make_reward_trainer(int_rew_source=ModelType.NoModel, rm_init_from_rl='none'):
+def make_reward_trainer(int_rew_source=ModelType.NoModel, rm_init_from_rl='none', own_memories=False):
     # Image observations are transposed to channel-first, as done by the RL trainers
     env = VecTransposeImage(make_minigrid_env(n_envs=1))
     rl_policy = PPOModel(env.observation_space, env.action_space, lambda _: 3e-4,
@@ -203,6 +203,8 @@ def make_reward_trainer(int_rew_source=ModelType.NoModel, rm_init_from_rl='none'
         model_cnn_features_extractor_kwargs=dict(features_dim=FEATURES_DIM, activation_fn=nn.ReLU, model_type=0),
         model_features_dim=FEATURES_DIM, model_latents_dim=32, use_model_rnn=1, ensemble_size=2,
     )
+    if own_memories:
+        rm_policy_kwargs['own_memories'] = True  # As in `train.py` / `train_rm.py` with --rm_own_memories=1
     # Same intrinsic reward source as the RL agent, as in `train.py`
     trainer = RewardModelTrainer(policy=MLPEnsemble, env=env, rl_policy=rl_policy, preference_buffer_capacity=20,
                                  policy_kwargs=rm_policy_kwargs, int_rew_source=int_rew_source,
@@ -405,6 +407,36 @@ def test_reward_model_learns_the_labelled_preferences(reward_trainer):
     assert np.mean(preferred) > 0.9
 
 
+def test_reward_model_reward_is_the_unsquashed_mean_of_the_members(reward_trainer):
+    # The reward of a step is what the preference loss sums over an episode: the members' mean output, no sigmoid
+    policy = reward_trainer.policy
+    policy.eval()
+    obs, mems, acts = rm_inputs(reward_trainer, n=6)
+    with th.no_grad():
+        th.testing.assert_close(policy.r_hat(obs, acts, mems), policy.r_hat_members(obs, acts, mems).mean(dim=0).reshape(-1))
+
+
+@pytest.mark.parametrize("own_memories", [False, True])
+def test_reward_model_trains_its_encoder_unless_copied_from_the_rl_agent(own_memories):
+    trainer = make_reward_trainer(own_memories=own_memories)
+    try:
+        assert not trainer.policy.encoder_frozen
+        encoder = {k: v.clone() for k, v in trainer.policy.state_dict().items()
+                   if k.startswith(('model_cnn_extractor.', 'model_rnn_layer_')) and v.is_floating_point()}
+        add_episodes(trainer.preference_buffer, [3, 4, 5, 6])
+        trainer.preference_buffer.separate_episodes()
+        trainer.preference_buffer.prepare_pair_data(np.array([[0, 1], [2, 3]]), pair_labels=np.array([1.0, 0.0], dtype=np.float32),
+                                                    pair_mask=np.array([True, True]))
+        trainer.val_buffer = trainer.preference_buffer
+        trainer.train(timestep_log=0)
+        state = trainer.policy.state_dict()
+        changed = {k for k, v in encoder.items() if 'running' not in k and 'num_batches' not in k and not th.equal(state[k], v)}
+        assert any(k.startswith('model_cnn_extractor.') for k in changed)
+        assert any(k.startswith('model_rnn_layer_') for k in changed)
+    finally:
+        trainer.env.close()
+
+
 def test_reward_model_training_modes(reward_trainer, monkeypatch):
     # Gradient steps in train mode; validation, and the trained model, in eval mode
     trainer = reward_trainer
@@ -591,6 +623,17 @@ def test_logger_truncate_can_replace_the_target_step(tmp_path):
         assert (tmp_path / "rm_train.csv").read_text() == expected
 
 
+def test_logger_rows_follow_the_file_columns(tmp_path):
+    # e.g. a training run continuing the pretraining logs, with a metric of the training phase only
+    from src.utils.loggers import LocalLogger
+    LocalLogger(str(tmp_path)).write({'time/total_timesteps': 1, 'train/loss': 0.1}, 'train')
+    logger = LocalLogger(str(tmp_path))
+    logger.write({'train/loss': 0.2, 'time/total_timesteps': 2}, 'train')
+    logger.write({'time/total_timesteps': 3, 'train/loss': 0.3, 'train/kl_ref': 0.5}, 'train')
+    assert (tmp_path / "train.csv").read_text() == \
+        "time/total_timesteps,train/loss,train/kl_ref\n1,0.1,\n2,0.2,\n3,0.3,0.5\n"
+
+
 def test_reward_model_from_rl_model_saves_and_loads(tmp_path):
     trainer = make_reward_trainer(rm_init_from_rl='value')
     try:
@@ -600,6 +643,68 @@ def test_reward_model_from_rl_model_saves_and_loads(tmp_path):
         assert loaded.rm_init_from_rl == 'value'
         for (name, p1), p2 in zip(trainer.policy.state_dict().items(), loaded.policy.state_dict().values()):
             th.testing.assert_close(p1, p2, msg=name)
+    finally:
+        trainer.env.close()
+
+
+def test_reward_model_own_memories_are_the_same_in_training_and_rl():
+    trainer = make_reward_trainer(own_memories=True)
+    try:
+        policy = trainer.policy
+        policy.eval()
+        obs, _, acts = rm_inputs(trainer, n=7)
+        with th.no_grad():
+            # Training: the RM's GRU over the whole trajectory, from zero memories
+            mems = policy.rm_memories_of_trajectories(obs[None], th.ones(1, len(obs), dtype=th.bool, device=trainer.device))[0]
+            training_rewards = policy.r_hat_members(obs, acts, mems).mean(dim=0).reshape(-1)
+            # RL: one step at a time, carrying the memories
+            rl_mems, rl_rewards = policy.init_memories(1, trainer.device), []
+            for t in range(len(obs)):
+                reward, rl_mems = policy.r_hat_and_memories(obs[t:t + 1], acts[t:t + 1], rl_mems)
+                rl_rewards.append(reward)
+        th.testing.assert_close(training_rewards, th.cat(rl_rewards))
+    finally:
+        trainer.env.close()
+
+
+def test_reward_model_own_memories_ignore_the_stored_memories_and_padding():
+    trainer = make_reward_trainer(own_memories=True)
+    try:
+        policy = trainer.policy
+        policy.eval()
+        device = trainer.device
+        lengths = (3, 5)
+        obs = [rm_inputs(trainer, n=n, seed=n)[0] for n in lengths]
+        acts = [rm_inputs(trainer, n=n, seed=n)[2] for n in lengths]
+        labels = th.ones(1, device=device)
+
+        def loss(max_lens, mems_scale):
+            def padded(x, m):
+                out = th.zeros((m,) + tuple(x.shape[1:]), dtype=x.dtype, device=device)
+                out[:len(x)] = x
+                return out[None]
+            masks = [(th.arange(m, device=device) < n)[None] for m, n in zip(max_lens, lengths)]
+            # Memories of the agents that produced the trajectories: not used by an RM with its own memories
+            mems = [mems_scale * th.randn(1, m, 1, FEATURES_DIM, device=device) for m in max_lens]
+            with th.no_grad():
+                return policy._get_training_losses(
+                    padded(obs[0], max_lens[0]), padded(obs[1], max_lens[1]),
+                    padded(acts[0], max_lens[0]).flatten(), padded(acts[1], max_lens[1]).flatten(), labels,
+                    mems[0], mems[1], masks[0], masks[1])[0]
+
+        reference = loss((3, 5), 0.0)
+        for max_lens, scale in [((3, 5), 1.0), ((9, 6), 3.0), ((12, 12), 1.0)]:
+            th.testing.assert_close(loss(max_lens, scale), reference)
+    finally:
+        trainer.env.close()
+
+
+def test_reward_model_own_memories_save_and_load(tmp_path):
+    trainer = make_reward_trainer(own_memories=True)
+    try:
+        trainer.save(str(tmp_path / "reward_model"))
+        loaded = RewardModelTrainer.load(str(tmp_path / "reward_model"), env=trainer.env, rl_policy=trainer.rl_policy)
+        assert loaded.policy.own_memories
     finally:
         trainer.env.close()
 

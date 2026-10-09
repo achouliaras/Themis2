@@ -183,7 +183,8 @@ class PPORollout(BaseAlgorithm):
             int_rew_decay=self.int_rew_decay,
             use_status_predictor=self.policy.use_status_predictor,
             curr_timesteps = self.num_timesteps,
-            total_timesteps = self.total_timesteps
+            total_timesteps = self.total_timesteps,
+            n_ref_actions=int(self.action_space.n) if getattr(self, 'kl_coef', 0.0) > 0 else 0,
         )
         if restored_buffer is not None:
             self._restore_rollout_buffer_state(restored_buffer)
@@ -224,6 +225,11 @@ class PPORollout(BaseAlgorithm):
         self.global_episode_rewards = np.zeros(self.n_envs, dtype=np.float32)
         self.global_episode_true_rewards = np.zeros(self.n_envs, dtype=np.float32)
         self.global_episode_intrinsic_rewards = np.zeros(self.n_envs, dtype=np.float32)
+        # Episode sums of the rewards as they enter the returns (after normalisation and coefficients)
+        self._used_episode_rewards = np.zeros(self.n_envs, dtype=np.float64)
+        self._used_episode_intrinsic_rewards = np.zeros(self.n_envs, dtype=np.float64)
+        self.rollout_used_rew_mean = np.nan
+        self.rollout_used_int_rew_mean = np.nan
 
         self.global_episode_unique_states = np.zeros(self.n_envs, dtype=np.float32)
         self.global_episode_visited_states = [dict() for _ in range(self.n_envs)]
@@ -259,6 +265,9 @@ class PPORollout(BaseAlgorithm):
 
         self._last_policy_mems = float_zeros([self.n_envs, self.policy.gru_layers, self.policy.dim_policy_features])
         self._last_model_mems = float_zeros([self.n_envs, self.policy.gru_layers, self.policy.dim_model_features])
+        # Memories of a reward model with its own memories, and of the KL reference policy (created on first use)
+        self._last_rm_mems = None
+        self._last_ref_mems = None
 
         if self.int_rew_source in [ModelType.AEGIS, ModelType.AEGIS_alt, ModelType.AEGIS_global_only, ModelType.AEGIS_local_only]:
             self.policy.int_rew_model.init_obs_queue(self._last_obs)
@@ -411,6 +420,17 @@ class PPORollout(BaseAlgorithm):
                             self.global_lifelong_unique_states += 1
 
 
+    def _kl_reference_step(self, obs_tensor: th.Tensor):
+        # Log-probabilities of every action under the KL reference policy, and its memories after this step
+        ref_policy = getattr(self, '_kl_ref_policy', None)
+        if ref_policy is None or not self.ppo_rollout_buffer.n_ref_actions:
+            return None, None
+        if getattr(self, '_last_ref_mems', None) is None:
+            self._last_ref_mems = th.zeros_like(self._last_policy_mems)
+        latent_pi, _, ref_mems = ref_policy.extract_features(obs_tensor, self._last_ref_mems)
+        ref_log_probs = ref_policy._get_action_dist_from_latent(latent_pi).distribution.logits
+        return ref_log_probs, ref_mems
+
     def clear_on_episode_end(self, dones, policy_mems, model_mems):
         for env_id in range(self.n_envs):
             if dones[env_id]:
@@ -452,6 +472,9 @@ class PPORollout(BaseAlgorithm):
                 "rollout/ep_rew_mean": self.rollout_sum_rewards / (self.rollout_done_episodes + 1e-8),
                 "rollout/ep_int_rew_mean": self.rollout_sum_intrinsic_rewards / (self.rollout_done_episodes + 1e-8),
                 "rollout/ep_true_rew_mean": self.rollout_sum_true_rewards / (self.rollout_done_episodes + 1e-8),
+                # The rewards as they enter the returns (after normalisation and coefficients)
+                "rollout/ep_used_rew_mean": getattr(self, 'rollout_used_rew_mean', np.nan),
+                "rollout/ep_used_int_rew_mean": getattr(self, 'rollout_used_int_rew_mean', np.nan),
                 "rollout/ep_len_mean": self.rollout_done_episode_steps / (self.rollout_done_episodes + 1e-8),
                 # unique states / positions
                 "rollout/ep_unique_states": self.rollout_done_episode_unique_states / (
@@ -739,6 +762,8 @@ class PPORollout(BaseAlgorithm):
                 actions, values, log_probs, policy_mems = \
                     self.policy.forward(obs_tensor, self._last_policy_mems)
                 actions = actions.cpu().numpy()
+                # The KL reference policy's action distribution on the same observations, with its own memories
+                ref_log_probs, ref_mems = self._kl_reference_step(obs_tensor)
 
             # Rescale and perform action
             clipped_actions = actions
@@ -763,7 +788,16 @@ class PPORollout(BaseAlgorithm):
                 with th.no_grad():
                     obs_tensor = obs_as_tensor(self._last_obs, self.device)
                     clipped_actions_tensor = th.as_tensor(clipped_actions, dtype=th.int64, device=self.device)
-                    rewards = reward_model.policy.r_hat(obs_tensor, clipped_actions_tensor,self._last_policy_mems)
+                    if getattr(reward_model.policy, 'own_memories', False):
+                        # The reward model carries its own memories over the episode (reset when it ends)
+                        if getattr(self, '_last_rm_mems', None) is None:
+                            self._last_rm_mems = reward_model.policy.init_memories(self.n_envs, self.device)
+                        rewards, rm_mems = reward_model.policy.r_hat_and_memories(
+                            obs_tensor, clipped_actions_tensor, self._last_rm_mems)
+                        rm_mems[th.as_tensor(dones, dtype=th.bool, device=self.device)] = 0.0
+                        self._last_rm_mems = rm_mems
+                    else:
+                        rewards = reward_model.policy.r_hat(obs_tensor, clipped_actions_tensor,self._last_policy_mems)
                     rewards = rewards.cpu().numpy()
             
             with th.no_grad():
@@ -805,7 +839,11 @@ class PPORollout(BaseAlgorithm):
                 self.curr_key_status,
                 self.curr_door_status,
                 self.curr_target_dists,
+                ref_log_prob=ref_log_probs,
             )
+            if ref_mems is not None:
+                ref_mems[th.as_tensor(dones, dtype=th.bool, device=self.device)] = 0.0
+                self._last_ref_mems = ref_mems
             self._last_obs = new_obs
             self._last_episode_starts = dones
             if policy_mems is not None:
@@ -819,8 +857,29 @@ class PPORollout(BaseAlgorithm):
             ppo_rollout_buffer.compute_rm_rewards()
         ppo_rollout_buffer.compute_intrinsic_rewards(num_timesteps=self.num_timesteps, total_timesteps=self.total_timesteps+self.num_timesteps_completed)
         ppo_rollout_buffer.compute_returns_and_advantage(new_values, dones)
+        self._sum_used_rewards(ppo_rollout_buffer)
         callback.on_rollout_end()
         return True
+
+    def _sum_used_rewards(self, buffer: PPORolloutBuffer) -> None:
+        """
+        Episode sums of the two reward terms that enter the returns (`rewards + intrinsic_rewards` in the advantage):
+        the task reward (environment reward x its coefficient, or the RM reward after normalisation x rm_rew_coef)
+        and the intrinsic reward (after normalisation x int_rew_coef). Each env's sums run across rollouts and close
+        when its episode ends; the means over the episodes that ended in this rollout are logged.
+        """
+        ended_rewards, ended_intrinsic_rewards = [], []
+        for step in range(buffer.buffer_size):
+            self._used_episode_rewards += buffer.rewards[step]
+            self._used_episode_intrinsic_rewards += buffer.intrinsic_rewards[step]
+            ended = buffer.episode_dones[step].astype(bool)
+            if ended.any():
+                ended_rewards.extend(self._used_episode_rewards[ended])
+                ended_intrinsic_rewards.extend(self._used_episode_intrinsic_rewards[ended])
+                self._used_episode_rewards[ended] = 0.0
+                self._used_episode_intrinsic_rewards[ended] = 0.0
+        self.rollout_used_rew_mean = float(np.mean(ended_rewards)) if ended_rewards else np.nan
+        self.rollout_used_int_rew_mean = float(np.mean(ended_intrinsic_rewards)) if ended_intrinsic_rewards else np.nan
 
 
     def learn(
@@ -894,9 +953,10 @@ class PPORollout(BaseAlgorithm):
             self.train()
             train_end_time = time.time()
 
-            # Print to the console
-            rew_mean = self.rollout_sum_rewards / (self.rollout_done_episodes + 1e-8)
-            int_rew_mean = self.rollout_sum_intrinsic_rewards / (self.rollout_done_episodes + 1e-8)
+            # Print to the console: the episode sums of the rewards as they enter the returns (after normalisation and
+            # coefficients; the raw sums are in rollout.csv), and of the true reward
+            rew_mean = self.rollout_used_rew_mean
+            int_rew_mean = self.rollout_used_int_rew_mean
             true_rew_mean = self.rollout_sum_true_rewards / (self.rollout_done_episodes + 1e-8)
             # int_rew_str = f"0.0 ({int_rew_mean:.3f})" if self.int_rew_decay else f"{int_rew_mean:.6f}"
             print(f'--RL-- '
@@ -949,14 +1009,22 @@ class PPORollout(BaseAlgorithm):
             "_last_policy_mems", 
             "_last_model_mems",
             "_int_rew_model_state",
+            "_kl_ref_policy_state",
         ])
+        # The KL reference policy is saved as its parameters (the module itself is not part of the data)
+        exclude_list = list(exclude) if exclude is not None else []
+        exclude_list.extend(["_kl_ref_policy", "_last_rm_mems", "_last_ref_mems"])
         # Non-parameter state of the IR model (e.g. AEGIS/DEIR observation queue, running statistics)
         int_rew_model = getattr(self.policy, "int_rew_model", None)
         self._int_rew_model_state = int_rew_model.get_checkpoint_state() if int_rew_model is not None else None
+        ref_policy = getattr(self, "_kl_ref_policy", None)
+        self._kl_ref_policy_state = {k: v.detach().cpu().clone() for k, v in ref_policy.state_dict().items()} \
+            if ref_policy is not None else None
         try:
-            super().save(save_path, include=include_list, exclude=exclude)
+            super().save(save_path, include=include_list, exclude=exclude_list)
         finally:
             self._int_rew_model_state = None
+            self._kl_ref_policy_state = None
 
     @classmethod
     def load(cls, load_path: str, env=None, device="auto", custom_objects=None, **kwargs):
@@ -972,6 +1040,10 @@ class PPORollout(BaseAlgorithm):
             custom_objects=custom_objects, 
             **kwargs
         )
+        # Restore the KL reference policy (from the start of the training phase)
+        ref_state = model.__dict__.pop("_kl_ref_policy_state", None)
+        if ref_state is not None and hasattr(model, "_make_kl_reference"):
+            model._kl_ref_policy = model._make_kl_reference(state_dict=ref_state)
         # Restore the IR model's non-parameter state
         int_rew_model_state = model.__dict__.pop("_int_rew_model_state", None)
         int_rew_model = getattr(model.policy, "int_rew_model", None)

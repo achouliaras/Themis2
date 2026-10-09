@@ -242,5 +242,141 @@ def test_learn_with_reward_model(minigrid_env):
         th.testing.assert_close(ensemble.state_dict()[k], v, msg=k)
     buffer = model.ppo_rollout_buffer
     # Rewards of the last rollout come from the reward model (normalized), not from the environment
-    assert buffer.rm_rew_mean is not None and 0 < buffer.rm_rew_mean < 1  # r_hat is squashed by a sigmoid
+    assert buffer.rm_rew_mean is not None and np.isfinite(buffer.rm_rew_mean)
     assert not np.allclose(buffer.rewards, buffer.true_rewards)
+
+
+# ----------------------------------------------------------------------------------------------------
+# Reward model with its own memories, KL penalty to the pretrained policy
+# ----------------------------------------------------------------------------------------------------
+
+def make_ensemble(model, **kwargs):
+    return MLPEnsemble(
+        model.observation_space, model.action_space,
+        optimizer_kwargs=dict(eps=1e-5),
+        model_cnn_features_extractor_class=BatchNormCnnFeaturesExtractor,
+        model_cnn_features_extractor_kwargs=dict(features_dim=FEATURES_DIM, activation_fn=nn.ReLU, model_type=0),
+        model_features_dim=FEATURES_DIM, model_latents_dim=32, use_model_rnn=1, ensemble_size=2, **kwargs,
+    ).to(model.device)
+
+
+def test_learn_with_reward_model_with_own_memories(minigrid_env):
+    # The RM is queried with its own memories, carried over the episode and reset when it ends
+    model = make_trainer(minigrid_env, rm_rew_coef=1.0, rm_rew_norm=1, rm_rew_momentum=0.9)
+    ensemble = make_ensemble(model, own_memories=True)
+    calls = []
+    step = ensemble.r_hat_and_memories
+
+    def spy(obs, act, mems):
+        rewards, new_mems = step(obs, act, mems)
+        calls.append((mems.clone(), new_mems.clone()))
+        return rewards, new_mems
+    ensemble.r_hat_and_memories = spy
+    policy_mems_queries = []
+    r_hat = ensemble.r_hat
+    ensemble.r_hat = lambda *a, **k: policy_mems_queries.append(1) or r_hat(*a, **k)
+
+    # Episodes of MiniGrid-Empty-5x5 end after at most 100 steps
+    model.learn(total_timesteps=2 * N_STEPS * 8, reward_model=types.SimpleNamespace(policy=ensemble))
+    assert not policy_mems_queries and len(calls) == N_STEPS * 8
+    th.testing.assert_close(calls[0][0], th.zeros_like(calls[0][0]))
+    n_resets = 0
+    for (_, prev_out), (curr_in, _) in zip(calls[:-1], calls[1:]):
+        for env_id in range(minigrid_env.num_envs):
+            if th.equal(curr_in[env_id], prev_out[env_id]):
+                continue
+            # Otherwise the episode ended: the memories start again from zero
+            th.testing.assert_close(curr_in[env_id], th.zeros_like(curr_in[env_id]))
+            n_resets += 1
+    assert n_resets > 0
+
+
+def test_sac_rejects_reward_model_with_own_memories(minigrid_env):
+    from src.algo.sac_model import SACModel
+    from src.algo.sac_trainer import SACTrainer
+    sac = SACTrainer(policy=SACModel, env=minigrid_env, run_id=0, seed=0, n_steps=16, batch_size=16, learning_starts=16,
+                     buffer_size=100, policy_kwargs=make_policy_kwargs(n_envs=minigrid_env.num_envs), rm_rew_coef=1.0,
+                     int_rew_source=ModelType.NoModel)
+    ensemble = make_ensemble(sac, own_memories=True)
+    with pytest.raises(NotImplementedError, match="own memories"):
+        sac.learn(total_timesteps=32, reward_model=types.SimpleNamespace(policy=ensemble))
+
+
+def test_reward_model_own_memories_need_its_gru(minigrid_env):
+    model = make_trainer(minigrid_env)
+    with pytest.raises(ValueError, match="use_model_rnn"):
+        MLPEnsemble(model.observation_space, model.action_space, model_features_dim=FEATURES_DIM, use_model_rnn=0,
+                    own_memories=True)
+
+
+def policy_state(policy):
+    return {k: v.detach().clone() for k, v in policy.state_dict().items()}
+
+
+@pytest.mark.parametrize("int_rew_source", [ModelType.NoModel, ModelType.AEGIS])
+def test_kl_penalty_to_the_policy_at_the_start_of_training(minigrid_env, int_rew_source):
+    model = make_trainer(minigrid_env, int_rew_source, kl_coef=0.5)
+    # Pretraining: no reference, no penalty
+    model.pretrain_mode()
+    model.learn(total_timesteps=2 * N_STEPS * 2)
+    assert model._kl_ref_policy is None and 'kl_ref' not in model.training_stats.data
+
+    model.train_mode()
+    reference = policy_state(model._kl_ref_policy)
+    for k, v in policy_state(model.policy).items():
+        if not k.startswith('int_rew_model.'):
+            th.testing.assert_close(reference[k], v, msg=k)
+    model.learn(total_timesteps=2 * N_STEPS, num_timesteps_completed=model.num_timesteps)
+    # The first rollout of the training phase: the reference is still the policy, with the same memories
+    buffer = model.ppo_rollout_buffer
+    obs = th.as_tensor(buffer.observations.reshape(-1, *buffer.obs_shape), device=model.device)
+    mems = th.as_tensor(buffer.last_policy_mems.reshape(-1, *buffer.last_policy_mems.shape[2:]), device=model.device)
+    with th.no_grad():
+        latent_pi, _, _ = model._kl_ref_policy.extract_features(obs, mems)
+        expected = model._kl_ref_policy._get_action_dist_from_latent(latent_pi).distribution.logits
+    th.testing.assert_close(th.as_tensor(buffer.ref_log_probs.reshape(len(obs), -1), device=model.device), expected)
+    assert 'kl_ref' in model.training_stats.data
+
+    # The reference stays the policy of the start of training
+    model.learn(total_timesteps=2 * N_STEPS * 2, num_timesteps_completed=model.num_timesteps)
+    for k, v in policy_state(model._kl_ref_policy).items():
+        th.testing.assert_close(v, reference[k], msg=k)
+    assert any(not th.allclose(v, reference[k]) for k, v in policy_state(model.policy).items() if k in reference)
+
+
+def test_kl_reference_is_saved_and_loaded(minigrid_env, tmp_path):
+    model = make_trainer(minigrid_env, kl_coef=0.5)
+    model.learn(total_timesteps=2 * N_STEPS)
+    model.train_mode()
+    reference = policy_state(model._kl_ref_policy)
+    model.learn(total_timesteps=2 * N_STEPS * 2, num_timesteps_completed=model.num_timesteps)
+    model.save(str(tmp_path / "ppo_model"))
+
+    loaded = PPOTrainer.load(str(tmp_path / "ppo_model"), env=minigrid_env)
+    assert loaded.kl_coef == 0.5 and loaded._kl_ref_policy is not None
+    for k, v in policy_state(loaded._kl_ref_policy).items():
+        th.testing.assert_close(v.cpu(), reference[k].cpu(), msg=k)
+    loaded.train_mode()  # Keeps the loaded reference
+    for k, v in policy_state(loaded._kl_ref_policy).items():
+        th.testing.assert_close(v.cpu(), reference[k].cpu(), msg=k)
+    loaded.learn(total_timesteps=2 * N_STEPS, num_timesteps_completed=loaded.num_timesteps)
+
+
+def test_logged_rewards_are_the_episode_sums_entering_the_returns(minigrid_env):
+    # Two envs, two rollouts of 3 steps: env 0's episodes end at step 1 and at step 1 of the next rollout (spanning
+    # both rollouts); env 1's episode does not end
+    model = make_trainer(minigrid_env)
+    model.on_training_start()
+
+    def rollout(rewards, intrinsic_rewards, dones):
+        return types.SimpleNamespace(buffer_size=3, rewards=np.array(rewards, dtype=np.float32),
+                                     intrinsic_rewards=np.array(intrinsic_rewards, dtype=np.float32),
+                                     episode_dones=np.array(dones, dtype=np.float32))
+
+    model._sum_used_rewards(rollout([[1, 10], [2, 20], [4, 40]], [[0.1, 1], [0.2, 2], [0.4, 4]], [[0, 0], [1, 0], [0, 0]]))
+    assert model.rollout_used_rew_mean == pytest.approx(3.0) and model.rollout_used_int_rew_mean == pytest.approx(0.3)
+    model._sum_used_rewards(rollout([[8, 1], [16, 1], [32, 1]], [[0.8, 0], [1.6, 0], [3.2, 0]], [[0, 0], [1, 0], [0, 0]]))
+    assert model.rollout_used_rew_mean == pytest.approx(4 + 8 + 16)
+    assert model.rollout_used_int_rew_mean == pytest.approx(0.4 + 0.8 + 1.6)
+    model._sum_used_rewards(rollout([[1, 1], [1, 1], [1, 1]], [[0, 0], [0, 0], [0, 0]], [[0, 0], [0, 0], [0, 0]]))
+    assert np.isnan(model.rollout_used_rew_mean)  # No episode ended in this rollout

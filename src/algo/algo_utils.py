@@ -72,6 +72,8 @@ def ppo_options(func):
                      help='[PPO] Normalized advantages by: [0] No normalization [1] Standardization per mini-batch [2] Standardization per rollout buffer [3] Standardization w.o. subtracting the mean per rollout buffer'),
         click.option('--adv_eps', default=1e-5, type=float, help='[PPO] Epsilon for advantage normalization'),
         click.option('--adv_momentum', default=0.9, type=float, help='[PPO] EMA smoothing factor for advantage normalization'),
+        click.option('--kl_coef', default=0.0, type=float,
+                     help='[PPO] Coefficient of a KL penalty to the policy at the start of the training phase (the pretrained policy), as in RLHF (0: disabled)'),
     ])
 
 
@@ -207,6 +209,7 @@ def get_ppo_trainer_kwargs(config, policy_kwargs, env, **overrides) -> dict:
         adv_eps=config.adv_eps,
         clip_range=config.clip_range,
         clip_range_vf=config.clip_range_vf,
+        kl_coef=getattr(config, 'kl_coef', 0.0),
     ))
     trainer_kwargs.update(overrides)
     return trainer_kwargs

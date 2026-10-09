@@ -76,6 +76,7 @@ class PPOTrainer(PPORollout):
         log_explored_states: Optional[int] = None,
         local_logger: Optional[LocalLogger] = None,
         use_wandb: bool = False,
+        kl_coef: float = 0.0,
     ):
         super(PPOTrainer, self).__init__(
             policy,
@@ -164,6 +165,10 @@ class PPOTrainer(PPORollout):
         self.pg_loss_avg = None
         self.ent_loss_avg = None
         self.ent_coef_init = ent_coef
+        # KL penalty to the policy at the start of the training phase (the pretrained policy), as in RLHF:
+        # kl_coef * KL(policy || reference) is added to the loss. The reference is created by `train_mode`.
+        self.kl_coef = kl_coef
+        self._kl_ref_policy = None
         if _init_setup_model:
             self._setup_model()
 
@@ -255,6 +260,14 @@ class PPOTrainer(PPORollout):
                 self.ent_coef * entropy_loss + \
                 self.vf_coef * value_loss
 
+        # KL penalty to the reference policy: KL(policy || reference) over all actions
+        kl_ref = None
+        if self.kl_coef > 0 and self._kl_ref_policy is not None and rollout_data.ref_log_probs is not None:
+            latent_pi, _, _ = self.policy.extract_features(rollout_data.observations, rollout_data.last_policy_mems)
+            log_probs_all = self.policy._get_action_dist_from_latent(latent_pi).distribution.logits
+            kl_ref = (log_probs_all.exp() * (log_probs_all - rollout_data.ref_log_probs)).sum(dim=-1).mean()
+            loss = loss + self.kl_coef * kl_ref
+
         with th.no_grad():
             log_ratio = log_prob - rollout_data.old_log_prob
             approx_kl_div = th.mean((th.exp(log_ratio) - 1) - log_ratio).cpu().numpy()
@@ -275,6 +288,8 @@ class PPOTrainer(PPORollout):
             clip_fraction=clip_fraction,
             approx_kl_div=approx_kl_div,
         )
+        if kl_ref is not None:
+            self.training_stats.add(kl_ref=kl_ref)
 
         # Optimization step
         self.policy.optimizer.zero_grad()
@@ -358,6 +373,27 @@ class PPOTrainer(PPORollout):
     
     def train_mode(self) -> None:
         self.ppo_rollout_buffer.train
+        if self.kl_coef > 0 and self._kl_ref_policy is None:
+            self._kl_ref_policy = self._make_kl_reference()
+
+    def _make_kl_reference(self, state_dict: Optional[Dict[str, th.Tensor]] = None):
+        """A frozen copy of the policy without its IR model (of `state_dict` if given, else of the current policy)."""
+        ref_policy = self.policy_class(
+            self.observation_space,
+            self.action_space,
+            self.lr_schedule,
+            use_sde=self.use_sde,
+            **dict(self.policy_kwargs, int_rew_source=ModelType.NoModel),
+        ).to(self.device)
+        if state_dict is None:
+            state_dict = {k: v for k, v in self.policy.state_dict().items() if not k.startswith('int_rew_model.')}
+        missing, unexpected = ref_policy.load_state_dict(state_dict, strict=False)
+        if missing or unexpected:
+            raise ValueError(f"The KL reference policy does not match the policy (missing: {missing}, unexpected: {unexpected})")
+        ref_policy.optimizer = None
+        ref_policy.requires_grad_(False)
+        ref_policy.eval()
+        return ref_policy
 
     def _get_optimizer_state_names(self):
         return ["policy.optimizer"] + super(PPOTrainer, self)._get_optimizer_state_names()

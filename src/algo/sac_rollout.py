@@ -285,6 +285,7 @@ class SACRollout(PPORollout):
         if reward_model is not None and self.rm_rew_coef == 0:
             reward_model = None
         if reward_model is not None:
+            self._check_rm_memories(reward_model)
             # Rewards from the trained model: the normalisation layers must use their learned statistics, not the
             # statistics of each step's batch of envs (and must not update them)
             reward_model.policy.eval()
@@ -402,10 +403,17 @@ class SACRollout(PPORollout):
             )
 
 
+    @staticmethod
+    def _check_rm_memories(reward_model) -> None:
+        if getattr(reward_model.policy, 'own_memories', False):
+            # Relabelling the replay buffer would need the RM's GRU replayed over the stored trajectories
+            raise NotImplementedError("Reward models with their own memories are only supported with PPO")
+
     def relabel_rm_rewards(self, reward_model: Optional[Type[MLPEnsemble]]) -> None:
         # Relabel the replay buffer whenever the reward model has changed since last time
         if reward_model is None or self.rm_rew_coef == 0:
             return
+        self._check_rm_memories(reward_model)
         reward_model.policy.eval()  # As in `collect_rollouts`
         fingerprint = self._get_reward_model_fingerprint(reward_model)
         if fingerprint != self._rm_fingerprint:

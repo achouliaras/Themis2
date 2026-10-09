@@ -141,6 +141,9 @@ class RewardModelTrainer(BaseAlgorithm):
         # Older checkpoints have no such attribute
         if getattr(self, 'rm_init_from_rl', 'none') != 'none':
             self.policy.init_from_rl_model(self.rl_policy, self.rm_init_from_rl)
+            print(f"Reward model encoder: copied from the RL agent's {self.rm_init_from_rl} network (frozen)")
+        else:
+            print("Reward model encoder: not copied from the RL agent, trained with the reward model")
 
         if self.verbose>0: print(f"Max episode length: {self.max_episode_length}")
         self.preference_buffer = PreferenceBuffer(

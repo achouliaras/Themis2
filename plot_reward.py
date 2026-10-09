@@ -1,3 +1,4 @@
+import math
 import os
 from typing import List, Dict, Optional, Tuple
 import pandas as pd
@@ -8,7 +9,16 @@ LABELS = {"NoModel": "PPO",
           "AEGIS_A_group": "RM A",
           "AEGIS_B_group": "RM B",
           "AEGIS_C_group": "RM Control",
+          "AEGIS_C_group_own_mem": "RM own memories (old)",
+          "AEGIS_C_group_policy_kl": "RM policy init + KL (old)",
           "AEGIS_Pure_RL": "RL Oracle",
+          "AEGIS_Pure_RL_single_run": "RL Oracle (single run)",
+          "AEGIS_Int_only": "Intrinsic only",
+          "AEGIS_C_rm_control": "RM Control",
+          "AEGIS_C_rm_own_mem": "RM own memories",
+          "AEGIS_C_rm_policy": "RM policy init",
+          "AEGIS_C_rm_policy_kl": "RM policy init + KL",
+          "AEGIS_C_rm_policy_kl2": "RM policy init + KL×2",
           "AEGIS_test": "RM_0.01",
           "AEGIS_Ext_Int_decay": "Ext-Int_decay",
           "AEGIS_Ext_only": "Ext-Only",
@@ -25,6 +35,15 @@ COLORS = {"NoModel": "black",
           "AEGIS_A_group": "red",
           "AEGIS_B_group": "green",
           "AEGIS_C_group": "blue",
+          "AEGIS_C_group_own_mem": "purple",
+          "AEGIS_C_group_policy_kl": "orange",
+          "AEGIS_Pure_RL_single_run": "gray",
+          "AEGIS_Int_only": "green",
+          "AEGIS_C_rm_control": "blue",
+          "AEGIS_C_rm_own_mem": "purple",
+          "AEGIS_C_rm_policy": "brown",
+          "AEGIS_C_rm_policy_kl": "orange",
+          "AEGIS_C_rm_policy_kl2": "red",
           "AEGIS_Ext_Int_decay": "red",
           "AEGIS_test": "blue",
           "AEGIS_Ext_only": "green",
@@ -35,6 +54,15 @@ MARKERS = {"NoModel": "o",
            "AEGIS_A_group": "s",
            "AEGIS_B_group": "^",
            "AEGIS_C_group": "X",
+           "AEGIS_C_group_own_mem": "P",
+           "AEGIS_C_group_policy_kl": "v",
+           "AEGIS_Pure_RL_single_run": "o",
+           "AEGIS_Int_only": "D",
+           "AEGIS_C_rm_control": "X",
+           "AEGIS_C_rm_own_mem": "P",
+           "AEGIS_C_rm_policy": "s",
+           "AEGIS_C_rm_policy_kl": "v",
+           "AEGIS_C_rm_policy_kl2": "^",
            "AEGIS_Ext_Int_decay": "o",
            "AEGIS_test": "s",
            "AEGIS_Ext_only": "D",
@@ -83,6 +111,7 @@ def plot_all_envs_modes(
     n_seeds: int = 10,
     seeds: Optional[List[int]] = None,
     partial: bool = False,
+    legend_ncol: int = 2,
     figsize: Tuple[int, int] = (15, 10),
     save_kwargs: Optional[dict] = None,
 ):
@@ -239,11 +268,17 @@ def plot_all_envs_modes(
                         continue  # avoid overplotting if they coincide
                     ax.axvline(rm_step, color="gray", linestyle="--", linewidth=1.5, zorder=2)
 
-    # one legend for whole fig
+    # one legend for whole fig, in `legend_ncol` columns below the plots
     handles, labels = axes[0][-1].get_legend_handles_labels()
-    fig.legend(handles, labels, loc="lower center", ncol=len(algos), fontsize=16, frameon=True)
+    ncol = max(1, min(legend_ncol, len(labels)))
+    legend_rows = max(1, math.ceil(len(labels) / ncol))
+    # The figure grows by the legend's height, so that the plots keep their size
+    width, height = fig.get_size_inches()
+    legend_height = 0.2 + 0.4 * legend_rows  # inches
+    fig.set_size_inches(width, height - 0.08 * height + legend_height)
+    fig.legend(handles, labels, loc="lower center", ncol=ncol, fontsize=16, frameon=True)
 
-    plt.tight_layout(rect=[0.02, 0.08, 1, 1])
+    plt.tight_layout(rect=[0.02, legend_height / fig.get_size_inches()[1], 1, 1])
 
     os.makedirs("figures", exist_ok=True)
     out_file = f"figures/{out_file_name}"
@@ -263,11 +298,13 @@ if __name__ == "__main__":
     parser.add_argument("--out", default="reward_test.png", help="Figure file name (saved in figures/)")
     parser.add_argument("--n_seeds", type=int, default=10, help="Plots seeds 0..n_seeds-1, unless --seeds is given")
     parser.add_argument("--seeds", nargs="+", type=int, default=None)
+    parser.add_argument("--legend_ncol", type=int, default=2, help="Columns of the legend")
     parser.add_argument("--partial", action="store_true",
                         help="Progress plot: include runs in progress, aggregating each step over the seeds that reached it")
     args = parser.parse_args()
     plot_all_envs_modes(args.envs, args.modes, args.groups, data_to_plot="rollout/ep_info_true_rew_mean", base_path=args.base_path,
                         rl_algo=args.rl_algo, out_file_name=args.out, n_seeds=args.n_seeds, seeds=args.seeds, partial=args.partial,
+                        legend_ncol=args.legend_ncol,
                         figsize=(9, 5), save_kwargs={"dpi": 400})
 
     # plot_all_envs_modes(envs, modes, algos_to_compare, data_to_plot="rollout/ep_info_rew_mean", base_path="logs", out_file_name="reward_all_envs_modes.png", n_seeds=10,

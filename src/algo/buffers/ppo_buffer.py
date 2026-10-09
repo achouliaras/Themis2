@@ -47,7 +47,8 @@ class PPORolloutBuffer(BaseBuffer):
         curr_timesteps: int = 0,
         total_timesteps: int = 1e6,
         _pretrain: bool = False,
-        _merge_rm_true_rew: bool = False
+        _merge_rm_true_rew: bool = False,
+        n_ref_actions: int = 0,
     ):
         if isinstance(observation_space, Dict):
             observation_space = list(observation_space.values())[0]
@@ -91,6 +92,8 @@ class PPORolloutBuffer(BaseBuffer):
         self.total_steps = total_timesteps
         self._pretrain = _pretrain
         self._merge_rm_true_rew = _merge_rm_true_rew
+        # With a KL penalty to a reference policy: the log-probabilities of its n_ref_actions actions at each step
+        self.n_ref_actions = n_ref_actions
         self.generator_ready = False
         self.first_update = True
         self.reset()
@@ -127,6 +130,9 @@ class PPORolloutBuffer(BaseBuffer):
         self.temp_values = np.zeros((self.buffer_size * self.n_envs, 1), dtype=np.float32)
         self.temp_log_probs = np.zeros((self.buffer_size * self.n_envs, 1), dtype=np.float32)
         self.temp_advantages = np.zeros((self.buffer_size * self.n_envs, 1), dtype=np.float32)
+        if getattr(self, 'n_ref_actions', 0):
+            self.ref_log_probs = np.zeros((self.buffer_size, self.n_envs, self.n_ref_actions), dtype=np.float32)
+            self.temp_ref_log_probs = np.zeros((self.buffer_size * self.n_envs, self.n_ref_actions), dtype=np.float32)
         if self.use_status_predictor:
             self.temp_curr_key_status = np.zeros((self.buffer_size * self.n_envs, 1), dtype=np.int32)
             self.temp_curr_door_status = np.zeros((self.buffer_size * self.n_envs, 1), dtype=np.int32)
@@ -288,6 +294,7 @@ class PPORolloutBuffer(BaseBuffer):
         curr_key_status: Optional[np.ndarray],
         curr_door_status: Optional[np.ndarray],
         curr_target_dist: Optional[np.ndarray],
+        ref_log_prob: Optional[th.Tensor] = None,
     ) -> None:
         if len(log_prob.shape) == 0:
             # Reshape 0-d tensor to avoid error
@@ -314,6 +321,8 @@ class PPORolloutBuffer(BaseBuffer):
             self.curr_key_status[self.pos] = np.array(curr_key_status).copy()
             self.curr_door_status[self.pos] = np.array(curr_door_status).copy()
             self.curr_target_dists[self.pos] = np.array(curr_target_dist).copy()
+        if self.n_ref_actions and ref_log_prob is not None:  # None before the reference exists (pretraining)
+            self.ref_log_probs[self.pos] = ref_log_prob.clone().cpu().numpy()
 
         self.pos += 1
         if self.pos == self.buffer_size:
@@ -340,6 +349,8 @@ class PPORolloutBuffer(BaseBuffer):
                     ["temp_curr_door_status", "curr_door_status"],
                     ["temp_curr_target_dists", "curr_target_dists"],
                 ]
+            if self.n_ref_actions:
+                _tensor_names.append(["temp_ref_log_probs", "ref_log_probs"])
             if train_int_rew_flag is None:
                 start_idx = 0
                 end_idx = self.buffer_size
@@ -407,7 +418,8 @@ class PPORolloutBuffer(BaseBuffer):
         samples = tuple(map(lambda x: self.to_torch(x, copy=False), data))
         if not self.use_status_predictor:
             samples += (None, None, None,)
-        return RolloutBufferSamples(*samples)
+        ref_log_probs = self.to_torch(self.temp_ref_log_probs[batch_inds], copy=False) if self.n_ref_actions else None
+        return RolloutBufferSamples(*samples, ref_log_probs=ref_log_probs)
 
     def update_curr_timesteps(self, curr_timesteps: int) -> None:
         self.curr_timesteps = curr_timesteps
