@@ -120,6 +120,40 @@ def test_buffer_rm_rewards():
     np.testing.assert_allclose(buffer.true_rewards[:, 0], 10.0)
 
 
+@pytest.mark.parametrize("merge", [False, True])
+def test_buffer_merges_true_rewards_with_rm_rewards(merge):
+    # --merge_rm_true_rew: the environment rewards are added to the reward model's rewards
+    rm_rews, true_rews = np.array([1.0, 2.0, 6.0]), np.array([0.0, 0.0, 0.9])
+    buffer = make_buffer(rm_rew_coef=0.5, rm_rew_norm=0, _merge_rm_true_rew=merge)
+    fill_buffer(buffer, rewards=rm_rews, values=[0.0] * 3, true_rewards=true_rews)
+    buffer.compute_rm_rewards()
+    buffer.compute_intrinsic_rewards()
+    buffer.compute_returns_and_advantage(th.zeros(1, 1), np.zeros(1))
+    expected = rm_rews * 0.5 * buffer.get_curr_ext_rew_coef() + (true_rews if merge else 0.0)
+    np.testing.assert_allclose(buffer.rewards[:, 0], expected, rtol=1e-6)
+
+
+def test_buffer_merge_needs_reward_model_rewards():
+    # Without a reward model the rewards are the environment rewards, which must not be added a second time
+    true_rews = np.array([0.0, 0.0, 0.9])
+    buffer = make_buffer(_merge_rm_true_rew=True)
+    fill_buffer(buffer, rewards=true_rews, values=[0.0] * 3)
+    buffer.compute_intrinsic_rewards()
+    buffer.compute_returns_and_advantage(th.zeros(1, 1), np.zeros(1))
+    np.testing.assert_allclose(buffer.rewards[:, 0], true_rews * buffer.get_curr_ext_rew_coef(), rtol=1e-6)
+    # A reward model rollout does not carry over to the next rollout
+    buffer.compute_rm_rewards()
+    assert buffer.use_rm_rewards
+    buffer.reset()
+    assert not buffer.use_rm_rewards
+
+
+@pytest.mark.parametrize("merge", [False, True])
+def test_trainer_passes_merge_rm_true_rew_to_the_buffer(minigrid_env, merge):
+    model = make_trainer(minigrid_env, merge_rm_true_rew=merge)
+    assert model.ppo_rollout_buffer._merge_rm_true_rew is merge
+
+
 def test_buffer_samples():
     buffer = make_buffer(buffer_size=4, n_envs=2)
     fill_buffer(buffer, rewards=[1.0] * 4, values=[0.0] * 4)
@@ -291,6 +325,43 @@ def test_learn_with_reward_model_with_own_memories(minigrid_env):
     assert n_resets > 0
 
 
+@pytest.mark.parametrize("own_memories", [False, True])
+def test_learn_with_transition_reward_model(minigrid_env, own_memories):
+    # A transition-aware RM is queried with each step's next observation: none where the env ended the episode (the
+    # VecEnv returns the next episode's reset observation), the episode's last one at a time-limit truncation
+    model = make_trainer(minigrid_env, rm_rew_coef=1.0, rm_rew_norm=1, rm_rew_momentum=0.9)
+    ensemble = make_ensemble(model, own_memories=own_memories, transition=True)
+    method = 'r_hat_and_memories' if own_memories else 'r_hat'
+    query, queries = getattr(ensemble, method), []
+
+    def spy(*args, **kwargs):
+        queries.append(kwargs)
+        return query(*args, **kwargs)
+    setattr(ensemble, method, spy)
+    env_step, steps = model.env.step, []
+
+    def step(actions):
+        result = env_step(actions)
+        steps.append((np.asarray(result[2], dtype=bool).copy(), [dict(info) for info in result[3]]))
+        return result
+    model.env.step = step
+
+    # Episodes of MiniGrid-Empty-5x5 end after at most 100 steps
+    model.learn(total_timesteps=2 * N_STEPS * 8, reward_model=types.SimpleNamespace(policy=ensemble))
+    assert len(queries) == len(steps) == N_STEPS * 8 and any(done.any() for done, _ in steps)
+    buffer = model.ppo_rollout_buffer
+    for t, (kwargs, (done, infos)) in enumerate(zip(queries, steps)):
+        truncated = np.array([info.get("TimeLimit.truncated", False) for info in infos])
+        np.testing.assert_array_equal(kwargs['next_valid'].cpu().numpy(), ~done | truncated)
+        next_obs = kwargs['next_obs'].cpu().numpy()
+        for env_id in np.flatnonzero(truncated):
+            np.testing.assert_array_equal(next_obs[env_id], infos[env_id]['terminal_observation'])
+        if t >= len(queries) - N_STEPS:
+            # Elsewhere, the next observations are those the rollout buffer stores (here for the last rollout)
+            row = t - (len(queries) - N_STEPS)
+            np.testing.assert_array_equal(next_obs[~truncated], buffer.new_observations[row][~truncated])
+
+
 def test_sac_rejects_reward_model_with_own_memories(minigrid_env):
     from src.algo.sac_model import SACModel
     from src.algo.sac_trainer import SACTrainer
@@ -380,3 +451,103 @@ def test_logged_rewards_are_the_episode_sums_entering_the_returns(minigrid_env):
     assert model.rollout_used_int_rew_mean == pytest.approx(0.4 + 0.8 + 1.6)
     model._sum_used_rewards(rollout([[1, 1], [1, 1], [1, 1]], [[0, 0], [0, 0], [0, 0]], [[0, 0], [0, 0], [0, 0]]))
     assert np.isnan(model.rollout_used_rew_mean)  # No episode ended in this rollout
+
+
+def test_adaptive_kl_coefficient_follows_the_rlhf_controller(minigrid_env):
+    model = make_trainer(minigrid_env, kl_coef=0.1, kl_schedule='adaptive', kl_target=0.2, kl_horizon=1000)
+    samples = N_STEPS * minigrid_env.num_envs
+    model.learn(total_timesteps=2 * N_STEPS)  # Pretraining: no reference, no adaptation
+    assert model._kl_coef_value == 0.1
+    model.train_mode()
+
+    def adapt(measured_kl):
+        model.training_stats = types.SimpleNamespace(data={'kl_ref': [th.tensor(measured_kl)]})
+        before = model._kl_coef_value
+        model._adapt_kl_coef()
+        return model._kl_coef_value / before
+
+    # Error clipped to +-20%, scaled by the samples of an iteration over the horizon
+    assert adapt(0.22) == pytest.approx(1 + 0.1 * samples / 1000)
+    assert adapt(1.0) == pytest.approx(1 + 0.2 * samples / 1000)
+    assert adapt(0.0) == pytest.approx(1 - 0.2 * samples / 1000)
+    assert adapt(0.2) == pytest.approx(1.0)
+
+
+def test_adaptive_kl_coefficient_is_adapted_every_training_iteration(minigrid_env, tmp_path):
+    model = make_trainer(minigrid_env, ModelType.AEGIS, kl_coef=0.1, kl_schedule='adaptive', kl_target=0.05, kl_horizon=1000)
+    samples = N_STEPS * minigrid_env.num_envs
+    calls = []
+    adapt = model._adapt_kl_coef
+
+    def spy():
+        kl_values = model.training_stats.data.get('kl_ref')
+        before = model._kl_coef_value
+        adapt()
+        calls.append((kl_values, before, model._kl_coef_value))
+    model._adapt_kl_coef = spy
+
+    model.learn(total_timesteps=2 * N_STEPS)  # Pretraining: no reference, the coefficient does not change
+    assert all(after == before == 0.1 for _, before, after in calls)
+    calls.clear()
+    model.train_mode()
+    model.learn(total_timesteps=2 * N_STEPS * 3, num_timesteps_completed=model.num_timesteps)
+    assert len(calls) == 3  # Once per training iteration, from that iteration's measured KL
+    for kl_values, before, after in calls:
+        kl = np.mean([float(v) for v in kl_values])
+        assert after == pytest.approx(before * (1 + np.clip(kl / 0.05 - 1, -0.2, 0.2) * samples / 1000))
+    # Saved and restored; a resumed training phase keeps the adapted coefficient
+    adapted = model._kl_coef_value
+    assert adapted != 0.1
+    del model._adapt_kl_coef  # The spy is not part of the model (and cannot be pickled)
+    model.save(str(tmp_path / "ppo_model"))
+    loaded = PPOTrainer.load(str(tmp_path / "ppo_model"), env=minigrid_env, kl_coef=0.1)
+    loaded.train_mode()
+    assert loaded._kl_coef_value == pytest.approx(adapted)
+
+
+def test_fixed_kl_coefficient_without_a_target(minigrid_env):
+    model = make_trainer(minigrid_env, kl_coef=0.1)
+    model.learn(total_timesteps=2 * N_STEPS)
+    model.train_mode()
+    model.learn(total_timesteps=2 * N_STEPS * 2, num_timesteps_completed=model.num_timesteps)
+    assert model._kl_coef_value == 0.1
+
+
+@pytest.mark.parametrize("schedule", ["linear", "exponential"])
+def test_kl_coefficient_annealing(minigrid_env, schedule):
+    samples = N_STEPS * minigrid_env.num_envs
+    model = make_trainer(minigrid_env, kl_coef=0.1, kl_schedule=schedule, kl_anneal_steps=4 * samples, kl_final_ratio=0.01)
+    model.learn(total_timesteps=2 * N_STEPS)  # Pretraining: no reference, no schedule
+    model._schedule_kl_coef()
+    assert model._kl_coef_value == 0.1
+    model.train_mode()
+    start = model.num_timesteps
+    expected = (lambda p: 0.1 * (1 - p)) if schedule == "linear" else (lambda p: 0.1 * 0.01 ** p)
+    for k, progress in [(0, 0.0), (1, 0.25), (2, 0.5), (4, 1.0), (6, 1.0)]:  # Held at the end value after the anneal
+        model.num_timesteps = start + k * samples
+        model._schedule_kl_coef()
+        assert model._kl_coef_value == pytest.approx(expected(progress))
+    # In training: the coefficient of each iteration follows the samples collected since the start of the phase
+    model.num_timesteps = start
+    model.learn(total_timesteps=2 * N_STEPS * 2, num_timesteps_completed=start)
+    assert model._kl_coef_value == pytest.approx(expected(min((model.num_timesteps - start) / (4 * samples), 1.0)))
+
+
+def test_kl_schedule_options_are_checked(minigrid_env):
+    with pytest.raises(ValueError, match="kl_schedule must be one of"):
+        make_trainer(minigrid_env, kl_coef=0.1, kl_schedule="cosine")
+    with pytest.raises(ValueError, match="kl_target"):
+        make_trainer(minigrid_env, kl_coef=0.1, kl_schedule="adaptive")
+    with pytest.raises(ValueError, match="kl_anneal_steps"):
+        make_trainer(minigrid_env, kl_coef=0.1, kl_schedule="linear")
+    make_trainer(minigrid_env, kl_schedule="linear")  # No KL penalty: nothing to anneal
+
+
+def test_kl_anneal_steps_default_to_the_training_phase():
+    from src.algo.algo_utils import get_training_phase_steps
+    config = types.SimpleNamespace(total_steps=1_000_000, pretrain_percentage=0.46, reward_learning_frequency=0, train_for=0)
+    assert get_training_phase_steps(config) == 540_000
+    config.reward_learning_frequency, config.train_for = -1, 540_000  # Human teachers: --train_for
+    assert get_training_phase_steps(config) == 540_000
+    config.train_for = 100_000
+    assert get_training_phase_steps(config) == 100_000

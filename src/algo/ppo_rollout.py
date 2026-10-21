@@ -8,6 +8,7 @@ import warnings
 from minigrid.core.world_object import Key, Door, Goal
 from matplotlib import pyplot as plt
 from src.algo.buffers.ppo_buffer import PPORolloutBuffer
+from src.algo.buffers.preference_buffer import rl_next_inputs
 from src.algo.reward_models.mlp_ensemble import MLPEnsemble
 from src.utils.loggers import StatisticsLogger, LocalLogger
 from src.utils.common_func import set_random_seed
@@ -172,6 +173,7 @@ class PPORollout(BaseAlgorithm):
             rm_rew_coef=self.rm_rew_coef,
             rm_rew_norm=self.rm_rew_norm,
             rm_rew_momentum=self.rm_rew_momentum,
+            _merge_rm_true_rew=self.merge_rm_true_rew,
             int_rew_norm=self.int_rew_norm,
             int_rew_clip=self.int_rew_clip,
             int_rew_eps=self.int_rew_eps,
@@ -788,16 +790,25 @@ class PPORollout(BaseAlgorithm):
                 with th.no_grad():
                     obs_tensor = obs_as_tensor(self._last_obs, self.device)
                     clipped_actions_tensor = th.as_tensor(clipped_actions, dtype=th.int64, device=self.device)
+                    rm_next = {}
+                    if getattr(reward_model.policy, 'transition', False):
+                        # A transition-aware reward model also reads the step's next observation: none where the env
+                        # ended the episode (as the recorded clips it learned from), the episode's last one at a
+                        # time-limit truncation
+                        rm_next_obs, rm_next_valid = rl_next_inputs(new_obs, dones, infos)
+                        rm_next = dict(next_obs=obs_as_tensor(rm_next_obs, self.device),
+                                       next_valid=th.as_tensor(rm_next_valid, dtype=th.bool, device=self.device))
                     if getattr(reward_model.policy, 'own_memories', False):
                         # The reward model carries its own memories over the episode (reset when it ends)
                         if getattr(self, '_last_rm_mems', None) is None:
                             self._last_rm_mems = reward_model.policy.init_memories(self.n_envs, self.device)
                         rewards, rm_mems = reward_model.policy.r_hat_and_memories(
-                            obs_tensor, clipped_actions_tensor, self._last_rm_mems)
+                            obs_tensor, clipped_actions_tensor, self._last_rm_mems, **rm_next)
                         rm_mems[th.as_tensor(dones, dtype=th.bool, device=self.device)] = 0.0
                         self._last_rm_mems = rm_mems
                     else:
-                        rewards = reward_model.policy.r_hat(obs_tensor, clipped_actions_tensor,self._last_policy_mems)
+                        rewards = reward_model.policy.r_hat(obs_tensor, clipped_actions_tensor,self._last_policy_mems,
+                                                            **rm_next)
                     rewards = rewards.cpu().numpy()
             
             with th.no_grad():

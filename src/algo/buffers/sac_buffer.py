@@ -216,6 +216,14 @@ class SACReplayBuffer(BaseBuffer):
         obs = self.observations[:upper_bound].reshape((n_samples,) + self.obs_shape)
         actions = self.actions[:upper_bound].reshape(n_samples, self.action_dim)
         mems = self.last_policy_mems[:upper_bound].reshape(n_samples, self.gru_layers, self.dim_policy_traj)
+        # A transition-aware reward model also reads the next observations (the episode's last one where it ended):
+        # none where the env ended the episode, the stored one at a time-limit truncation (as in the rollouts, see
+        # `rl_next_inputs`)
+        transition = getattr(reward_model, 'transition', False)
+        if transition:
+            next_obs = self.new_observations[:upper_bound].reshape((n_samples,) + self.obs_shape)
+            next_valid = (self.episode_dones[:upper_bound] == 0) | (self.timeouts[:upper_bound] > 0)
+            next_valid = next_valid.reshape(n_samples)
         if isinstance(self.action_space, spaces.Discrete):
             actions = actions.reshape(-1)
             act_dtype = th.int64
@@ -231,8 +239,13 @@ class SACReplayBuffer(BaseBuffer):
                 obs_tensor = th.as_tensor(obs[start_idx:end_idx], dtype=th.float32, device=self.device)
                 act_tensor = th.as_tensor(actions[start_idx:end_idx], dtype=act_dtype, device=self.device)
                 mem_tensor = th.as_tensor(mems[start_idx:end_idx], device=self.device)
+                rm_next = {}
+                if transition:
+                    rm_next = dict(
+                        next_obs=th.as_tensor(next_obs[start_idx:end_idx], dtype=th.float32, device=self.device),
+                        next_valid=th.as_tensor(next_valid[start_idx:end_idx], device=self.device))
                 rm_rewards[start_idx:end_idx] = \
-                    reward_model.r_hat(obs_tensor, act_tensor, mem_tensor).reshape(-1).cpu().numpy()
+                    reward_model.r_hat(obs_tensor, act_tensor, mem_tensor, **rm_next).reshape(-1).cpu().numpy()
         reward_model.train(was_training)
         self.rm_rewards[:upper_bound] = rm_rewards.reshape(upper_bound, self.n_envs)
 

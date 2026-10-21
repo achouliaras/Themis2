@@ -26,6 +26,36 @@ def pad_to_max_length(arr_list, pad_value=0.0):
         mask[i, :l] = True
     return padded, mask
 
+def recorded_next_valid(rewards: np.ndarray, dones: np.ndarray) -> np.ndarray:
+    """
+    Whether the next observation of each step of a recorded clip is the step's outcome. The recorders
+    (src/generate_trajectories.py, semantic_prefs) store the VecEnv's next observation, which after an episode the env
+    ended is the next episode's reset observation. With MiniGrid clips shorter than the time limit, the env ends an
+    episode only on a success, the only step with a positive reward; a clip the recorder cut keeps its true next
+    observation (its last done is set by the recorder).
+    """
+    return ~(np.asarray(dones, dtype=bool) & (np.asarray(rewards) > 0))
+
+def rl_next_inputs(new_obs: np.ndarray, dones: np.ndarray, infos) -> tuple:
+    """
+    The next observations of a VecEnv step for a transition-aware reward model, and whether each is the step's
+    outcome: (next_obs, next_valid). Where an episode ended, VecEnvs return the next episode's reset observation. At a
+    time-limit truncation the step's outcome is the episode's last observation (the infos' terminal_observation);
+    where the env itself ended the episode (in MiniGrid, a success) there is none, as in the recorded clips the reward
+    models learn from (`recorded_next_valid`), so the reward model reads no change there.
+    """
+    next_obs = np.array(new_obs, copy=True)
+    dones = np.asarray(dones, dtype=bool)
+    next_valid = ~dones
+    for env_id in np.flatnonzero(dones):
+        terminal_obs = infos[env_id].get("terminal_observation")
+        if infos[env_id].get("TimeLimit.truncated", False) and terminal_obs is not None:
+            if isinstance(terminal_obs, dict):
+                terminal_obs = terminal_obs["rgb"]
+            next_obs[env_id] = terminal_obs
+            next_valid[env_id] = True
+    return next_obs, next_valid
+
 def discounted_sum(rewards, mask, gamma):
     """
     Compute discounted returns for padded reward sequences.
@@ -59,6 +89,7 @@ class PreferenceBuffer(BaseBuffer):
         int_rew_momentum: Optional[float] = None,
         use_status_predictor: int = 0,
         synthetic_teacher: bool = True,
+        with_next_obs: bool = False,
         ):
         if isinstance(observation_space, Dict):
             observation_space = list(observation_space.values())[0]
@@ -78,6 +109,8 @@ class PreferenceBuffer(BaseBuffer):
         self.int_rew_momentum = int_rew_momentum
         self.int_rew_stats = RunningMeanStd(momentum=self.int_rew_momentum)
         self.synthetic_teacher = synthetic_teacher
+        # Whether the pairs also carry each step's next observation (for transition-aware reward models)
+        self.with_next_obs = with_next_obs
 
         self.generator_ready = False
         self.first_update = True
@@ -94,6 +127,8 @@ class PreferenceBuffer(BaseBuffer):
         self.intrinsic_rewards = np.zeros((self.buffer_size, self.n_envs), dtype=np.float32)
         self.episode_starts = np.zeros((self.buffer_size, self.n_envs), dtype=np.float32)
         self.episode_dones = np.zeros((self.buffer_size, self.n_envs), dtype=np.float32)
+        # Whether each step's next observation is its outcome (see `add`)
+        self.next_valid = np.ones((self.buffer_size, self.n_envs), dtype=bool)
         if self.use_status_predictor:
             self.curr_key_status = np.zeros((self.buffer_size, self.n_envs), dtype=np.int32)
             self.curr_door_status = np.zeros((self.buffer_size, self.n_envs), dtype=np.int32)
@@ -123,7 +158,10 @@ class PreferenceBuffer(BaseBuffer):
         curr_key_status: Optional[np.ndarray],
         curr_door_status: Optional[np.ndarray],
         curr_target_dist: Optional[np.ndarray],
+        next_valid: Optional[np.ndarray] = None,
     ) -> None:
+        # `next_valid`: whether `new_obs` is the outcome of the step. By default, where the episode did not end: VecEnvs
+        # return the next episode's reset observation after an episode ends
         # Reshape needed when using multiple envs with discrete observations
         # as numpy cannot broadcast (n_discrete,) to (n_discrete, 1)
         if isinstance(self.observation_space, spaces.Discrete):
@@ -138,6 +176,9 @@ class PreferenceBuffer(BaseBuffer):
         self.intrinsic_rewards[self.pos] = np.array(intrinsic_reward).copy()
         self.episode_starts[self.pos] = np.array(episode_start).copy()
         self.episode_dones[self.pos] = np.array(episode_done).copy()
+        if next_valid is None:
+            next_valid = ~np.asarray(episode_done, dtype=bool)
+        self.next_valid[self.pos] = np.array(next_valid, dtype=bool).copy()
         if self.use_status_predictor:
             self.curr_key_status[self.pos] = np.array(curr_key_status).copy()
             self.curr_door_status[self.pos] = np.array(curr_door_status).copy()
@@ -159,6 +200,7 @@ class PreferenceBuffer(BaseBuffer):
         traj_episode_dones: np.ndarray,
     ) -> None:
         n_traj = traj_obs.shape[0]
+        traj_next_valid = recorded_next_valid(traj_rewards, traj_episode_dones)
         for i in range(n_traj):
             self.add(
                 obs=traj_obs[i],
@@ -173,6 +215,7 @@ class PreferenceBuffer(BaseBuffer):
                 curr_key_status=None, # placeholder
                 curr_door_status=None, # placeholder
                 curr_target_dist=None, # placeholder
+                next_valid=traj_next_valid[i],
             )
 
 
@@ -194,11 +237,18 @@ class PreferenceBuffer(BaseBuffer):
 
 
     def _get_samples(self, batch_inds: np.ndarray) -> PreferenceBufferSamples:
+        next1, next2 = {}, {}
+        if self.with_next_obs:
+            next1 = dict(next_obs=th.tensor(self.next_obs1_array[batch_inds], dtype=th.float32).to(self.device),
+                         next_valid=th.tensor(self.next_valid1_array[batch_inds], dtype=th.bool).to(self.device))
+            next2 = dict(next_obs=th.tensor(self.next_obs2_array[batch_inds], dtype=th.float32).to(self.device),
+                         next_valid=th.tensor(self.next_valid2_array[batch_inds], dtype=th.bool).to(self.device))
         data1 = TrajectoryData( 
             curr_obs=th.tensor(self.obs1_array[batch_inds], dtype=th.float32).to(self.device),
             actions=th.tensor(self.acts1_array[batch_inds], dtype=th.float32).to(self.device),
             last_mems=th.tensor(self.mems1_array[batch_inds], dtype=th.float32).to(self.device),
             mask=th.tensor(self.mask1_array[batch_inds], dtype=th.bool).to(self.device),
+            **next1,
         )
 
         data2 = TrajectoryData(
@@ -206,6 +256,7 @@ class PreferenceBuffer(BaseBuffer):
             actions=th.tensor(self.acts2_array[batch_inds], dtype=th.float32).to(self.device),
             last_mems=th.tensor(self.mems2_array[batch_inds], dtype=th.float32).to(self.device),
             mask=th.tensor(self.mask2_array[batch_inds], dtype=th.bool).to(self.device),
+            **next2,
         )
 
         labels = th.tensor(self.labels_array[batch_inds], dtype=th.float32).to(self.device)
@@ -362,6 +413,8 @@ class PreferenceBuffer(BaseBuffer):
         obs1_list, obs2_list = [], []
         acts1_list, acts2_list = [], []
         mems1_list, mems2_list = [], []
+        next_obs1_list, next_obs2_list = [], []
+        next_valid1_list, next_valid2_list = [], []
         r_t_1, r_t_2 = [], []
         pair_ids = []
 
@@ -384,6 +437,13 @@ class PreferenceBuffer(BaseBuffer):
             # Last policy memories
             mems1_list.append(self.last_policy_mems[start1:end1, env1])
             mems2_list.append(self.last_policy_mems[start2:end2, env2])
+
+            if self.with_next_obs:
+                # Next observations, and whether they are the steps' outcomes
+                next_obs1_list.append(self.new_observations[start1:end1, env1])
+                next_obs2_list.append(self.new_observations[start2:end2, env2])
+                next_valid1_list.append(self.next_valid[start1:end1, env1])
+                next_valid2_list.append(self.next_valid[start2:end2, env2])
 
             # Rewards
             r_t_1.append(self.rewards[start1:end1, env1])
@@ -425,6 +485,12 @@ class PreferenceBuffer(BaseBuffer):
         self.mask1_array = mask1.copy()
         self.mask2_array = mask2.copy()
         self.labels_array = labels.copy()
+        if self.with_next_obs:
+            self.next_obs1_array, _ = pad_to_max_length(next_obs1_list)
+            self.next_obs2_array, _ = pad_to_max_length(next_obs2_list)
+            # Padding steps are not valid (nor steps of the episodes, see the masks)
+            self.next_valid1_array = pad_to_max_length(next_valid1_list)[0].astype(bool)
+            self.next_valid2_array = pad_to_max_length(next_valid2_list)[0].astype(bool)
 
         # # # --- Convert all to tensors on device ---
         # self.obs1_tensor = th.tensor(obs1_padded, dtype=th.float32).to(self.device)
@@ -540,6 +606,7 @@ class PreferenceBuffer(BaseBuffer):
         del self.intrinsic_rewards
         del self.episode_starts
         del self.episode_dones
+        del self.next_valid
         if self.use_status_predictor:
             del self.curr_key_status
             del self.curr_door_status

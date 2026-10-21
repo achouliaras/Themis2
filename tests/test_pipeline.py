@@ -13,7 +13,7 @@ from stable_baselines3.common.vec_env import VecTransposeImage
 from torch import nn
 
 from src.algo import algo_utils
-from src.algo.buffers.preference_buffer import PreferenceBuffer
+from src.algo.buffers.preference_buffer import PreferenceBuffer, recorded_next_valid, rl_next_inputs
 from src.algo.common_models.cnns import BatchNormCnnFeaturesExtractor
 from src.algo.ppo_model import PPOModel
 from src.algo.ppo_trainer import PPOTrainer
@@ -23,10 +23,12 @@ from src.algo.sac_model import SACModel
 from src.algo.sac_trainer import SACTrainer
 from src.utils.configs import TrainingConfig
 from src.utils.enum_types import ModelType
+from src.utils.loggers import LocalLogger
 from tests.common import FEATURES_DIM, make_policy_kwargs, make_minigrid_env
 
 PPO_OPTIONS = dict(n_epochs=4, model_n_epochs=4, gae_lambda=0.95, pg_coef=1.0, vf_coef=0.5, ent_coef=0.01,
-                   clip_range=0.2, clip_range_vf=-1, adv_norm=2, adv_eps=1e-5, adv_momentum=0.9, kl_coef=0.0)
+                   clip_range=0.2, clip_range_vf=-1, adv_norm=2, adv_eps=1e-5, adv_momentum=0.9, kl_coef=0.0,
+                   kl_schedule='exponential', kl_target=0.0, kl_horizon=10000, kl_anneal_steps=0, kl_final_ratio=0.01)
 SAC_OPTIONS = dict(buffer_size=100_000, learning_starts=1_000, train_freq=1, gradient_steps=1, tau=0.005,
                    target_update_interval=1, sac_ent_coef='auto', target_entropy_scale=0.3, backup_entropy=True,
                    sac_max_grad_norm=-1.0, save_replay_buffer=1)
@@ -59,6 +61,14 @@ def test_scripts_expose_algo_options(script):
     module = __import__(f"src.{script}", fromlist=["main"])
     params = {p.name for p in module.main.params}
     assert {'algo', 'gamma', 'max_grad_norm'} | set(PPO_OPTIONS) | set(SAC_OPTIONS) <= params
+
+
+@pytest.mark.parametrize("script", ["train", "train_rm"])
+def test_scripts_expose_reward_model_options(script):
+    # Off by default: the reward models of earlier runs keep loading (SB3 compares the stored policy kwargs)
+    module = __import__(f"src.{script}", fromlist=["main"])
+    defaults = {p.name: p.default for p in module.main.params}
+    assert defaults['rm_own_memories'] == 0 and defaults['rm_transition'] == 0
 
 
 def test_video_pipeline_exposes_algo():
@@ -192,7 +202,8 @@ def test_log_dir_defaults_to_ppo(tmp_path):
 # Human preference data
 # ----------------------------------------------------------------------------------------------------
 
-def make_reward_trainer(int_rew_source=ModelType.NoModel, rm_init_from_rl='none', own_memories=False):
+def make_reward_trainer(int_rew_source=ModelType.NoModel, rm_init_from_rl='none', own_memories=False, transition=False,
+                        **trainer_kwargs):
     # Image observations are transposed to channel-first, as done by the RL trainers
     env = VecTransposeImage(make_minigrid_env(n_envs=1))
     rl_policy = PPOModel(env.observation_space, env.action_space, lambda _: 3e-4,
@@ -205,10 +216,12 @@ def make_reward_trainer(int_rew_source=ModelType.NoModel, rm_init_from_rl='none'
     )
     if own_memories:
         rm_policy_kwargs['own_memories'] = True  # As in `train.py` / `train_rm.py` with --rm_own_memories=1
+    if transition:
+        rm_policy_kwargs['transition'] = True  # As with --rm_transition=1
     # Same intrinsic reward source as the RL agent, as in `train.py`
     trainer = RewardModelTrainer(policy=MLPEnsemble, env=env, rl_policy=rl_policy, preference_buffer_capacity=20,
                                  policy_kwargs=rm_policy_kwargs, int_rew_source=int_rew_source,
-                                 rm_init_from_rl=rm_init_from_rl, _init_setup_model=False)
+                                 rm_init_from_rl=rm_init_from_rl, _init_setup_model=False, **trainer_kwargs)
     rl_policy.to(trainer.device)  # As the policy of a trained RL agent
     # Same setup as in `learn_from_human`
     trainer.n_envs = 1
@@ -224,9 +237,9 @@ def reward_trainer():
     trainer.env.close()
 
 
-def write_trajectories(data_dir, names_and_lengths, incomplete=()):
+def write_trajectories(data_dir, names_and_lengths, incomplete=(), subdir="traj_data"):
     """Writes trajectories in the format of `generate_trajectories.py` (those named in `incomplete` never end)."""
-    traj_dir = data_dir / "traj_data"
+    traj_dir = data_dir / subdir
     traj_dir.mkdir(parents=True, exist_ok=True)
     for name, length in names_and_lengths:
         episode_starts = np.zeros(length, dtype=bool)
@@ -251,8 +264,8 @@ def write_labels(pref_dir, rows):
         pref_dir / "labels" / "preferences_raw.csv", index=False)
 
 
-def load_pairs(trainer, data_dir, pref_dir):
-    train_data, val_data, episode_num, pair_num = trainer.load_preference_data(str(data_dir), str(pref_dir))
+def load_pairs(trainer, data_dir, pref_dir, **kwargs):
+    train_data, val_data, episode_num, pair_num = trainer.load_preference_data(str(data_dir), str(pref_dir), **kwargs)
     indices = np.concatenate([train_data['pair_indices'], val_data['pair_indices']])
     labels = np.concatenate([train_data['pair_labels'], val_data['pair_labels']])
     return {tuple(pair): label for pair, label in zip(indices.tolist(), labels.tolist())}, episode_num, pair_num
@@ -277,6 +290,27 @@ def test_load_preference_data_new_naming(reward_trainer, tmp_path):
     assert episode_num == 5 and pair_num == 5
     assert episode_lengths(reward_trainer) == [3, 4, 5, 6, 7]
     assert pairs == {(0, 3): 1.0, (1, 2): 0.0, (2, 0): 0.5, (1, 0): -1.0, (4, 1): 0.0}
+
+
+@pytest.mark.parametrize("mirrored", [True, False])
+def test_validation_split_keeps_mirrored_pairs_together(reward_trainer, tmp_path, mirrored):
+    # Group C's labels store every pair in both orders (A__B and B__A): both must go to the same split, so that no
+    # validation pair has its mirror image in training
+    names = [f"traj00_{i:02d}_00" for i in range(12)]
+    write_trajectories(tmp_path, [(name, 3) for name in names])
+    unordered = [(i, j) for i in range(12) for j in (i + 1, i + 2) if j < 12][:20]
+    rows = [(f"{names[i]}__{names[j]}.mp4", "Left", 0, 0) for i, j in unordered]
+    if mirrored:
+        rows += [(f"{names[j]}__{names[i]}.mp4", "Right", 0, 0) for i, j in unordered]
+    write_labels(tmp_path, rows)
+    train_data, val_data, _, pair_num = reward_trainer.load_preference_data(str(tmp_path), str(tmp_path))
+    assert pair_num == len(rows)
+    train_pairs = {frozenset(pair) for pair in train_data['pair_indices'].tolist()}
+    val_pairs = [frozenset(pair) for pair in val_data['pair_indices'].tolist()]
+    # 10% of the 20 unordered pairs go to validation, with both of their rows when mirrored
+    assert len(set(val_pairs)) == 2 and len(val_pairs) == (4 if mirrored else 2)
+    assert not train_pairs & set(val_pairs)
+    assert len(train_data['pair_indices']) + len(val_pairs) == len(rows)
 
 
 def test_load_preference_data_old_naming(reward_trainer, tmp_path):
@@ -319,6 +353,50 @@ def test_load_preference_data_accepts_single_step_episodes(reward_trainer, tmp_p
     write_labels(tmp_path, [("traj00_00_00__traj00_00_01.mp4", "Left", 0, 0)])
     reward_trainer.load_preference_data(str(tmp_path), str(tmp_path))
     np.testing.assert_array_equal(reward_trainer.preference_buffer.episode_index, [[0, 3], [3, 4]])
+
+
+@pytest.mark.parametrize("subdir", [None, "synth_traj_data"])
+def test_load_preference_data_reads_the_trajectory_subdir(reward_trainer, tmp_path, subdir):
+    # --traj_data_subdir: the trajectories are in <data_path>/<subdir> (default traj_data), e.g. the synthetic
+    # dataset's synth_traj_data next to the real traj_data of test/0. A pair of the other folder's clips is unknown.
+    write_trajectories(tmp_path, [("traj00_00_00", 3), ("traj00_00_01", 4)])
+    write_trajectories(tmp_path, [("traj10_00_00", 5), ("traj10_00_01", 6), ("traj10_00_02", 7)],
+                       subdir="synth_traj_data")
+    write_labels(tmp_path, [("traj00_00_00__traj00_00_01.mp4", "Left", 0, 0),
+                            ("traj10_00_02__traj10_00_00.mp4", "Right", 0, 0)])
+    kwargs = {} if subdir is None else dict(traj_data_subdir=subdir)
+    pairs, episode_num, pair_num = load_pairs(reward_trainer, tmp_path, tmp_path, **kwargs)
+    if subdir is None:
+        assert episode_lengths(reward_trainer) == [3, 4] and pairs == {(0, 1): 0.0}
+    else:
+        assert episode_lengths(reward_trainer) == [5, 6, 7] and pairs == {(2, 0): 1.0}
+    assert episode_num == len(episode_lengths(reward_trainer)) and pair_num == 1
+
+
+@pytest.mark.parametrize("subdir", [None, "synth_traj_data"])
+def test_learn_from_human_reads_the_trajectory_subdir(reward_trainer, tmp_path, monkeypatch, subdir):
+    # As train_rm.py calls it: the subdir reaches load_preference_data (10 pairs, so that 1 is validated)
+    names = [f"traj10_00_{i:02d}" for i in range(5)]
+    write_trajectories(tmp_path, [(name, 3) for name in names], subdir=subdir or "traj_data")
+    write_labels(tmp_path, [(f"{a}__{b}.mp4", "Left", 0, 0) for i, a in enumerate(names) for b in names[i + 1:]])
+    loaded = []
+    load = reward_trainer.load_preference_data
+    monkeypatch.setattr(reward_trainer, "load_preference_data", lambda *args: loaded.append(args) or load(*args))
+    monkeypatch.setattr(reward_trainer, "train", lambda timestep_log: (1, 0.0))
+    kwargs = {} if subdir is None else dict(traj_data_subdir=subdir)
+    reward_trainer.learn_from_human(data_path=str(tmp_path), preference_path=str(tmp_path), curr_iter=0, **kwargs)
+    assert loaded == [(str(tmp_path), str(tmp_path), subdir or "traj_data")]
+
+
+@pytest.mark.parametrize("args, subdir", [([], "traj_data"), (["--traj_data_subdir=synth_traj_data"], "synth_traj_data")])
+def test_train_rm_traj_data_subdir_option(tmp_path, monkeypatch, args, subdir):
+    from src import train_rm
+    received = {}
+    monkeypatch.setattr(train_rm, "set_random_seed", lambda *a, **k: None)
+    monkeypatch.setattr(train_rm, "train", lambda config: received.update(subdir=config.traj_data_subdir))
+    result = CliRunner().invoke(train_rm.main, [f"--log_dir={tmp_path}", "--write_local_logs=0"] + args)
+    assert result.exit_code == 0, result.output
+    assert received == {"subdir": subdir}
 
 
 # ----------------------------------------------------------------------------------------------------
@@ -405,6 +483,29 @@ def test_reward_model_learns_the_labelled_preferences(reward_trainer):
     preferred = [returns[j] > returns[i] for (i, j), label in zip(pairs, labels) if label == 1.0] + \
                 [returns[i] > returns[j] for (i, j), label in zip(pairs, labels) if label == 0.0]
     assert np.mean(preferred) > 0.9
+
+
+def test_reward_model_training_options_and_per_epoch_loss(tmp_path):
+    # --reward_epochs and --reward_learning_rate are applied (the epochs were hardcoded to 100, and the RM optimizer
+    # ran at model_learning_rate), and train/loss in rm_train.csv is each epoch's mean, not a running mean
+    trainer = make_reward_trainer(reward_epochs=3, learning_rate=1e-3)
+    try:
+        assert [group['lr'] for group in trainer.policy.model_optimizer.param_groups] == [1e-3]
+        trainer.local_logger = LocalLogger(str(tmp_path))
+        add_episodes(trainer.preference_buffer, [4] * 4)
+        trainer.preference_buffer.separate_episodes()
+        pairs = np.array([[0, 1], [2, 3], [1, 2], [3, 0]])
+        trainer.preference_buffer.prepare_pair_data(pairs, pair_labels=np.array([1, 0, 1, 0], dtype=np.float32),
+                                                    pair_mask=np.ones(4, dtype=bool))
+        trainer.val_buffer = trainer.preference_buffer
+        epochs, _ = trainer.train(timestep_log=0)
+        assert epochs == 3
+        log = pd.read_csv(tmp_path / "rm_train.csv")
+        assert list(log['time/epochs']) == [1, 2, 3]
+        last_epoch_losses = trainer.training_stats.data['rew_model_loss']
+        assert log['train/loss'].iloc[-1] == pytest.approx(float(np.mean([float(x) for x in last_epoch_losses])))
+    finally:
+        trainer.env.close()
 
 
 def test_reward_model_reward_is_the_unsquashed_mean_of_the_members(reward_trainer):
@@ -823,3 +924,288 @@ def test_preference_buffer_rejects_invalid_episode_slices(reward_trainer):
     with pytest.raises(ValueError, match="complete collected episode"):
         buffer.prepare_pair_data(np.array([[0, 1]]), pair_labels=np.array([1.0], dtype=np.float32),
                                  pair_mask=np.array([True]))
+
+
+# ----------------------------------------------------------------------------------------------------
+# Transition-aware reward model
+# ----------------------------------------------------------------------------------------------------
+
+def make_rm(trainer, **kwargs):
+    return MLPEnsemble(
+        trainer.observation_space, trainer.action_space, optimizer_kwargs=dict(eps=1e-5),
+        model_cnn_features_extractor_class=BatchNormCnnFeaturesExtractor,
+        model_cnn_features_extractor_kwargs=dict(features_dim=FEATURES_DIM, activation_fn=nn.ReLU, model_type=0),
+        model_features_dim=FEATURES_DIM, model_latents_dim=32, use_model_rnn=1, ensemble_size=2, **kwargs,
+    ).to(trainer.device)
+
+
+def randomize_transition_(rm):
+    # Transition weights as after training (they start at zero)
+    for member in rm.ensemble_nn:
+        randomize_(member.transition_nn)
+
+
+def test_recorded_next_valid():
+    # The recorders keep the reset observation after a success (the env ended the episode); a clip they cut keeps
+    # its true next observation
+    dones = np.array([False, False, True])
+    assert recorded_next_valid(np.array([0.0, 0.0, 0.8]), dones).tolist() == [True, True, False]
+    assert recorded_next_valid(np.zeros(3), dones).tolist() == [True, True, True]
+
+
+def test_rl_next_inputs():
+    # VecEnvs return the next episode's reset observation where an episode ended: at a time-limit truncation the
+    # step's outcome is the episode's last observation (infos), where the env ended the episode there is none
+    new_obs = np.stack([np.full((3, 7, 7), k, dtype=np.uint8) for k in range(3)])
+    infos = [{}, {"terminal_observation": np.full((3, 7, 7), 9, dtype=np.uint8), "TimeLimit.truncated": True},
+             {"terminal_observation": np.full((3, 7, 7), 8, dtype=np.uint8), "TimeLimit.truncated": False}]
+    next_obs, next_valid = rl_next_inputs(new_obs, np.array([False, True, True]), infos)
+    assert next_valid.tolist() == [True, True, False]
+    assert (next_obs[0] == 0).all() and (next_obs[1] == 9).all() and (next_obs[2] == 2).all()
+    assert (new_obs[1] == 1).all()  # (not changed in place)
+
+
+def test_online_preference_data_carries_the_steps_outcomes(monkeypatch):
+    # The synthetic teacher's episodes (collected online) carry the next observations as RL passes them to the RM
+    trainer = make_reward_trainer(transition=True)
+    try:
+        env_step, steps = trainer.env.step, []
+
+        def step(actions):
+            result = env_step(actions)
+            steps.append((result[0].copy(), np.asarray(result[2], dtype=bool).copy(), [dict(i) for i in result[3]]))
+            return result
+        trainer.env.step = step
+        monkeypatch.setattr(trainer, "train", lambda timestep_log: (1, 0.0))
+        trainer.synthetic_teacher = True
+        trainer._setup_model()
+        trainer.add_rl_policy_models(rl_policy=trainer.rl_policy)
+        trainer.learn_from_synthetic(episode_num=8, pair_num=16)
+        buffer = trainer.preference_buffer
+        assert buffer.with_next_obs and buffer.pos <= len(steps)
+        for t, (new_obs, done, infos) in enumerate(steps[:buffer.pos]):
+            next_obs, next_valid = rl_next_inputs(new_obs, done, infos)
+            np.testing.assert_array_equal(buffer.next_valid[t], next_valid)
+            np.testing.assert_array_equal(buffer.new_observations[t], next_obs)
+        assert any(done.any() for _, done, _ in steps[:buffer.pos])
+        assert hasattr(buffer, "next_obs1_array") and buffer.next_valid1_array.shape == buffer.mask1_array.shape
+    finally:
+        trainer.env.close()
+
+
+@pytest.mark.parametrize("rm_init_from_rl", ['none', 'policy', 'value'])
+def test_transition_reward_model_starts_as_the_reward_model_without_it(rm_init_from_rl):
+    # The transition weights start at zero and the other weights as without them: before training, the rewards are
+    # those of the reward model without them, whatever the next observations
+    trainer = make_reward_trainer()
+    try:
+        randomize_(trainer.rl_policy.mlp_extractor.policy_latent_nn)
+        randomize_(trainer.rl_policy.mlp_extractor.value_latent_nn)
+        randomize_(trainer.rl_policy.value_net)
+        rms = []
+        for transition in (False, True):
+            th.manual_seed(0)
+            rm = make_rm(trainer, transition=transition)
+            if rm_init_from_rl != 'none':
+                rm.init_from_rl_model(trainer.rl_policy, rm_init_from_rl)
+            rms.append(rm.eval())
+        plain, transition_rm = rms
+        assert not plain.transition and transition_rm.transition
+        assert all(not member.transition_nn.weight.any() for member in transition_rm.ensemble_nn)
+        transition_weights = transition_rm.state_dict()
+        assert set(transition_weights) - set(plain.state_dict()) == {f"ensemble_nn.{i}.transition_nn.weight" for i in range(2)}
+        for name, p1 in plain.state_dict().items():
+            th.testing.assert_close(p1, transition_weights[name], msg=name)
+        obs, mems, acts = rm_inputs(trainer)
+        next_obs = rm_inputs(trainer, seed=1)[0]
+        with th.no_grad():
+            th.testing.assert_close(transition_rm.r_hat(obs, acts, mems, next_obs=next_obs), plain.r_hat(obs, acts, mems))
+    finally:
+        trainer.env.close()
+
+
+def test_transition_reward_model_reads_the_change_of_the_observation():
+    trainer = make_reward_trainer(transition=True)
+    try:
+        rm = trainer.policy.eval()
+        randomize_transition_(rm)
+        obs, mems, acts = rm_inputs(trainer)
+        next_obs = rm_inputs(trainer, seed=1)[0]
+        invalid = th.tensor([True, False, True, False, False, True], device=trainer.device)
+        with th.no_grad():
+            unchanged = rm.r_hat(obs, acts, mems, next_obs=obs)
+            moved = rm.r_hat(obs, acts, mems, next_obs=next_obs)
+            assert not th.allclose(moved, unchanged)
+            # Where the next observation is not the step's outcome (after an episode's end), the step reads no change
+            masked = rm.r_hat(obs, acts, mems, next_obs=next_obs, next_valid=~invalid)
+            th.testing.assert_close(masked[invalid], unchanged[invalid])
+            th.testing.assert_close(masked[~invalid], moved[~invalid])
+            th.testing.assert_close(rm.r_hat_members(obs, acts, mems, next_obs, ~invalid).mean(dim=0).reshape(-1), masked)
+            # Without transition weights, the change is not read
+            for member in rm.ensemble_nn:
+                member.zero_transition_weights()
+            th.testing.assert_close(rm.r_hat(obs, acts, mems, next_obs=next_obs), unchanged)
+        with pytest.raises(ValueError, match="next_obs"):
+            rm.r_hat(obs, acts, mems)
+    finally:
+        trainer.env.close()
+
+
+def test_transition_reward_model_with_a_trained_encoder_reads_no_change_of_an_unchanged_observation():
+    # In train mode, the current and the next observations are normalised with the same batch statistics: an unchanged
+    # observation is no change, whatever the other observations of the batch
+    trainer = make_reward_trainer(transition=True)
+    try:
+        rm = trainer.policy.train()
+        assert not rm.encoder_frozen
+        obs, mems, acts = rm_inputs(trainer)
+        with th.no_grad():
+            cnn_embs, deltas = rm._get_cnn_embeddings_and_deltas(obs, obs, None)
+        th.testing.assert_close(deltas, th.zeros_like(deltas))
+    finally:
+        trainer.env.close()
+
+
+def write_clip(traj_dir, name, obs, rewards):
+    """A recorded clip of len(obs) - 1 steps (next_obs[t] = obs[t + 1]), its last done set as the recorders do."""
+    length = len(obs) - 1
+    starts, dones = np.zeros(length, dtype=bool), np.zeros(length, dtype=bool)
+    starts[0] = dones[-1] = True
+    np.savez_compressed(traj_dir / f"{name}.npz", last_obs=obs[:-1], next_obs=obs[1:],
+                        last_policy_mems=np.zeros((length, 1, FEATURES_DIM), dtype=np.float32),
+                        actions=np.arange(length, dtype=np.int64) % 3, rewards=np.asarray(rewards, dtype=np.float32),
+                        episode_starts=starts, dones=dones)
+
+
+@pytest.mark.parametrize("transition", [False, True])
+def test_preference_pairs_carry_the_next_observations(tmp_path, transition):
+    trainer = make_reward_trainer(transition=transition)
+    try:
+        rng = np.random.default_rng(0)
+        traj_dir = tmp_path / "traj_data"
+        traj_dir.mkdir()
+        # A success, and two clips cut by the recorder
+        clips = {"traj00_00_00": (4, [0, 0, 0, 0.9]), "traj00_00_01": (6, [0] * 6), "traj00_00_02": (2, [0] * 2)}
+        observations = {}
+        for name, (length, rewards) in clips.items():
+            observations[name] = rng.integers(0, 10, (length + 1, 3, 7, 7)).astype(np.uint8)
+            write_clip(traj_dir, name, observations[name], rewards)
+        write_labels(tmp_path, [("traj00_00_00__traj00_00_01.mp4", "Left", 0, 0),
+                                ("traj00_00_02__traj00_00_01.mp4", "Right", 0, 0)])
+        train_data, val_data, _, _ = trainer.load_preference_data(str(tmp_path), str(tmp_path))
+        assert len(val_data['pair_indices']) == 0  # (too few pairs to validate any)
+        buffer = trainer.preference_buffer
+        assert buffer.with_next_obs == transition
+        buffer.prepare_pair_data(train_data['pair_indices'], pair_mask=train_data['pair_mask'],
+                                 pair_labels=train_data['pair_labels'])
+        sample = buffer._get_samples(np.array([0, 1]))
+        if not transition:
+            assert sample.data1.next_obs is None and sample.data1.next_valid is None
+            return
+        # Each side is padded to its longest episode (4 and 6 steps): the padding is no valid next observation either
+        for data, row, name, valid in [(sample.data1, 0, "traj00_00_00", [True, True, True, False]),
+                                       (sample.data1, 1, "traj00_00_02", [True, True, False, False]),
+                                       (sample.data2, 0, "traj00_00_01", [True] * 6),
+                                       (sample.data2, 1, "traj00_00_01", [True] * 6)]:
+            length = clips[name][0]
+            assert data.next_valid.cpu().numpy()[row].tolist() == valid, name
+            np.testing.assert_array_equal(data.next_obs.cpu().numpy()[row, :length], observations[name][1:])
+            np.testing.assert_array_equal(data.curr_obs.cpu().numpy()[row, :length], observations[name][:-1])
+    finally:
+        trainer.env.close()
+
+
+@pytest.mark.parametrize("own_memories", [False, True])
+def test_transition_reward_model_loss_ignores_padding_and_matches_rl(own_memories):
+    # The loss of a pair does not depend on the padding, and its returns are those RL's step-by-step queries give
+    trainer = make_reward_trainer(own_memories=own_memories, transition=True)
+    try:
+        policy = trainer.policy.eval()
+        randomize_transition_(policy)
+        device = trainer.device
+        lengths = (3, 5)
+        obs = [rm_inputs(trainer, n=n + 1, seed=n)[0] for n in lengths]  # The steps' observations, then the last next
+        mems = [rm_inputs(trainer, n=n, seed=n)[1] for n in lengths]
+        acts = [rm_inputs(trainer, n=n, seed=n)[2] for n in lengths]
+        valid = [th.ones(n, dtype=th.bool, device=device) for n in lengths]
+        valid[1][-1] = False  # The second episode ends with a success: its last next observation is a reset's
+        labels = th.ones(1, device=device)
+
+        def padded(x, max_len):
+            out = th.zeros((max_len,) + tuple(x.shape[1:]), dtype=x.dtype, device=device)
+            out[:len(x)] = x
+            return out[None]
+
+        def loss(max_len1, max_len2):
+            masks = [(th.arange(m, device=device) < n)[None] for m, n in zip((max_len1, max_len2), lengths)]
+            with th.no_grad():
+                return policy._get_training_losses(
+                    padded(obs[0][:-1], max_len1), padded(obs[1][:-1], max_len2),
+                    padded(acts[0], max_len1).flatten(), padded(acts[1], max_len2).flatten(), labels,
+                    padded(mems[0], max_len1), padded(mems[1], max_len2), masks[0], masks[1],
+                    padded(obs[0][1:], max_len1), padded(obs[1][1:], max_len2),
+                    padded(valid[0], max_len1), padded(valid[1], max_len2))[0]
+
+        with th.no_grad():
+            returns = []
+            for o, m, a, v in zip(obs, mems, acts, valid):
+                if own_memories:
+                    rm_mems, total = policy.init_memories(1, device), 0.0
+                    for t in range(len(a)):
+                        r, rm_mems = policy.r_hat_and_memories(o[t:t + 1], a[t:t + 1], rm_mems, next_obs=o[t + 1:t + 2],
+                                                               next_valid=v[t:t + 1])
+                        total = total + r.sum()
+                else:
+                    total = policy.r_hat(o[:-1], a, m, next_obs=o[1:], next_valid=v).sum()
+                returns.append(total)
+        expected = th.nn.functional.binary_cross_entropy_with_logits((returns[1] - returns[0]).reshape(1), labels)
+        for max_lens in [(3, 5), (12, 12), (4, 9)]:
+            th.testing.assert_close(loss(*max_lens), expected)
+    finally:
+        trainer.env.close()
+
+
+def test_transition_reward_model_learns_its_transition_weights():
+    # The transition weights learn; the encoder copied from the RL agent stays frozen
+    trainer = make_reward_trainer(rm_init_from_rl='policy', transition=True, reward_epochs=5)
+    try:
+        encoder = {k: v.clone() for k, v in trainer.policy.model_cnn_extractor.state_dict().items()}
+        rng = np.random.default_rng(0)
+        buffer = trainer.preference_buffer
+        for length in (3, 4, 5, 6):
+            obs = rng.integers(0, 10, (length + 1, 3, 7, 7)).astype(np.uint8)
+            starts, dones = np.zeros(length, dtype=bool), np.zeros(length, dtype=bool)
+            starts[0] = dones[-1] = True
+            buffer.add_traj(traj_obs=obs[:-1], traj_new_obs=obs[1:],
+                            traj_last_policy_mems=np.zeros((length, 1, FEATURES_DIM), dtype=np.float32),
+                            traj_actions=rng.integers(0, 3, length), traj_rewards=np.zeros(length, dtype=np.float32),
+                            traj_episode_starts=starts, traj_episode_dones=dones)
+        buffer.separate_episodes()
+        buffer.prepare_pair_data(np.array([[0, 1], [2, 3], [1, 2]]), pair_labels=np.array([1.0, 0.0, 1.0], dtype=np.float32),
+                                 pair_mask=np.ones(3, dtype=bool))
+        trainer.val_buffer = buffer
+        trainer.train(timestep_log=0)
+        assert all(member.transition_nn.weight.any() for member in trainer.policy.ensemble_nn)
+        for k, v in trainer.policy.model_cnn_extractor.state_dict().items():
+            th.testing.assert_close(v, encoder[k], msg=k)
+        assert_same_encoder(trainer.policy, trainer.rl_policy)
+    finally:
+        trainer.env.close()
+
+
+def test_transition_reward_model_saves_and_loads(tmp_path):
+    trainer = make_reward_trainer(rm_init_from_rl='policy', transition=True)
+    try:
+        randomize_(trainer.policy.ensemble_nn)  # As after training
+        trainer.save(str(tmp_path / "reward_model"))
+        loaded = RewardModelTrainer.load(str(tmp_path / "reward_model"), env=trainer.env, rl_policy=trainer.rl_policy)
+        assert loaded.policy.transition and loaded.preference_buffer.with_next_obs
+        for (name, p1), p2 in zip(trainer.policy.state_dict().items(), loaded.policy.state_dict().values()):
+            th.testing.assert_close(p1, p2, msg=name)
+        # As train.py loads it: without --rm_transition=1, the policy kwargs differ from the stored ones
+        policy_kwargs = {k: v for k, v in trainer.policy_kwargs.items() if k != 'transition'}
+        with pytest.raises(ValueError, match="policy kwargs"):
+            RewardModelTrainer.load(str(tmp_path / "reward_model"), env=trainer.env, rl_policy=trainer.rl_policy,
+                                    policy_kwargs=policy_kwargs)
+    finally:
+        trainer.env.close()

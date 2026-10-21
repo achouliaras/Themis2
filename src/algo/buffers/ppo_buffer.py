@@ -106,6 +106,8 @@ class PPORolloutBuffer(BaseBuffer):
         self.actions = np.zeros((self.buffer_size, self.n_envs, self.action_dim), dtype=np.float32)
         self.rewards = np.zeros((self.buffer_size, self.n_envs), dtype=np.float32)
         self.true_rewards = np.zeros((self.buffer_size, self.n_envs), dtype=np.float32)
+        # Whether `rewards` hold reward model rewards in this rollout (set by `compute_rm_rewards`)
+        self.use_rm_rewards = False
         self.intrinsic_rewards = np.zeros((self.buffer_size, self.n_envs), dtype=np.float32)
         self.returns = np.zeros((self.buffer_size, self.n_envs), dtype=np.float32)
         self.episode_starts = np.zeros((self.buffer_size, self.n_envs), dtype=np.float32)
@@ -214,6 +216,7 @@ class PPORolloutBuffer(BaseBuffer):
             self.intrinsic_rewards = np.clip(self.intrinsic_rewards, -self.int_rew_clip, self.int_rew_clip)
 
     def compute_rm_rewards(self) -> None:
+        self.use_rm_rewards = True
         # Normalize rm rewards per rollout buffer
         self.rm_rew_stats.update(self.rewards.reshape(-1))
         self.rm_rew_mean = self.rm_rew_stats.mean
@@ -238,8 +241,8 @@ class PPORolloutBuffer(BaseBuffer):
         self.rewards *= self.get_curr_ext_rew_coef()
 
         # If using Reward Model, merge true rewards with RM rewards for return and advantage computation based on flag
-        if self._merge_rm_true_rew:
-            print(" ==== Shouldn't be here 4 ==== ")
+        # (without a reward model, `rewards` already are the true rewards)
+        if self._merge_rm_true_rew and self.use_rm_rewards:
             self.rewards += self.true_rewards
         
         # Convert to numpy

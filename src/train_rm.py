@@ -130,6 +130,9 @@ def train(config):
         if config.rm_own_memories:
             # Only set when used, so that reward models saved without it still load (SB3 compares the policy kwargs)
             rew_policy_kwargs['own_memories'] = True
+        if config.rm_transition:
+            # Only set when used (as own_memories)
+            rew_policy_kwargs['transition'] = True
         r_model_kwargs = dict(
             policy = MLPEnsemble,
             env=venv,
@@ -168,11 +171,11 @@ def train(config):
         config.local_logger.truncate(target_value=num_timesteps_completed, prefix='rm', keep_target=False)
         preference_path = os.path.join(config.preference_dir, config.exp_group_name)
         data_path = config.traj_data_dir or config.log_dir
-        if not os.path.isdir(os.path.join(data_path, "traj_data")):
-            raise FileNotFoundError(f"No traj_data/ directory in {data_path} (set --traj_data_dir)")
-        print(f"Loading labelled trajectories from {os.path.join(data_path, 'traj_data')}")
+        if not os.path.isdir(os.path.join(data_path, config.traj_data_subdir)):
+            raise FileNotFoundError(f"No {config.traj_data_subdir}/ directory in {data_path} (set --traj_data_dir and --traj_data_subdir)")
+        print(f"Loading labelled trajectories from {os.path.join(data_path, config.traj_data_subdir)}")
         # With --rm_init_from_rl, the reward model starts from the RL agent (in `RewardModelTrainer._setup_model`)
-        r_model.learn_from_human(data_path=data_path, preference_path=preference_path, curr_iter=config.curr_iter, timestep_log=num_timesteps_completed)
+        r_model.learn_from_human(data_path=data_path, preference_path=preference_path, traj_data_subdir=config.traj_data_subdir, curr_iter=config.curr_iter, timestep_log=num_timesteps_completed)
         r_model.save(path=config.log_dir+f'/reward_models/reward_model_step_{num_timesteps_completed}')
     else:
         raise ValueError("Reward learning frequency settings not compatible for experiments with human feedback.")
@@ -213,7 +216,8 @@ def train(config):
 @sac_options
 # Reward Model params
 @click.option('--preference_dir', default='/home/achouliaras/crowdsourcing-platform/label-studio/data', type=str, help='Directory with the human preference labels of each experimental group')
-@click.option('--traj_data_dir', default=None, type=str, help='Directory whose traj_data/ holds the labelled trajectories (default: this run\'s log dir). Point every seed at the aggregated one (e.g. <int_rew_source>/test/0) so each seed trains on the whole preference dataset')
+@click.option('--traj_data_dir', default=None, type=str, help='Directory whose traj_data/ (--traj_data_subdir) holds the labelled trajectories (default: this run\'s log dir). Point every seed at the aggregated one (e.g. <int_rew_source>/test/0) so each seed trains on the whole preference dataset')
+@click.option('--traj_data_subdir', default='traj_data', type=str, help='Subdirectory of --traj_data_dir with the labelled trajectories (e.g. synth_traj_data for the synthetic semantic dataset of semantic_prefs)')
 @click.option('--reward_learning_frequency', default=int(0), type=int, help='Frequency of Reward Model updates per agent updates (0: no updates, -1: only once at the beginning, >=1: every X steps)')
 @click.option('--episode_num', default=64, type=int, help='Number of episodes to be generated for Reward Model training')
 @click.option('--tries_per_episode', default=5, type=int, help='Number of times the agent tries to solve each episode')
@@ -221,12 +225,13 @@ def train(config):
 @click.option('--sampling_strategy', default='Uniform', type=str, help='Sampling strategy for generating preference pairs: [Uniform|SwissInfoGain]')
 @click.option('--rm_init_from_rl', default='none', type=click.Choice(['none', 'policy', 'value']), help='Start the reward model from the RL agent: its encoder plus the hidden layers of its policy network, or of its value network and value head (none: random initialisation)')
 @click.option('--rm_own_memories', default=0, type=int, help='[PPO] Whether the reward model has its own memories: its GRU runs over each trajectory from the episode start, instead of taking the RL agent\'s memories (the setting is saved with the reward model; pass it again when training RL with it)')
+@click.option('--rm_transition', default=0, type=int, help='Whether the reward model is transition-aware: it also reads the change of its CNN features over each step, cnn(next obs) - cnn(obs), through first-layer weights that start at zero (the setting is saved with the reward model; pass it again when training RL with it)')
 @click.option('--pair_num', default=128, type=int, help='Number of preference pairs to be generated for Reward Model training (used for relevant strategies)')
 @click.option('--curr_iter', default=-1, type=int, help='Current iteration of reward model training (used for sampling strategy state management). Set to -1 when using synthetic teachers, and to the current iteration number when using human teachers (for resuming interrupted training).')
 @click.option('--train_for', default=0, type=int, help='Total number of steps to train the agent for after the reward model is trained (used when reward_learning_frequency is set to a positive value)')
 @click.option('--reward_epochs', default=100, type=int, help='Number of epochs to train Reward Model')
 @click.option('--reward_batch_size', default=32, type=int, help='Batch size for Reward Model training (Preferred, cause of variable-length sequences)')
-@click.option('--reward_learning_rate', default=3e-2, type=float, help='Learning rate of Reward Model')
+@click.option('--reward_learning_rate', default=3e-4, type=float, help='Learning rate of Reward Model (the rate every reward model so far has trained at)')
 @click.option('--reward_ensemble_size', default=3, type=int, help='Number of models in the Reward Model ensemble')
 @click.option('--reward_activation_fn', default='relu', type=str, help='Activation function for Reward Model')
 # Intrinsic Reward params
@@ -292,7 +297,7 @@ def main(
     algo, run_id, group_name, exp_group_name, log_dir, total_steps, pretrain_percentage, features_dim, model_features_dim, learning_rate, model_learning_rate,
     num_processes, batch_size, n_steps, env_source, game_name, project_name, map_size, can_see_walls, fully_obs,
     image_noise_scale, procgen_mode, procgen_num_threads, log_explored_states, fixed_seed,
-    gamma, max_grad_norm, preference_dir, traj_data_dir, reward_learning_frequency, episode_num, tries_per_episode, preference_buffer_capacity, sampling_strategy, rm_init_from_rl, rm_own_memories, pair_num, curr_iter, train_for,
+    gamma, max_grad_norm, preference_dir, traj_data_dir, traj_data_subdir, reward_learning_frequency, episode_num, tries_per_episode, preference_buffer_capacity, sampling_strategy, rm_init_from_rl, rm_own_memories, rm_transition, pair_num, curr_iter, train_for,
     reward_epochs, reward_batch_size, reward_learning_rate, reward_ensemble_size, reward_activation_fn,
     ext_rew_coef, ext_rew_pretrain_coef, rm_rew_coef, int_rew_coef, int_rew_source, int_rew_norm, int_rew_momentum, int_rew_eps, int_rew_clip,
     aegis_nov_exp_mem_capacity, aegis_knn_k, aegis_dst_momentum,

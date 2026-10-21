@@ -11,7 +11,7 @@ import torch.nn.functional as F
 import wandb
 import warnings
 from minigrid.core.world_object import Key, Door, Goal
-from src.algo.buffers.preference_buffer import PreferenceBuffer
+from src.algo.buffers.preference_buffer import PreferenceBuffer, rl_next_inputs
 from src.algo.reward_models.mlp_ensemble import MLPEnsemble
 from src.utils.loggers import StatisticsLogger, LocalLogger
 from src.utils.common_func import set_random_seed
@@ -138,12 +138,19 @@ class RewardModelTrainer(BaseAlgorithm):
             **self.policy_kwargs
         )
         self.policy = self.policy.to(self.device)
+        # The reward model learns at the trainer's learning rate (--reward_learning_rate). The policy builds its
+        # optimizer with model_learning_rate, which belongs to the RL agent's kwargs.
+        reward_lr = self.learning_rate(1.0) if callable(self.learning_rate) else self.learning_rate
+        for group in self.policy.model_optimizer.param_groups:
+            group['lr'] = reward_lr
         # Older checkpoints have no such attribute
         if getattr(self, 'rm_init_from_rl', 'none') != 'none':
             self.policy.init_from_rl_model(self.rl_policy, self.rm_init_from_rl)
             print(f"Reward model encoder: copied from the RL agent's {self.rm_init_from_rl} network (frozen)")
         else:
             print("Reward model encoder: not copied from the RL agent, trained with the reward model")
+        if getattr(self.policy, 'transition', False):
+            print("Reward model: transition-aware (also reads the change of the CNN features over each step)")
 
         if self.verbose>0: print(f"Max episode length: {self.max_episode_length}")
         self.preference_buffer = PreferenceBuffer(
@@ -163,6 +170,8 @@ class RewardModelTrainer(BaseAlgorithm):
             gru_layers=self.rl_policy.gru_layers,
             use_status_predictor=self.rl_policy.use_status_predictor,
             synthetic_teacher=self.synthetic_teacher,
+            # A transition-aware reward model also reads each step's next observation
+            with_next_obs=getattr(self.policy, 'transition', False),
         )
 
     def _setup_synthetic_teacher(self, config: Optional[dict]=None) -> None:
@@ -530,12 +539,14 @@ class RewardModelTrainer(BaseAlgorithm):
             if verbose>0 and dones.sum().item() > 0:
                 print(f"Finished {dones.sum().item()} at step {self.num_timesteps/self.n_envs}")
 
-            # Add to buffer
+            # Add to buffer, with each step's outcome (for transition-aware reward models): none where the env ended
+            # the episode, the episode's last observation at a time-limit truncation (as RL queries the RM)
             if isinstance(self.action_space, gym.spaces.Discrete):
                 actions = actions.reshape(-1, 1)
+            next_obs, next_valid = rl_next_inputs(new_obs, dones, infos)
             buffer.add(
                 self._last_obs,
-                new_obs,
+                next_obs,
                 self._last_policy_mems,
                 self._last_model_mems,
                 actions,
@@ -546,6 +557,7 @@ class RewardModelTrainer(BaseAlgorithm):
                 self.curr_key_status,
                 self.curr_door_status,
                 self.curr_target_dists,
+                next_valid=next_valid,
             )
             self._last_obs = new_obs
             self._last_episode_starts = dones
@@ -640,6 +652,7 @@ class RewardModelTrainer(BaseAlgorithm):
             gru_layers=self.rl_policy.gru_layers,
             int_rew_momentum=self.int_rew_momentum,
             use_status_predictor=self.rl_policy.use_status_predictor,
+            with_next_obs=getattr(self.policy, 'transition', False),
         )
 
         # print('Collecting validation rollouts ...')
@@ -691,8 +704,10 @@ class RewardModelTrainer(BaseAlgorithm):
     def load_preference_data(self, 
                              data_path: str, 
                              preference_path: str,
+                             traj_data_subdir: str = "traj_data",
     ) -> None:
-        data_input_path = os.path.join(data_path, "traj_data")
+        # The trajectories are in data_path/traj_data_subdir (e.g. synth_traj_data for the synthetic dataset)
+        data_input_path = os.path.join(data_path, traj_data_subdir)
         preferences_input_path = os.path.join(preference_path, "labels/preferences_raw.csv")
 
         # Load Episode data from data_input_path
@@ -756,7 +771,13 @@ class RewardModelTrainer(BaseAlgorithm):
         pair_labels = preference_data['label'].map(label_mapping).fillna(-1.0).to_numpy(dtype=np.float32)
         pair_num = len(pair_indices)
         val_ratio = 0.2 if pair_num > 100 else 0.1
-        val_idx = np.sort(np.random.choice(pair_num, int(pair_num * val_ratio), replace=False))
+        # The validation split is drawn over unordered pairs: both orders of a pair (labels may store A__B and B__A,
+        # as group C's do) go to the same split, so that no validation pair has its mirror image in training
+        _, pair_group = np.unique(np.sort(pair_indices, axis=1), axis=0, return_inverse=True)
+        pair_group = pair_group.reshape(-1)
+        group_num = int(pair_group.max()) + 1 if pair_num else 0
+        val_groups = np.random.choice(group_num, int(group_num * val_ratio), replace=False)
+        val_idx = np.flatnonzero(np.isin(pair_group, val_groups))
         train_pairs_idx = np.setdiff1d(np.arange(pair_num), val_idx, assume_unique=True)
         
         train_pair_indices = pair_indices[train_pairs_idx]
@@ -782,6 +803,7 @@ class RewardModelTrainer(BaseAlgorithm):
     def learn_from_human(self, 
                          data_path: str,
                          preference_path: str,
+                         traj_data_subdir: str = "traj_data",
                          curr_iter: Optional[int] = None,
                          timestep_log: int = 0,
                          callback: MaybeCallback = None, 
@@ -793,12 +815,13 @@ class RewardModelTrainer(BaseAlgorithm):
             self.iteration = 0
         else:
             self.iteration = curr_iter
-        print(f'Using saved preference pair data from {preference_path} and {data_path}')
+        print(f'Using saved preference pair data from {preference_path} and {os.path.join(data_path, traj_data_subdir)}')
         self.n_envs = 1
         self.preference_buffer.n_envs = 1
         self.synthetic_teacher = False
         self._setup_model()
-        train_data, val_data, episode_num, pair_num = self.load_preference_data(data_path, preference_path)
+        train_data, val_data, episode_num, pair_num = self.load_preference_data(data_path, preference_path,
+                                                                                traj_data_subdir)
 
         episode_num, callback = self._setup_learn(
                                             total_timesteps = episode_num, 
@@ -861,20 +884,18 @@ class RewardModelTrainer(BaseAlgorithm):
         self.policy.init_encoder_from_rl_policy(rl_policy)
 
     def train(self, timestep_log: int) -> None:
-        # Log training stats per each iteration
-        self.training_stats = StatisticsLogger(mode='train')
-    
         best_val_loss = float('inf')
         epochs_no_improve = 0
         patience = 10  # you can make this configurable
         best_model_state = None
 
         # print(self.policy)
-        self.reward_epochs = 100
         log_frequency = max(1, self.reward_epochs // 10)
 
         # Train Reward model
         for epoch in range(self.reward_epochs):
+            # Training stats of this epoch (logged per epoch, not as a running mean over the epochs so far)
+            self.training_stats = StatisticsLogger(mode='train')
             # --- Training phase ---
             self.policy.train()
             for traj_data in self.preference_buffer.get(self.reward_batch_size):

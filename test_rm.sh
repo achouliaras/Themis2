@@ -17,7 +17,7 @@ total_iterations=1
 train_for=$(echo "(${total_steps//_/} * (1.0 - $pretrain_percentage) / ${total_iterations//_/}) / 1" | bc)
 
 reward_learning_frequency=-1 # (-1 for human feedback)
-reward_learning_rate=3e-2
+reward_learning_rate=3e-4 # the rate every reward model so far has trained at (3e-2 was never applied)
 rm_init_from_rl=none # Start the RM from the RL agent's network: none | policy | value
 # Every seed trains on the whole preference dataset: the trajectories of all seeds, aggregated by copy_data.sh
 traj_data_dir="logs/MiniGrid-${env}-v0/PPO/${int_rew_source}/test/0"

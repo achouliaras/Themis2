@@ -4,6 +4,7 @@ import time
 import torch as th
 import wandb
 
+from src.algo.buffers.preference_buffer import rl_next_inputs
 from src.algo.buffers.sac_buffer import SACReplayBuffer
 from src.algo.ppo_rollout import PPORollout
 from src.algo.reward_models.mlp_ensemble import MLPEnsemble
@@ -177,6 +178,7 @@ class SACRollout(PPORollout):
             rm_rew_coef=self.rm_rew_coef,
             rm_rew_norm=self.rm_rew_norm,
             rm_rew_momentum=self.rm_rew_momentum,
+            _merge_rm_true_rew=self.merge_rm_true_rew,
             int_rew_norm=self.int_rew_norm,
             int_rew_clip=self.int_rew_clip,
             int_rew_eps=self.int_rew_eps,
@@ -328,7 +330,15 @@ class SACRollout(PPORollout):
                 with th.no_grad():
                     act_dtype = th.int64 if isinstance(self.action_space, gym.spaces.Discrete) else th.float32
                     actions_tensor = th.as_tensor(actions, dtype=act_dtype, device=self.device)
-                    rm_rewards = reward_model.policy.r_hat(obs_tensor, actions_tensor, self._last_policy_mems)
+                    rm_next = {}
+                    if getattr(reward_model.policy, 'transition', False):
+                        # As in `PPORollout.collect_rollouts` (and `SACReplayBuffer.relabel_rm_rewards`): no next
+                        # observation where the env ended the episode, the episode's last one at a truncation
+                        rm_next_obs, rm_next_valid = rl_next_inputs(new_obs, dones, infos)
+                        rm_next = dict(next_obs=obs_as_tensor(rm_next_obs, self.device),
+                                       next_valid=th.as_tensor(rm_next_valid, dtype=th.bool, device=self.device))
+                    rm_rewards = reward_model.policy.r_hat(obs_tensor, actions_tensor, self._last_policy_mems,
+                                                           **rm_next)
                     rm_rewards = rm_rewards.cpu().numpy()
                 rewards = rm_rewards
 
@@ -547,6 +557,7 @@ class SACRollout(PPORollout):
         replay_buffer.ext_rew_pretrain_coef = self.ext_rew_pretrain_coef
         replay_buffer.rm_rew_coef = self.rm_rew_coef
         replay_buffer.rm_rew_norm = self.rm_rew_norm
+        replay_buffer._merge_rm_true_rew = self.merge_rm_true_rew
         replay_buffer.handle_timeout_termination = self.handle_timeout_termination
         replay_buffer._pretrain = self.replay_buffer._pretrain
         self.replay_buffer = replay_buffer

@@ -147,6 +147,25 @@ class FakeRewardModel(nn.Module):
         return act.float() + 10 * obs.mean(dim=(1, 2, 3)) + self.dummy
 
 
+class FakeTransitionRewardModel(FakeRewardModel):
+    """FakeRewardModel's reward + 100 * mean of the next observation where it is the step's outcome"""
+    transition = True
+
+    def r_hat(self, obs, act, mems, next_obs=None, next_valid=None):
+        return super().r_hat(obs, act, mems) + 100 * next_valid * next_obs.mean(dim=(1, 2, 3))
+
+
+@pytest.mark.parametrize("timeouts", [np.array([0.0, 0.0]), np.array([0.0, 1.0])])
+def test_buffer_relabel_rm_rewards_of_a_transition_reward_model(timeouts):
+    # As in the rollouts: no next observation where the env ended the episode, the stored one (the episode's last) where
+    # it was truncated or did not end. Env 0's episodes end every step, env 1's end too where `timeouts` is set
+    buffer = make_buffer(capacity=6, n_envs=2, rm_rew_coef=1.0, rm_rew_norm=0, ext_rew_coef=1.0)
+    add_steps(buffer, 3, true_reward=100.0, dones=np.array([1.0, timeouts[1]]), timeouts=timeouts)
+    buffer.relabel_rm_rewards(FakeTransitionRewardModel().train(), batch_size=4)
+    expected = np.array([(step % 3) + 10 * step for step in range(3)], dtype=np.float32)
+    np.testing.assert_allclose(buffer.rm_rewards[:3], np.stack([expected, expected + 100 * np.arange(1, 4)], axis=1))
+
+
 def test_buffer_relabel_rm_rewards():
     buffer = make_buffer(capacity=6, n_envs=2, rm_rew_coef=1.0, rm_rew_norm=0, ext_rew_coef=1.0)
     add_steps(buffer, 3, true_reward=100.0)
@@ -358,6 +377,8 @@ def test_save_and_load(minigrid_env, tmp_path):
     # Resume training with the saved replay buffer
     loaded.load_replay_buffer(str(tmp_path / "sac_buffer"))
     assert loaded.replay_buffer.size() == model.replay_buffer.size()
+    # The loaded buffer follows the current run's reward settings
+    assert loaded.replay_buffer._merge_rm_true_rew is loaded.merge_rm_true_rew is False
     n_updates = loaded._n_updates
     loaded.learn(total_timesteps=64, num_timesteps_completed=loaded.num_timesteps)
     assert loaded._n_updates > n_updates
@@ -412,6 +433,39 @@ def test_learn_with_reward_model(minigrid_env):
     assert len(relabel_calls) == 2
 
 
+def test_learn_with_transition_reward_model(minigrid_env):
+    # The stored RM rewards read the next observations of the transitions (the episode's last one at a truncation),
+    # except where the env ended the episode
+    model = make_trainer(minigrid_env, EnvSrc.MiniGrid, rm_rew_coef=1.0, rm_rew_norm=1, rm_rew_momentum=0.9)
+    model.learn(total_timesteps=64)
+    ensemble = MLPEnsemble(
+        model.observation_space, model.action_space,
+        optimizer_kwargs=dict(eps=1e-5),
+        model_cnn_features_extractor_class=BatchNormCnnFeaturesExtractor,
+        model_cnn_features_extractor_kwargs=dict(features_dim=FEATURES_DIM, activation_fn=nn.ReLU, model_type=0),
+        model_features_dim=FEATURES_DIM, model_latents_dim=32, use_model_rnn=1, ensemble_size=2, transition=True,
+    ).to(model.device)
+    ensemble.init_encoder_from_rl_policy(model.policy)
+    with th.no_grad():  # Transition weights as after training
+        for member in ensemble.ensemble_nn:
+            member.transition_nn.weight.normal_(0.0, 0.3)
+    model.learn(total_timesteps=256, init=False, reset_num_timesteps=False,
+                reward_model=types.SimpleNamespace(policy=ensemble))
+    buffer, n_stored = model.replay_buffer, model.replay_buffer.size()
+    assert buffer.episode_dones[:n_stored].any()  # Episodes of MiniGrid-Empty-5x5 end after at most 100 steps
+
+    def flat(x, *shape):
+        return th.as_tensor(x[:n_stored].reshape(-1, *shape), device=model.device)
+    with th.no_grad():
+        expected = ensemble.r_hat(
+            flat(buffer.observations, *buffer.obs_shape).float(), flat(buffer.actions).long().reshape(-1),
+            flat(buffer.last_policy_mems, buffer.gru_layers, buffer.dim_policy_traj),
+            next_obs=flat(buffer.new_observations, *buffer.obs_shape).float(),
+            next_valid=(flat(buffer.episode_dones).reshape(-1) == 0) | (flat(buffer.timeouts).reshape(-1) > 0),
+        ).cpu().numpy()
+    np.testing.assert_allclose(buffer.rm_rewards[:n_stored].reshape(-1), expected, rtol=1e-5, atol=1e-6)
+
+
 @pytest.mark.parametrize("backup_entropy", [True, False])
 def test_backup_entropy(minigrid_env, backup_entropy):
     model = make_trainer(minigrid_env, EnvSrc.MiniGrid, backup_entropy=backup_entropy, ent_coef=0.5)
@@ -432,3 +486,14 @@ def test_backup_entropy(minigrid_env, backup_entropy):
         q1, q2 = model.policy.q_values(next_target_features, target=True)
         expected = data.rewards + (1 - data.dones) * model.gamma * (probs * th.min(q1, q2)).sum(-1, keepdim=True)
     th.testing.assert_close(target, expected)
+
+
+@pytest.mark.parametrize("merge", [False, True])
+def test_trainer_passes_merge_rm_true_rew_to_the_buffer(minigrid_env, tmp_path, merge):
+    model = make_trainer(minigrid_env, EnvSrc.MiniGrid, merge_rm_true_rew=merge)
+    assert model.replay_buffer._merge_rm_true_rew is merge
+    # Also for a replay buffer saved by a run with the other setting
+    other = make_trainer(minigrid_env, EnvSrc.MiniGrid, merge_rm_true_rew=not merge)
+    other.save_replay_buffer(str(tmp_path / "sac_buffer"))
+    model.load_replay_buffer(str(tmp_path / "sac_buffer"))
+    assert model.replay_buffer._merge_rm_true_rew is merge

@@ -73,7 +73,17 @@ def ppo_options(func):
         click.option('--adv_eps', default=1e-5, type=float, help='[PPO] Epsilon for advantage normalization'),
         click.option('--adv_momentum', default=0.9, type=float, help='[PPO] EMA smoothing factor for advantage normalization'),
         click.option('--kl_coef', default=0.0, type=float,
-                     help='[PPO] Coefficient of a KL penalty to the policy at the start of the training phase (the pretrained policy), as in RLHF (0: disabled)'),
+                     help='[PPO] Coefficient of a KL penalty to the policy at the start of the training phase (the pretrained policy), as in RLHF (0: disabled); the initial coefficient of a --kl_schedule'),
+        click.option('--kl_schedule', default='exponential', type=click.Choice(['none', 'linear', 'exponential', 'adaptive']),
+                     help='[PPO] How the KL coefficient changes over the training phase: none (fixed), linear (to 0 over --kl_anneal_steps), exponential (to --kl_final_ratio x --kl_coef over --kl_anneal_steps; the default, best in RM_TEST), adaptive (keeps the KL near --kl_target, as in RLHF)'),
+        click.option('--kl_target', default=0.0, type=float,
+                     help='[PPO] Adaptive KL schedule: target of KL(policy || pretrained) per state'),
+        click.option('--kl_horizon', default=10000, type=int,
+                     help='[PPO] Adaptive KL schedule: horizon in samples; each iteration changes the coefficient by at most 0.2 x samples per iteration / horizon'),
+        click.option('--kl_anneal_steps', default=0, type=int,
+                     help='[PPO] Linear / exponential KL schedules: samples over which the coefficient is annealed (0: the training phase)'),
+        click.option('--kl_final_ratio', default=0.01, type=float,
+                     help='[PPO] Exponential KL schedule: final coefficient as a fraction of --kl_coef'),
     ])
 
 
@@ -193,6 +203,16 @@ def _get_common_trainer_kwargs(config, policy_kwargs, env) -> dict:
     return trainer_kwargs
 
 
+def get_training_phase_steps(config) -> int:
+    """Samples of the training phase: --train_for for human teachers (as train.py), else after the pretraining."""
+    total_steps = getattr(config, 'total_steps', 0) or 0
+    rlf = getattr(config, 'reward_learning_frequency', 0)
+    train_for = getattr(config, 'train_for', 0) or 0
+    if train_for > 0 and (rlf == -1 or rlf >= total_steps):
+        return int(train_for)
+    return int(total_steps - int(total_steps * getattr(config, 'pretrain_percentage', 0.0)))
+
+
 def get_ppo_trainer_kwargs(config, policy_kwargs, env, **overrides) -> dict:
     trainer_kwargs = _get_common_trainer_kwargs(config, policy_kwargs, env)
     trainer_kwargs.update(dict(
@@ -210,6 +230,11 @@ def get_ppo_trainer_kwargs(config, policy_kwargs, env, **overrides) -> dict:
         clip_range=config.clip_range,
         clip_range_vf=config.clip_range_vf,
         kl_coef=getattr(config, 'kl_coef', 0.0),
+        kl_schedule=getattr(config, 'kl_schedule', 'none'),
+        kl_target=getattr(config, 'kl_target', 0.0),
+        kl_horizon=getattr(config, 'kl_horizon', 10000),
+        kl_anneal_steps=getattr(config, 'kl_anneal_steps', 0) or get_training_phase_steps(config),
+        kl_final_ratio=getattr(config, 'kl_final_ratio', 0.01),
     ))
     trainer_kwargs.update(overrides)
     return trainer_kwargs

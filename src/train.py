@@ -139,6 +139,9 @@ def train(config):
         if config.rm_own_memories:
             # Only set when used, so that reward models saved without it still load (SB3 compares the policy kwargs)
             rew_policy_kwargs['own_memories'] = True
+        if config.rm_transition:
+            # Only set when used (as own_memories)
+            rew_policy_kwargs['transition'] = True
         r_model_kwargs = dict(
             policy = MLPEnsemble,
             env=venv,
@@ -252,18 +255,19 @@ def train(config):
 @click.option('--rm_rew_momentum', default=0.9, type=float,
               help='EMA smoothing factor for RM R normalization (-1: total average)')
 @click.option('--reward_learning_frequency', default=int(0), type=int, help='Frequency of Reward Model updates per agent updates (0: no updates, -1: only once at the beginning, >=1: every X steps)')
-@click.option('--merge_rm_true_rew', default=True, type=bool, help='Whether to merge the reward model rewards with the true environment rewards when training the agent with a reward model (used for synthetic teachers)')
+@click.option('--merge_rm_true_rew', default=False, type=bool, help='Whether to add the true environment rewards to the reward model rewards when training the agent with a reward model (the environment reward, the intrinsic reward and the reward model together)')
 @click.option('--episode_num', default=64, type=int, help='Number of episodes to be generated for Reward Model training')
 @click.option('--preference_buffer_capacity', default=int(1e4), type=int, help='Number of episodes that can be stored in the preference buffer')
 @click.option('--sampling_strategy', default='Uniform', type=str, help='Sampling strategy for generating preference pairs: [Uniform|SwissInfoGain]')
 @click.option('--rm_init_from_rl', default='none', type=click.Choice(['none', 'policy', 'value']), help='Start the reward model from the RL agent: its encoder plus the hidden layers of its policy network, or of its value network and value head (none: random initialisation)')
 @click.option('--rm_own_memories', default=0, type=int, help='[PPO] Whether the reward model has its own memories: its GRU runs over each trajectory from the episode start, instead of taking the RL agent\'s memories (the setting is saved with the reward model; pass it again when training RL with it)')
+@click.option('--rm_transition', default=0, type=int, help='Whether the reward model is transition-aware: it also reads the change of its CNN features over each step, cnn(next obs) - cnn(obs), through first-layer weights that start at zero (the setting is saved with the reward model; pass it again when training RL with it)')
 @click.option('--pair_num', default=128, type=int, help='Number of preference pairs to be generated for Reward Model training (used for relevant strategies)')
 @click.option('--curr_iter', default=-1, type=int, help='Current iteration of reward model training (used for sampling strategy state management). Set to -1 when using synthetic teachers, and to the current iteration number when using human teachers (for resuming interrupted training).')
 @click.option('--train_for', default=0, type=int, help='Total number of steps to train the agent for after the reward model is trained (used when reward_learning_frequency is set to a positive value)')
 @click.option('--reward_epochs', default=100, type=int, help='Number of epochs to train Reward Model')
 @click.option('--reward_batch_size', default=32, type=int, help='Batch size for Reward Model training (Preferred, cause of variable-length sequences)')
-@click.option('--reward_learning_rate', default=3e-2, type=float, help='Learning rate of Reward Model')
+@click.option('--reward_learning_rate', default=3e-4, type=float, help='Learning rate of Reward Model (the rate every reward model so far has trained at)')
 @click.option('--reward_ensemble_size', default=3, type=int, help='Number of models in the Reward Model ensemble')
 @click.option('--reward_activation_fn', default='relu', type=str, help='Activation function for Reward Model')
 # Intrinsic Reward params
@@ -331,7 +335,7 @@ def main(
     num_processes, batch_size, n_steps, env_source, game_name, project_name, map_size, can_see_walls, fully_obs,
     image_noise_scale, procgen_mode, procgen_num_threads, log_explored_states, fixed_seed,
     gamma, max_grad_norm, rm_rew_norm, rm_rew_momentum,
-    reward_learning_frequency, merge_rm_true_rew, episode_num, preference_buffer_capacity, sampling_strategy, rm_init_from_rl, rm_own_memories, pair_num, curr_iter, train_for,
+    reward_learning_frequency, merge_rm_true_rew, episode_num, preference_buffer_capacity, sampling_strategy, rm_init_from_rl, rm_own_memories, rm_transition, pair_num, curr_iter, train_for,
     reward_epochs, reward_batch_size, reward_learning_rate, reward_ensemble_size, reward_activation_fn,
     ext_rew_coef, ext_rew_pretrain_coef, rm_rew_coef, int_rew_coef, int_rew_source, int_rew_norm, int_rew_momentum, int_rew_decay,
     int_rew_eps, int_rew_clip, aegis_nov_exp_mem_capacity, aegis_knn_k, aegis_dst_momentum,

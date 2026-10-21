@@ -25,6 +25,10 @@ class TrajectoryData(NamedTuple):
     last_mems: th.Tensor
     # True for the steps of the episode, False for the padding up to the longest episode
     mask: Optional[th.Tensor] = None
+    # For transition-aware reward models: the observation after each step, and whether it is the step's outcome
+    # (False after a success, where the recorded next observation is the next episode's reset observation)
+    next_obs: Optional[th.Tensor] = None
+    next_valid: Optional[th.Tensor] = None
 
 class PreferenceBufferSamples(NamedTuple):
     data1: TrajectoryData
