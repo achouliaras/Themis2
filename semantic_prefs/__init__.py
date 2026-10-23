@@ -1,2 +1,3 @@
-"""Synthetic semantic preference dataset for the reward model (BlockedUnlockPickup): scripted clips with controlled
-semantic differences, a milestone scorer, and pairing rules. See SPEC.md."""
+"""The semantic evaluator of BlockedUnlockPickup clips: a milestone/penalty scorer replayed on each clip, a label rule
+on pairs of scored clips, and compose, which labels group C's unlabelled within-layout pairs of real clips for the
+reward model. See SPEC.md."""

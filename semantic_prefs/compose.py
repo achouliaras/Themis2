@@ -1,33 +1,44 @@
-"""Compose RM training data from the real (group C) and synthetic preference data, for train_rm.py:
+"""Compose RM training data from group C's labelled real clips, for train_rm.py:
 
   pretrain_only: group C's labels without the pairs that involve a clip of the excluded tries (default try 03, the
                  trained checkpoint's demonstration-like clips). The clips stay in test/0/traj_data.
-  mix:           one folder whose traj_data/ links the real clips (test/0/traj_data) and the synthetic train pool
-                 (test/0/synth_traj_data), with one label file: the real rows (optionally pretrain_only's) plus a
-                 synthetic rule's train rows. Real and synthetic clips are never paired with each other.
+  all_pairs:     group C's labels (optionally pretrain_only's) plus a scorer label (labels.label on the annotator's
+                 default points) for every within-layout pair of the real clips that has none, one row per pair
+                 (--mirror: both orders, as the real rows). Every clip is first replayed from its layout's seed and
+                 must reproduce its stored observations and rewards. The clips stay in test/0/traj_data;
+                 scored_clips.csv and scored_pairs.csv in the folder record what was scored.
+  check:         exits with 1 unless <folder> is a composed folder in --test0 (run_RM_test.sh checks before training on
+                 one).
 
-Both write <out_dir>/<name>/labels/preferences_raw.csv (and the mix its <out_dir>/<name>/traj_data/), so an RM trains
-with --preference_dir=<out_dir> --exp_group_name=<name> (and, for the mix, --traj_data_dir=<out_dir>/<name>), and
-<out_dir>/<name>/source.json, the SHA-256 of the label files it was built from. Names must not start with 'synth_'
-(generate_clips --overwrite deletes those). A mix is stale once its rule's train label file changes (make_pairs, or
-generate_clips --add_single, which deletes it): `check` exits with 1 for a stale folder (run_RM_test.sh checks before
-training on a mix). Examples, from the repo root:
+Both write <out_dir>/<name>/labels/preferences_raw.csv, so an RM trains with --preference_dir=<out_dir>
+--exp_group_name=<name>, and <out_dir>/<name>/source.json, the SHA-256 of the label file it was built from. Examples,
+from the repo root:
   PYTHONPATH=./ python3 -m semantic_prefs.compose pretrain_only
-  PYTHONPATH=./ python3 -m semantic_prefs.compose mix --rule single
-  PYTHONPATH=./ python3 -m semantic_prefs.compose check mix_real_single
+  PYTHONPATH=./ python3 -m semantic_prefs.compose all_pairs
+  PYTHONPATH=./ python3 -m semantic_prefs.compose all_pairs --exclude_tries 3
+  PYTHONPATH=./ python3 -m semantic_prefs.compose check real_all
 """
 import argparse
 import hashlib
+import itertools
 import json
 import os
+import re
 import shutil
 import sys
+from collections import Counter
+from typing import NamedTuple
 
+import numpy as np
 import pandas as pd
 
 GROUP_TEST0 = "logs/MiniGrid-BlockedUnlockPickup-v0/PPO/AEGIS_C_group/test/0"
 REAL_LABELS = "/home/achouliaras/crowdsourcing-platform/label-studio/data/cgroup/labels/preferences_raw.csv"
 LABEL_COLUMNS = ["filename", "label", "iteration", "round"]
+REAL_CLIP = re.compile(r"^traj(\d{2})_(\d{2})_(\d{2})\.npz$")  # traj{RR}_{EE}_{TT}.npz: run, env, try
+# all_pairs' default names, by the excluded tries
+ALL_PAIRS_NAMES = {(): "real_all", (3,): "real_pretrain_all"}
+MIRRORED = {"Left": "Right", "Right": "Left", "Equal": "Equal"}
 
 
 def pair_names(filename):
@@ -51,10 +62,6 @@ def real_labels(path=REAL_LABELS, exclude_tries=()):
     return rows.loc[keep, LABEL_COLUMNS].reset_index(drop=True)
 
 
-def synth_label_path(test0, rule):
-    return os.path.join(test0, "synth_labels", rule, "labels", "preferences_raw.csv")
-
-
 def _sha256(path):
     with open(path, "rb") as f:
         return hashlib.sha256(f.read()).hexdigest()
@@ -69,69 +76,29 @@ def _write_source(target, **sources):
 
 
 def check_folder(test0, name):
-    """Problems of a composed folder (empty if it is current): its synthetic train label file is missing, or differs
-    from the one it was built from (source.json's SHA-256; a folder composed before source.json existed is compared
-    on its synthetic rows)."""
-    target = os.path.join(test0, name)
-    labels = os.path.join(target, "labels", "preferences_raw.csv")
-    if not os.path.isfile(labels):
-        return [f"{labels} not found"]
-    source = os.path.join(target, "source.json")
-    if os.path.isfile(source):
-        with open(source) as f:
-            record = json.load(f)
-        synth = record.get("synthetic")
-        if synth is None:
-            return []  # no synthetic rows (pretrain_only)
-        if not os.path.isfile(synth["path"]):
-            return [f"its synthetic label file {synth['path']} is gone"]
-        return [] if _sha256(synth["path"]) == synth["sha256"] else [f"{synth['path']} changed since it was composed"]
-    rows = pd.read_csv(labels)
-    synthetic = rows[[_is_synthetic(f) for f in rows["filename"]]]
-    if not len(synthetic):
-        return []
-    rule = name[len("mix_real_"):] if name.startswith("mix_real_") else None
-    path = synth_label_path(test0, rule) if rule else None
-    if path is None or not os.path.isfile(path):
-        return [f"composed before source.json existed, and its rule's label file {path} is missing"]
-    current = pd.read_csv(path, usecols=LABEL_COLUMNS)
-    same = synthetic[LABEL_COLUMNS].reset_index(drop=True).equals(current.reset_index(drop=True))
-    return [] if same else [f"composed before source.json existed, and its synthetic rows differ from {path}"]
+    """Problems of a composed folder (empty if an RM can train on it): its label file is missing."""
+    labels = os.path.join(test0, name, "labels", "preferences_raw.csv")
+    return [] if os.path.isfile(labels) else [f"{labels} not found"]
 
 
-def _is_synthetic(filename):
-    """A label row pairing synthetic clips (run ids 10-39: traj1x, traj2x, traj3x)."""
-    return all(name[4] in "123" for name in pair_names(filename))
-
-
-def stale_mixes(test0):
-    """[(folder, problem)] of the composed folders in test/0 (those with a labels/ file and not synth_*) that are no
-    longer current (check_folder)."""
-    if not os.path.isdir(test0):
-        return []
-    out = []
-    for name in sorted(os.listdir(test0)):
-        if name.startswith("synth_") or not os.path.isfile(os.path.join(test0, name, "labels", "preferences_raw.csv")):
-            continue
-        out += [(name, p) for p in check_folder(test0, name)]
-    return out
-
-
-def synth_labels(test0, rule):
-    """A synthetic rule's train rows (the four columns the real CSV has)."""
-    path = synth_label_path(test0, rule)
-    if not os.path.exists(path):
-        raise FileNotFoundError(f"no train label file for rule {rule!r}: {path} (run make_pairs first)")
-    return pd.read_csv(path, usecols=LABEL_COLUMNS)
-
-
-def _prepare(out_dir, name, overwrite):
-    if name.startswith("synth_"):
-        raise ValueError("names starting with 'synth_' are deleted by generate_clips --overwrite: choose another")
+def _check_target(out_dir, name, overwrite):
+    """The output folder, after refusing a name that is not one plain folder name, an existing folder without
+    `overwrite`, and (even with it) an existing folder that is not a composed one: --overwrite deletes it, so an input
+    folder such as traj_data/ must never qualify."""
+    if not name or name in (".", "..") or os.sep in name or "/" in name:
+        raise ValueError(f"the name must be one plain folder name, got {name!r}")
     target = os.path.join(out_dir, name)
     if os.path.exists(target):
         if not overwrite:
             raise FileExistsError(f"{target} exists (use --overwrite)")
+        if not os.path.isfile(os.path.join(target, "labels", "preferences_raw.csv")):
+            raise ValueError(f"{target} is not a composed folder (no labels/preferences_raw.csv): not overwriting it")
+    return target
+
+
+def _prepare(out_dir, name, overwrite):
+    target = _check_target(out_dir, name, overwrite)
+    if os.path.exists(target):
         shutil.rmtree(target)
     os.makedirs(os.path.join(target, "labels"))
     return target
@@ -153,45 +120,152 @@ def compose_pretrain_only(test0=GROUP_TEST0, name="real_pretrain_only", exclude_
             "preference_dir": test0, "exp_group_name": name}
 
 
-def compose_mix(test0=GROUP_TEST0, rule="single", name=None, exclude_tries=(), real_path=REAL_LABELS,
-                overwrite=False):
-    name = name or f"mix_real_{rule}"
+class RealClip(NamedTuple):
+    """A real clip as the scorer sees it (labels.label reads success, score and length)."""
+    file: str      # traj{RR}_{EE}_{TT}
+    layout: tuple  # (RR, EE): its 4 tries share the layout
+    try_: int
+    seed: int
+    length: int    # its first done + 1
+    success: bool
+    score: float
+    scored: tuple  # the scored events that occurred, in EVENTS order
+
+
+def replay_real_clip(env, path):
+    """Replay a real clip from its layout's seed and annotate it with the default points. Raises ValueError unless
+    the replay takes the clip's n steps (n = its first done + 1) and reproduces its last_obs, next_obs and rewards;
+    the last next_obs of a success is not compared: it is the observation the VecEnv's auto-reset stored."""
+    # Imported here, so that `check` (run before every RM line of run_RM_test.sh) stays without the env
+    from semantic_prefs.annotator import replay
+    from semantic_prefs.env import model_obs, real_seed
+
+    file = os.path.basename(path)
+    m = REAL_CLIP.match(file)
+    if not m:
+        raise ValueError(f"not a real clip name traj{{RR}}_{{EE}}_{{TT}}.npz: {file}")
+    run, env_id, tt = map(int, m.groups())
+    seed = real_seed(run, env_id)
+    with np.load(path) as z:
+        clip = {key: z[key] for key in ("last_obs", "next_obs", "actions", "rewards", "dones")}
+    done = np.flatnonzero(clip["dones"])
+    if not len(done):
+        raise ValueError(f"{file} has no done, so no length")
+    n = int(done[0]) + 1
+    ann, observations, rewards = replay(env, seed, clip["actions"][:n])
+    if len(rewards) != n:
+        raise ValueError(f"{file} does not replay from seed {seed}: the episode ended after {len(rewards)} of its "
+                         f"{n} steps")
+    obs = [model_obs(img) for img in observations]
+    compared = n - 1 if ann.success else n
+    differing = {"last_obs": [t for t in range(n) if not np.array_equal(obs[t], clip["last_obs"][t])],
+                 "next_obs": [t for t in range(compared) if not np.array_equal(obs[t + 1], clip["next_obs"][t])],
+                 "rewards": [t for t in range(n) if np.float32(rewards[t]) != clip["rewards"][t]]}
+    problems = [f"{key} differs on {len(steps)} of {n} steps, the first {steps[0]}" for key, steps in differing.items()
+                if steps]
+    if problems:
+        raise ValueError(f"{file} does not replay from seed {seed}: {'; '.join(problems)}")
+    return RealClip(file=file[:-len(".npz")], layout=(run, env_id), try_=tt, seed=seed, length=n,
+                    success=ann.success, score=ann.score, scored=ann.scored)
+
+
+def real_clips(traj_dir, exclude_tries=()):
+    """RealClip of every real clip in `traj_dir` whose try is not excluded, in name order (replay_real_clip)."""
+    from semantic_prefs.env import make_env
+
+    files = sorted(f for f in os.listdir(traj_dir)
+                   if REAL_CLIP.match(f) and try_of(f[:-len(".npz")]) not in exclude_tries)
+    env = make_env()
+    try:
+        return [replay_real_clip(env, os.path.join(traj_dir, f)) for f in files]
+    finally:
+        env.close()
+
+
+def _rate(k, n):
+    return round(k / n, 4) if n else None
+
+
+def compose_all_pairs(test0=GROUP_TEST0, name=None, exclude_tries=(), real_path=REAL_LABELS, mirror=False,
+                      overwrite=False):
+    """Group C's label rows (without those of `exclude_tries`, both orders as labelled) followed by a scorer label
+    for every within-layout pair of the real clips that has none: one row <A>__<B>.mp4 per pair, A the lower try,
+    labelled by labels.label on the clips' replayed annotation (with `mirror` also B__A). A clip that does not replay
+    is refused, and nothing is written."""
+    from semantic_prefs.labels import CATEGORIES, LABELS, REASONS, category, label
+
+    exclude_tries = tuple(sorted(set(exclude_tries)))
+    if not name:  # (as pretrain_only: an empty name means the default)
+        name = ALL_PAIRS_NAMES.get(exclude_tries)
+        if name is None:
+            raise ValueError(f"no default name when excluding tries {list(exclude_tries)}: pass --name")
+    _check_target(test0, name, overwrite)  # refused before the replay (a few seconds for group C's 400 clips)
     real = real_labels(real_path, exclude_tries)
-    synth = synth_labels(test0, rule)
-    real_dir, synth_dir = os.path.join(test0, "traj_data"), os.path.join(test0, "synth_traj_data")
-    real_files = sorted(f for f in os.listdir(real_dir) if f.endswith(".npz"))
-    synth_files = sorted(f for f in os.listdir(synth_dir) if f.endswith(".npz"))
-    clash = set(real_files) & set(synth_files)
-    if clash:
-        raise ValueError(f"real and synthetic clip names collide: {sorted(clash)[:5]}")
-    # Every labelled clip must exist in its own source (a pair never mixes the two)
-    for rows, files, source in ((real, real_files, "real"), (synth, synth_files, "synthetic")):
-        known = {f[:-len(".npz")] for f in files}
-        for f in rows["filename"]:
-            if not set(pair_names(f)) <= known:
-                raise ValueError(f"{source} label {f} names a clip that is not in the {source} pool")
+    traj_dir = os.path.join(test0, "traj_data")
+    clips = real_clips(traj_dir, exclude_tries)
+    known = {clip.file for clip in clips}
+    rows_of = {}  # unordered pair -> [(its A, label)] of its real rows
+    for f, lab in zip(real["filename"], real["label"]):
+        a, b = pair_names(f)
+        if not {a, b} <= known:
+            raise ValueError(f"real label {f} names a clip that is not in {traj_dir}")
+        rows_of.setdefault(frozenset((a, b)), []).append((a, lab))
+    layouts = {}
+    for clip in clips:
+        layouts.setdefault(clip.layout, []).append(clip)
+    scored, agreement = [], []  # agreement: (category, the scorer agrees with every real row of the pair)
+    for layout in sorted(layouts):
+        for a, b in itertools.combinations(sorted(layouts[layout], key=lambda c: c.try_), 2):
+            lab, reason = label(a, b)
+            existing = rows_of.get(frozenset((a.file, b.file)))
+            if existing is not None:  # already labelled: its rows stay as they are
+                agreement.append((category(a, b), all(real_label == (lab if first == a.file else MIRRORED[lab])
+                                                      for first, real_label in existing)))
+                continue
+            scored.append(dict(filename=f"{a.file}__{b.file}.mp4", label=lab, reason=reason, category=category(a, b),
+                               score_a=a.score, score_b=b.score, success_a=a.success, success_b=b.success,
+                               length_a=a.length, length_b=b.length))
+    rows = [(p["filename"], p["label"], p["reason"]) for p in scored]
+    if mirror:
+        rows += [("__".join(pair_names(f)[::-1]) + ".mp4", MIRRORED[lab], reason) for f, lab, reason in rows]
+    rows = sorted(rows)  # by layout, then tries (the real rows' order)
+    scored_rows = pd.DataFrame(dict(filename=[r[0] for r in rows], label=[r[1] for r in rows], iteration=0, round=0),
+                               columns=LABEL_COLUMNS)
     target = _prepare(test0, name, overwrite)
-    traj_dir = os.path.join(target, "traj_data")
-    os.makedirs(traj_dir)
-    for src_dir, files in ((real_dir, real_files), (synth_dir, synth_files)):
-        for f in files:  # relative links, so the folder can move with test/0
-            os.symlink(os.path.relpath(os.path.join(src_dir, f), traj_dir), os.path.join(traj_dir, f))
-    path = _write_labels(target, pd.concat([real, synth], ignore_index=True))
-    _write_source(target, real=real_path, synthetic=synth_label_path(test0, rule))
-    return {"labels": path, "rows": len(real) + len(synth), "real_rows": len(real), "synthetic_rows": len(synth),
-            "clips": len(real_files) + len(synth_files), "traj_data_dir": target, "traj_data_subdir": "traj_data",
+    path = _write_labels(target, pd.concat([real, scored_rows], ignore_index=True))
+    _write_source(target, real=real_path)
+    pd.DataFrame([dict(file=c.file, seed=c.seed, length=c.length, success=c.success, score=c.score,
+                       scored_events=";".join(c.scored)) for c in clips],
+                 columns=["file", "seed", "length", "success", "score", "scored_events"]).to_csv(
+        os.path.join(target, "scored_clips.csv"), index=False)
+    pd.DataFrame(scored, columns=["filename", "label", "reason", "category", "score_a", "score_b", "success_a",
+                                  "success_b", "length_a", "length_b"]).to_csv(
+        os.path.join(target, "scored_pairs.csv"), index=False)
+    labels, reasons = Counter(r[1] for r in rows), Counter(r[2] for r in rows)
+    agree = sum(ok for _, ok in agreement)
+    by_category = {}
+    for cat in CATEGORIES:
+        oks = [ok for c, ok in agreement if c == cat]
+        by_category[cat] = dict(pairs=len(oks), agree=sum(oks), rate=_rate(sum(oks), len(oks)))
+    return {"labels": path, "rows": len(real) + len(rows), "real_rows": len(real), "clips": len(clips),
+            "scored_pairs": len(scored), "scored_rows": len(rows),
+            "scored_labels": {lab: labels[lab] for lab in LABELS},
+            "scored_reasons": {reason: reasons[reason] for reason in REASONS},
+            "labelled_pairs": len(agreement), "agreement": agree, "agreement_rate": _rate(agree, len(agreement)),
+            "agreement_by_category": by_category, "traj_data_dir": test0, "traj_data_subdir": "traj_data",
             "preference_dir": test0, "exp_group_name": name}
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("what", choices=["pretrain_only", "mix", "check"])
-    parser.add_argument("folder", nargs="?", help="check: the composed folder in --test0 (e.g. mix_real_single)")
-    parser.add_argument("--test0", default=GROUP_TEST0, help="the folder holding traj_data/ and the synthetic pools")
-    parser.add_argument("--name", default=None, help="output folder name (default real_pretrain_only / mix_real_<rule>)")
-    parser.add_argument("--rule", default="single", help="mix: the synthetic rule whose train rows are added")
+    parser.add_argument("what", choices=["pretrain_only", "all_pairs", "check"])
+    parser.add_argument("folder", nargs="?", help="check: the composed folder in --test0 (e.g. real_all)")
+    parser.add_argument("--test0", default=GROUP_TEST0, help="the folder holding traj_data/")
+    parser.add_argument("--name", default=None, help="output folder name (default real_pretrain_only, and for "
+                        "all_pairs real_all, or real_pretrain_all with --exclude_tries 3)")
     parser.add_argument("--exclude_tries", type=int, nargs="*", default=None,
-                        help="real tries to leave out (default: 3 for pretrain_only, none for mix)")
+                        help="real tries to leave out (default: 3 for pretrain_only, none for all_pairs)")
+    parser.add_argument("--mirror", action="store_true", help="all_pairs: also write each scored pair as B__A")
     parser.add_argument("--real_labels", default=REAL_LABELS)
     parser.add_argument("--overwrite", action="store_true")
     args = parser.parse_args(argv)
@@ -200,7 +274,7 @@ def main(argv=None):
             parser.error("check needs the composed folder's name")
         problems = check_folder(args.test0, args.folder)
         for problem in problems:
-            print(f"{args.folder} is stale: {problem}; recompose it with --overwrite")
+            print(f"{args.folder} is not a composed folder: {problem}; compose it first")
         return 1 if problems else 0
     try:
         if args.what == "pretrain_only":
@@ -209,7 +283,7 @@ def main(argv=None):
                                         args.overwrite)
         else:
             tries = () if args.exclude_tries is None else tuple(args.exclude_tries)
-            out = compose_mix(args.test0, args.rule, args.name, tries, args.real_labels, args.overwrite)
+            out = compose_all_pairs(args.test0, args.name, tries, args.real_labels, args.mirror, args.overwrite)
     except (ValueError, FileExistsError, FileNotFoundError) as e:
         print(f"refused: {e}")
         return 1

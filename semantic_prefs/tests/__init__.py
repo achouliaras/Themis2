@@ -1,1 +1,1 @@
-"""Tests for the synthetic semantic preference dataset."""
+"""Tests for the semantic evaluator."""

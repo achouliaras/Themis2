@@ -1,5 +1,5 @@
 """Semantic state facts, the events of each step (milestones, penalties, unscored diagnostics), and the Annotator,
-which records the first step and occurrence count of every event and scores a clip (SPEC.md, Annotator).
+which records the first step and occurrence count of every event and scores a clip (SPEC.md, The scorer).
 
 A transition s --a--> s' is step t of the clip, the step whose last_obs[t] is s (the npz indexing)."""
 import copy
@@ -41,7 +41,7 @@ SCORE_DECIMALS = 9  # scores are rounded once, here: equal sums under a decimal 
 def score_of(occurred, points):
     """Score of a clip in which the events `occurred` (names, repeats allowed): each event's points count once.
     Summed in EVENTS order and rounded to SCORE_DECIMALS, so a decimal point system gives mathematically equal
-    scores as equal floats (0.1 + 0.3 - 0.3 is 0.1) and every comparison of scores (labels, candidates, checks) is
+    scores as equal floats (0.1 + 0.3 - 0.3 is 0.1) and every comparison of scores (labels, checks) is
     exact. Integer points stay integers."""
     occurred = set(occurred)
     return round(sum(points.get(e, 0) for e in EVENTS if e in occurred), SCORE_DECIMALS)
@@ -102,7 +102,7 @@ def step_events(pre, action, post, terminated, reward, history):
 
 class Annotator:
     """The events of one clip, step by step: first step and occurrence count per event, and the score under a point
-    system. Holds no env reference, so it deep-copies with the agent when a family branches."""
+    system. Holds no env reference, so a deepcopy of it branches with a deepcopy of the env."""
 
     def __init__(self, base_env, points=None, scene=None):
         """Call on the freshly reset env (the scene is taken from it unless given)."""

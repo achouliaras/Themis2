@@ -1,5 +1,6 @@
-"""Annotator: the events of hand-made action sequences (main line, every variant's deviation and the edge cases of
-SPEC.md), the xplain_rm scripted solver, random walks, and the point system."""
+"""Annotator: the events of hand-made action sequences (the main line, the deviations the penalties and their
+unpenalised look-alikes are defined on, and the edge cases of SPEC.md), the xplain_rm scripted solver, random walks,
+and the point system."""
 import copy
 
 import numpy as np
@@ -13,12 +14,12 @@ from semantic_prefs.tests.helpers import Driver
 from xplain_rm.semantic_ablation.phases import phase_of, scene_from_reset as xplain_scene_from_reset
 from xplain_rm.trajectory_probing.bfs_solver import make_scripted_solver
 
-LAYOUTS = range(4)  # indices into the `layouts` fixture
+LAYOUT_SEEDS = tuple(10**6 + k for k in range(6))  # six layouts, none with the goal right behind the door
 
 
-@pytest.fixture(params=LAYOUTS)
-def driver(request, layouts):
-    return Driver(layouts[request.param].seed)
+@pytest.fixture(params=LAYOUT_SEEDS[:4])
+def driver(request):
+    return Driver(request.param)
 
 
 def test_event_lists():
@@ -56,7 +57,7 @@ def test_main_line(driver):
 
 
 def test_key_before_ball_is_unpenalised(driver):
-    """key_first: the key dropped while the ball still blocks the door costs nothing."""
+    """The key dropped while the ball still blocks the door costs nothing."""
     d = driver
     assert d.pick_key() == ["key_picked"]
     assert not any(d.face(d.free_cell()))
@@ -69,7 +70,7 @@ def test_key_before_ball_is_unpenalised(driver):
 
 
 def test_key_dropped_onto_blocking_cell(driver):
-    """dk: dropping the key with the door locked and unblocked is penalised, also onto the blocking cell."""
+    """Dropping the key with the door locked and unblocked is penalised, also onto the blocking cell."""
     d = driver
     d.main_line_to("K")
     assert not any(d.face(d.scene.blocking_cell))  # next to it, never through the at-door pose
@@ -92,11 +93,11 @@ def test_penalised_key_drop_then_stop(driver):
     d.main_line_to("K")
     assert not any(d.face(d.free_cell()))
     assert d.do("drop") == ["dropped_key_locked_unblocked", "key_dropped"]
-    assert d.ann.score == 1 and not d.ann.success  # dk_stop
+    assert d.ann.score == 1 and not d.ann.success
 
 
 def test_key_dropped_after_unlocking_is_unpenalised(driver):
-    """dk_control."""
+    """Dropping the key once the door is unlocked costs nothing."""
     d = driver
     d.main_line_to("U")
     assert not any(d.face(d.free_cell()))
@@ -109,7 +110,7 @@ def test_key_dropped_after_unlocking_is_unpenalised(driver):
 
 
 def test_close_and_reopen_from_room1(driver):
-    """cd: closing the door from the first room is penalised once; reopening is door_reopened, not door_opened."""
+    """Closing the door from the first room is penalised once; reopening is door_reopened, not door_opened."""
     d = driver
     d.main_line_to("U")
     assert d.do("toggle") == ["closed_door_in_room1", "door_closed"]
@@ -125,7 +126,7 @@ def test_close_and_reopen_from_room1(driver):
 
 
 def test_close_and_reopen_from_room2(driver):
-    """cd_control: closing the door from the second room is not penalised."""
+    """Closing the door from the second room is not penalised."""
     d = driver
     d.main_line_to("R")
     assert d.do("left") == [] and d.do("left") == []
@@ -146,7 +147,7 @@ def test_door_cannot_be_toggled_from_the_doorway(driver):
 
 
 def test_doorway_bounce(driver):
-    """b1_control: back into the doorway and into the second room again, never into the first room."""
+    """Back into the doorway and into the second room again, never into the first room."""
     d = driver
     d.main_line_to("R")
     assert d.do("left") == [] and d.do("left") == []
@@ -160,7 +161,7 @@ def test_doorway_bounce(driver):
 
 
 def test_back_to_room1(driver):
-    """b1: going back to the first room is penalised once, however often."""
+    """Going back to the first room is penalised once, however often."""
     d = driver
     d.main_line_to("R")
     for trip in range(2):
@@ -171,11 +172,11 @@ def test_back_to_room1(driver):
         assert d.enter_room2() == [["entered_doorway"], ["entered_room2"]]
         assert d.ann.score == 4
     d.reach_goal()
-    assert d.ann.score == 5 and d.ann.counts["back_to_room1"] == 2  # b1_resume
+    assert d.ann.score == 5 and d.ann.counts["back_to_room1"] == 2
 
 
 def test_doorway_and_back_before_room2(driver):
-    """stop4's near miss: from the doorway back into the first room before visiting the second costs nothing."""
+    """From the doorway back into the first room before visiting the second costs nothing."""
     d = driver
     d.main_line_to("U")
     assert d.do("forward") == ["entered_doorway"]
@@ -185,12 +186,12 @@ def test_doorway_and_back_before_room2(driver):
 
 
 def test_ball_put_back(driver):
-    """pb: the ball dropped back on the blocking cell is penalised; removing it again is a repeated milestone."""
+    """The ball dropped back on the blocking cell is penalised; removing it again is a repeated milestone."""
     d = driver
     assert not any(d.face(d.scene.blocking_cell))
     assert d.do("pickup") == ["ball_removed", "ball_picked"]
     assert d.do("drop") == ["ball_put_back", "ball_dropped"]  # still facing the blocking cell
-    assert d.facts["ball_on_block"] and d.ann.score == 0  # pb_stop
+    assert d.facts["ball_on_block"] and d.ann.score == 0
     assert d.do("pickup") == ["ball_removed", "ball_picked"]
     assert not any(d.face(d.free_cell()))
     assert d.do("drop") == ["ball_dropped"]
@@ -200,7 +201,7 @@ def test_ball_put_back(driver):
     d.enter_room2()
     d.reach_goal()
     ann = d.ann
-    assert ann.score == 5 and ann.counts["ball_removed"] == 2 and ann.counts["ball_put_back"] == 1  # pb_resume
+    assert ann.score == 5 and ann.counts["ball_removed"] == 2 and ann.counts["ball_put_back"] == 1
 
 
 def test_at_door_fires_on_the_turn_and_repeats(driver):
@@ -210,7 +211,7 @@ def test_at_door_fires_on_the_turn_and_repeats(driver):
     assert not any(d.go({(bx, by, 1), (bx, by, 3)}))
     turn, back = ("left", "right") if d.facts["dir"] == 1 else ("right", "left")
     assert d.do(turn) == ["at_door_with_key"]
-    for a in ("done", "pickup", "drop", "forward"):  # staying in the pose (stop3's near miss) fires nothing
+    for a in ("done", "pickup", "drop", "forward"):  # staying in the pose fires nothing
         assert d.do(a) == [] and d.facts["at_door"]
     assert d.do(back) == []
     assert d.do(turn) == ["at_door_with_key"]
@@ -246,8 +247,8 @@ def test_annotator_branches_by_deepcopy(driver):
     assert branch.ann.events[:d.ann.t] == d.ann.events
 
 
-def test_replay_reproduces_events(layouts):
-    d = Driver(layouts[0].seed)
+def test_replay_reproduces_events():
+    d = Driver(LAYOUT_SEEDS[0])
     d.main_line_to("U")
     d.do("toggle", "toggle")
     d.enter_room2()
@@ -258,12 +259,12 @@ def test_replay_reproduces_events(layouts):
     assert ann.score == d.ann.score == 5
 
 
-@pytest.mark.parametrize("i", range(6))
-def test_xplain_solver_scores_six_in_main_line_order(layouts, i):
+@pytest.mark.parametrize("seed", LAYOUT_SEEDS)
+def test_xplain_solver_scores_six_in_main_line_order(seed):
     """The xplain_rm scripted solver earns all six milestones in the main-line order, without penalties.
     Also: the scene matches phases.py's, and at_door is phases.py's door_w_key at every state."""
     env = make_env()
-    reset_layout(env, layouts[i].seed)
+    reset_layout(env, seed)
     base = env.unwrapped
     ann = Annotator(base)
     xscene = xplain_scene_from_reset(base)  # tags the objects with ids, which the dynamics never read
@@ -282,12 +283,12 @@ def test_xplain_solver_scores_six_in_main_line_order(layouts, i):
 
 
 @pytest.mark.parametrize("stage", ["reset", "U", "R"])
-def test_random_walks(layouts, stage):
+def test_random_walks(stage):
     """Random actions from several stages: predict() leaves the env untouched and agrees with observe(); every
     change of object state fires an event; and the events respect the task's structure."""
     rng = np.random.default_rng(0)
-    for layout in layouts[:4]:
-        d = Driver(layout.seed)
+    for seed in LAYOUT_SEEDS[:4]:
+        d = Driver(seed)
         if stage != "reset":
             d.main_line_to(stage)
         for _ in range(300):
@@ -313,9 +314,9 @@ def test_random_walks(layouts, stage):
                 break
 
 
-def test_point_system(layouts):
+def test_point_system():
     points = {"key_picked": 2, "ball_removed": 0.5, "door_closed": -1}
-    d = Driver(layouts[0].seed, points=points)
+    d = Driver(LAYOUT_SEEDS[0], points=points)
     d.main_line_to("U")
     d.do("toggle")  # closes it: closed_door_in_room1 has no points here
     assert d.ann.score == pytest.approx(1.5) and d.ann.scored == ("key_picked", "ball_removed", "door_closed")
@@ -337,10 +338,10 @@ def test_decimal_scores_compare_exactly():
     """Scores are rounded once, at the source: under a decimal point system, mathematically equal scores of
     different event sets are equal floats (unrounded, 0.1 + 0.1 + 0.1 + 0.1 - 0.3 is 0.10000000000000003)."""
     points = {**{e: 0.1 for e in MILESTONES}, **{e: -0.3 for e in PENALTIES}}
-    stop1_ball = ["ball_removed"]
-    cd_stop = ["key_picked", "ball_removed", "at_door_with_key", "door_opened", "closed_door_in_room1"]
-    stop2, b1_stop = ["ball_removed", "key_picked"], MILESTONES[:5] + ("back_to_room1",)
-    assert sum(points[e] for e in EVENTS if e in cd_stop) != 0.1  # the float sum alone misses the tie
-    assert score_of(stop1_ball, points) == score_of(cd_stop, points) == 0.1
-    assert score_of(stop2, points) == score_of(b1_stop, points) == 0.2
-    assert repr(score_of(cd_stop, points)) == "0.1"  # and is written to the CSVs as such
+    ball = ["ball_removed"]
+    closed = ["key_picked", "ball_removed", "at_door_with_key", "door_opened", "closed_door_in_room1"]
+    two, back = ["ball_removed", "key_picked"], MILESTONES[:5] + ("back_to_room1",)
+    assert sum(points[e] for e in EVENTS if e in closed) != 0.1  # the float sum alone misses the tie
+    assert score_of(ball, points) == score_of(closed, points) == 0.1
+    assert score_of(two, points) == score_of(back, points) == 0.2
+    assert repr(score_of(closed, points)) == "0.1"  # and is written to the CSVs as such
