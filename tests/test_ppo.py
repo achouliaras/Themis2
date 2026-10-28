@@ -301,8 +301,8 @@ def test_learn_with_reward_model_with_own_memories(minigrid_env):
     calls = []
     step = ensemble.r_hat_and_memories
 
-    def spy(obs, act, mems):
-        rewards, new_mems = step(obs, act, mems)
+    def spy(obs, act, mems, **kwargs):
+        rewards, new_mems = step(obs, act, mems, **kwargs)
         calls.append((mems.clone(), new_mems.clone()))
         return rewards, new_mems
     ensemble.r_hat_and_memories = spy
@@ -551,3 +551,65 @@ def test_kl_anneal_steps_default_to_the_training_phase():
     assert get_training_phase_steps(config) == 540_000
     config.train_for = 100_000
     assert get_training_phase_steps(config) == 100_000
+
+
+DRIFT_COLUMNS = ["iterations", "time/total_timesteps", "drift/memory_rel", "drift/rm_reward_mem_error",
+                 "drift/rm_reward_mean", "drift/rm_reward_std", "drift/rm_reward_pos_share", "drift/rm_reward_mean_z",
+                 "drift/rm_disagreement"]
+
+
+@pytest.mark.parametrize("own_memories", [False, True])
+def test_drift_csv_with_a_reward_model(minigrid_env, tmp_path, own_memories):
+    import pandas as pd
+    from src.utils.loggers import LocalLogger
+    model = make_trainer(minigrid_env, rm_rew_coef=1.0, kl_coef=0.1, kl_schedule='none',
+                         local_logger=LocalLogger(str(tmp_path)))
+    model.learn(total_timesteps=2 * N_STEPS)  # pretraining: no reward model, no drift.csv
+    assert not (tmp_path / "drift.csv").exists()
+    model.train_mode()  # creates the KL reference: the pretrained policy
+    ensemble = make_ensemble(model, own_memories=own_memories)
+    model.learn(total_timesteps=2 * N_STEPS * 3, num_timesteps_completed=model.num_timesteps,
+                reward_model=types.SimpleNamespace(policy=ensemble))
+    drift = pd.read_csv(tmp_path / "drift.csv")
+    rollout = pd.read_csv(tmp_path / "rollout.csv")
+    assert set(DRIFT_COLUMNS) <= set(drift.columns) and len(drift) == 3
+    assert "drift/memory_rel" not in rollout.columns  # rollout.csv keeps its columns
+    # The steps match those of the rollout rows of the training phase
+    assert list(drift["time/total_timesteps"]) == list(rollout["time/total_timesteps"].iloc[-3:])
+    assert drift["drift/rm_reward_mean_z"].iloc[0] == pytest.approx(0.0)
+    # The percentiles of each rollout's RM rewards, on the same steps
+    quantiles = pd.read_csv(tmp_path / "drift_quantiles.csv")
+    q_cols = [f"q{q:03d}" for q in range(101)]
+    assert list(quantiles.columns) == ["iterations", "time/total_timesteps"] + q_cols
+    assert list(quantiles["time/total_timesteps"]) == list(drift["time/total_timesteps"])
+    assert (quantiles[q_cols].diff(axis=1).iloc[:, 1:] >= 0).all().all()  # non-decreasing
+    # The reference is the policy at the start of the training phase: no memory drift before the first update
+    assert drift["drift/memory_rel"].iloc[0] == pytest.approx(0.0, abs=1e-6)
+    assert (drift["drift/memory_rel"] >= 0).all() and (drift["drift/rm_disagreement"] >= 0).all()
+    assert drift["drift/rm_reward_mem_error"].isna().all() == own_memories
+
+
+def test_drift_csv_follows_restarts(tmp_path):
+    from src.utils.loggers import LocalLogger
+    logger = LocalLogger(str(tmp_path))
+    for step in (100, 200, 300):
+        logger.write({"time/total_timesteps": step, "train/loss": 0.1}, "rollout")
+    for step in (150, 250, 350):  # drift rows: training phase only, none at the checkpoint step
+        logger.write({"time/total_timesteps": step, "drift/memory_rel": 0.5}, "drift")
+        logger.write({"time/total_timesteps": step, "q050": 0.5}, "drift_quantiles")
+    logger.truncate(target_value=200)
+    assert (tmp_path / "rollout.csv").read_text().splitlines()[1:] == ["100,0.1", "200,0.1"]
+    assert (tmp_path / "drift.csv").read_text().splitlines()[1:] == ["150,0.5"]
+    assert (tmp_path / "drift_quantiles.csv").read_text().splitlines()[1:] == ["150,0.5"]
+    logger.flush_all()
+    assert not (tmp_path / "drift.csv").exists() and not (tmp_path / "drift_quantiles.csv").exists()
+
+
+def test_drift_metrics_keep_the_baseline_of_a_checkpoint():
+    # A resumed run keeps the baseline's mean and std that z compares against
+    from src.algo.ppo_rollout import PPORollout
+    state = types.SimpleNamespace(_drift_baseline=(0.0, 1.0))
+    drift = dict(mem_dist=0.0, mem_norm=0.0, rewards=[np.array([1.0, 3.0])], mem_errors=[], disagreements=[])
+    row = PPORollout._drift_metrics(state, drift)
+    assert row["drift/rm_reward_mean_z"] == pytest.approx(2.0)
+    assert state._drift_quantiles_row["q000"] == 1.0 and state._drift_quantiles_row["q100"] == 3.0

@@ -32,6 +32,9 @@ ROLLOUT_BUFFER_STATE = ('int_rew_stats', 'rm_rew_stats', 'advantage_stats', 'int
                         'first_update', 'curr_timesteps')
 
 
+DRIFT_QUANTILES = np.linspace(0, 1, 101)  # the percentiles of a rollout's RM rewards in drift_quantiles.csv
+
+
 class PPORollout(BaseAlgorithm):
     def __init__(
         self,
@@ -527,6 +530,21 @@ class PPORollout(BaseAlgorithm):
             # Logging with local logger
             if self.local_logger is not None:
                 self.local_logger.write(log_data, log_type='rollout')
+            # Drift of a run with a reward model, in its own file (rollout.csv keeps its columns)
+            drift_row = getattr(self, '_drift_row', None)
+            if drift_row is not None:
+                drift_row = {"iterations": self.iteration, "time/total_timesteps": self.num_timesteps, **drift_row}
+                if self.use_wandb:
+                    wandb.log(drift_row)
+                if self.local_logger is not None:
+                    self.local_logger.write(drift_row, log_type='drift')
+            self._drift_row = None
+            # The percentiles of the rollout's RM rewards, in their own file (to compare whole distributions offline)
+            quantiles_row = getattr(self, '_drift_quantiles_row', None)
+            if quantiles_row is not None and self.local_logger is not None:
+                self.local_logger.write({"iterations": self.iteration, "time/total_timesteps": self.num_timesteps,
+                                         **quantiles_row}, log_type='drift_quantiles')
+            self._drift_quantiles_row = None
 
         # Log visualized data
         if self.enable_plotting and self.use_wandb:
@@ -744,6 +762,10 @@ class PPORollout(BaseAlgorithm):
             
         n_steps = 0
         self.ppo_rollout_buffer.reset()
+        # Drift of the agent away from where the reward model was trained, logged to drift.csv (`_drift_row`)
+        drift = None
+        if reward_model is not None:
+            drift = dict(mem_dist=0.0, mem_norm=0.0, rewards=[], mem_errors=[], disagreements=[])
             
         # Sample new weights for the state dependent exploration
         if self.use_sde:
@@ -802,14 +824,28 @@ class PPORollout(BaseAlgorithm):
                         # The reward model carries its own memories over the episode (reset when it ends)
                         if getattr(self, '_last_rm_mems', None) is None:
                             self._last_rm_mems = reward_model.policy.init_memories(self.n_envs, self.device)
-                        rewards, rm_mems = reward_model.policy.r_hat_and_memories(
-                            obs_tensor, clipped_actions_tensor, self._last_rm_mems, **rm_next)
+                        (rewards, disagreement), rm_mems = reward_model.policy.r_hat_and_memories(
+                            obs_tensor, clipped_actions_tensor, self._last_rm_mems, get_disagreement=True, **rm_next)
                         rm_mems[th.as_tensor(dones, dtype=th.bool, device=self.device)] = 0.0
                         self._last_rm_mems = rm_mems
                     else:
-                        rewards = reward_model.policy.r_hat(obs_tensor, clipped_actions_tensor,self._last_policy_mems,
-                                                            **rm_next)
+                        rewards, disagreement = reward_model.policy.r_hat(
+                            obs_tensor, clipped_actions_tensor, self._last_policy_mems, get_disagreement=True,
+                            **rm_next)
+                    if ref_log_probs is not None:
+                        # The agent's memories against those of the pretrained (KL reference) policy on the same
+                        # observations: the memories the RM's frozen copy of that GRU expects
+                        drift['mem_dist'] += th.linalg.vector_norm(
+                            (self._last_policy_mems - self._last_ref_mems).flatten(1), dim=1).sum().item()
+                        drift['mem_norm'] += th.linalg.vector_norm(self._last_ref_mems.flatten(1), dim=1).sum().item()
+                        if not getattr(reward_model.policy, 'own_memories', False):
+                            # The change of the RM's reward that the agent's memories cause
+                            ref_rewards = reward_model.policy.r_hat(
+                                obs_tensor, clipped_actions_tensor, self._last_ref_mems, **rm_next)
+                            drift['mem_errors'].append((rewards - ref_rewards).abs().cpu().numpy())
+                    drift['disagreements'].append(disagreement.reshape(-1).cpu().numpy())
                     rewards = rewards.cpu().numpy()
+                    drift['rewards'].append(rewards)
             
             with th.no_grad():
                 # Compute value for the last timestep
@@ -869,8 +905,40 @@ class PPORollout(BaseAlgorithm):
         ppo_rollout_buffer.compute_intrinsic_rewards(num_timesteps=self.num_timesteps, total_timesteps=self.total_timesteps+self.num_timesteps_completed)
         ppo_rollout_buffer.compute_returns_and_advantage(new_values, dones)
         self._sum_used_rewards(ppo_rollout_buffer)
+        self._drift_row = self._drift_metrics(drift) if drift is not None else None
         callback.on_rollout_end()
         return True
+
+    def _drift_metrics(self, drift: dict) -> dict:
+        """
+        The drift.csv row of a rollout with a reward model (no true reward needed):
+          memory_rel            sum of ||h_agent - h_ref|| over sum of ||h_ref||: the agent's GRU memories against
+                                those of the pretrained (KL reference) policy on the same observations (needs the KL
+                                reference; the RM's frozen GRU is a copy of the pretrained one with policy init)
+          rm_reward_mem_error   mean |r_hat(h_agent) - r_hat(h_ref)|: how much the agent's memories change the RM's
+                                reward (not with an RM that has its own memories)
+          rm_reward_mean/std/pos_share  the RM's raw per-step reward on the rollout
+          rm_reward_mean_z      (mean - mean of the first rollout with this RM) / std of that rollout
+          rm_disagreement       mean variance of the RM members' rewards
+        """
+        rewards = np.concatenate(drift['rewards']) if drift['rewards'] else np.array([np.nan])
+        mean, std = float(np.mean(rewards)), float(np.std(rewards))
+        if getattr(self, '_drift_baseline', None) is None:
+            self._drift_baseline = (mean, std)
+        base_mean, base_std = self._drift_baseline
+        # The rollout's percentiles, for drift_quantiles.csv
+        self._drift_quantiles_row = {f"q{round(q * 100):03d}": float(v)
+                                     for q, v in zip(DRIFT_QUANTILES, np.quantile(rewards, DRIFT_QUANTILES))}
+        row = {
+            "drift/memory_rel": drift['mem_dist'] / drift['mem_norm'] if drift['mem_norm'] > 0 else np.nan,
+            "drift/rm_reward_mem_error": float(np.mean(np.concatenate(drift['mem_errors']))) if drift['mem_errors'] else np.nan,
+            "drift/rm_reward_mean": mean,
+            "drift/rm_reward_std": std,
+            "drift/rm_reward_pos_share": float(np.mean(rewards > 0)),
+            "drift/rm_reward_mean_z": (mean - base_mean) / base_std if base_std > 0 else np.nan,
+            "drift/rm_disagreement": float(np.mean(np.concatenate(drift['disagreements']))) if drift['disagreements'] else np.nan,
+        }
+        return row
 
     def _sum_used_rewards(self, buffer: PPORolloutBuffer) -> None:
         """
@@ -1024,7 +1092,7 @@ class PPORollout(BaseAlgorithm):
         ])
         # The KL reference policy is saved as its parameters (the module itself is not part of the data)
         exclude_list = list(exclude) if exclude is not None else []
-        exclude_list.extend(["_kl_ref_policy", "_last_rm_mems", "_last_ref_mems"])
+        exclude_list.extend(["_kl_ref_policy", "_last_rm_mems", "_last_ref_mems", "_drift_row", "_drift_quantiles_row"])
         # Non-parameter state of the IR model (e.g. AEGIS/DEIR observation queue, running statistics)
         int_rew_model = getattr(self.policy, "int_rew_model", None)
         self._int_rew_model_state = int_rew_model.get_checkpoint_state() if int_rew_model is not None else None
