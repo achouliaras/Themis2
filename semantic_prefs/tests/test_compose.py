@@ -194,6 +194,29 @@ def test_all_pairs_exclude_tries_and_mirror(real_test0):
     assert len(pd.read_csv(root / "real_all_mirror" / "scored_pairs.csv")) == 4  # one audit row per pair
 
 
+def test_all_pairs_scorer_only_labels_every_pair_without_group_cs_rows(real_test0):
+    # scorer_only: every within-layout pair gets the scorer's label, the labelled ones included (here one against group
+    # C's: traj00_00_01 vs the success traj00_00_03), and no row of group C is written; the agreement is still measured
+    root, real = real_test0
+    out = compose.compose_all_pairs(str(root), real_path=str(real), scorer_only=True)
+    rows = pd.read_csv(out["labels"])
+    assert out["exp_group_name"] == "scorer_all" and (out["real_rows"], out["scored_pairs"]) == (0, 9)
+    assert (out["labelled_pairs"], out["agreement"]) == (5, 4)
+    assert len(rows) == 9 and rows["filename"].tolist() == sorted(rows["filename"])
+    labels = dict(zip(rows["filename"], rows["label"]))
+    assert labels["traj00_00_01__traj00_00_03.mp4"] == "Right"  # group C says Left
+    for f, label, _, _ in SCORED:
+        assert labels[f] == label
+    out = compose.compose_all_pairs(str(root), name="scorer_all_mirror", real_path=str(real), scorer_only=True,
+                                    mirror=True)
+    assert (out["scored_rows"], len(pd.read_csv(out["labels"]))) == (18, 18)
+    assert compose.compose_all_pairs(str(root), exclude_tries=[3], real_path=str(real),
+                                     scorer_only=True)["exp_group_name"] == "scorer_pretrain_all"
+    assert compose.main(["all_pairs", "--test0", str(root), "--real_labels", str(real), "--scorer_only", "--mirror",
+                         "--name", "scorer_cli"]) == 0
+    assert len(pd.read_csv(root / "scorer_cli" / "labels" / "preferences_raw.csv")) == 18
+
+
 def test_all_pairs_names_and_refusals(real_test0, capsys):
     root, real = real_test0
     with pytest.raises(ValueError, match="no default name"):

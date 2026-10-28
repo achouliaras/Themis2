@@ -16,6 +16,7 @@ from the repo root:
   PYTHONPATH=./ python3 -m semantic_prefs.compose pretrain_only
   PYTHONPATH=./ python3 -m semantic_prefs.compose all_pairs
   PYTHONPATH=./ python3 -m semantic_prefs.compose all_pairs --exclude_tries 3
+  PYTHONPATH=./ python3 -m semantic_prefs.compose all_pairs --scorer_only --mirror --name scorer_all_mirror
   PYTHONPATH=./ python3 -m semantic_prefs.compose check real_all
 """
 import argparse
@@ -36,8 +37,9 @@ GROUP_TEST0 = "logs/MiniGrid-BlockedUnlockPickup-v0/PPO/AEGIS_C_group/test/0"
 REAL_LABELS = "/home/achouliaras/crowdsourcing-platform/label-studio/data/cgroup/labels/preferences_raw.csv"
 LABEL_COLUMNS = ["filename", "label", "iteration", "round"]
 REAL_CLIP = re.compile(r"^traj(\d{2})_(\d{2})_(\d{2})\.npz$")  # traj{RR}_{EE}_{TT}.npz: run, env, try
-# all_pairs' default names, by the excluded tries
-ALL_PAIRS_NAMES = {(): "real_all", (3,): "real_pretrain_all"}
+# all_pairs' default names, by (scorer_only, the excluded tries)
+ALL_PAIRS_NAMES = {(False, ()): "real_all", (False, (3,)): "real_pretrain_all", (True, ()): "scorer_all",
+                   (True, (3,)): "scorer_pretrain_all"}
 MIRRORED = {"Left": "Right", "Right": "Left", "Equal": "Equal"}
 
 
@@ -187,16 +189,17 @@ def _rate(k, n):
 
 
 def compose_all_pairs(test0=GROUP_TEST0, name=None, exclude_tries=(), real_path=REAL_LABELS, mirror=False,
-                      overwrite=False):
+                      overwrite=False, scorer_only=False):
     """Group C's label rows (without those of `exclude_tries`, both orders as labelled) followed by a scorer label
     for every within-layout pair of the real clips that has none: one row <A>__<B>.mp4 per pair, A the lower try,
-    labelled by labels.label on the clips' replayed annotation (with `mirror` also B__A). A clip that does not replay
-    is refused, and nothing is written."""
+    labelled by labels.label on the clips' replayed annotation (with `mirror` also B__A). With `scorer_only` the
+    scorer labels every within-layout pair and group C's rows are left out (their labels only measure the scorer's
+    agreement). A clip that does not replay is refused, and nothing is written."""
     from semantic_prefs.labels import CATEGORIES, LABELS, REASONS, category, label
 
     exclude_tries = tuple(sorted(set(exclude_tries)))
     if not name:  # (as pretrain_only: an empty name means the default)
-        name = ALL_PAIRS_NAMES.get(exclude_tries)
+        name = ALL_PAIRS_NAMES.get((bool(scorer_only), exclude_tries))
         if name is None:
             raise ValueError(f"no default name when excluding tries {list(exclude_tries)}: pass --name")
     _check_target(test0, name, overwrite)  # refused before the replay (a few seconds for group C's 400 clips)
@@ -218,10 +221,11 @@ def compose_all_pairs(test0=GROUP_TEST0, name=None, exclude_tries=(), real_path=
         for a, b in itertools.combinations(sorted(layouts[layout], key=lambda c: c.try_), 2):
             lab, reason = label(a, b)
             existing = rows_of.get(frozenset((a.file, b.file)))
-            if existing is not None:  # already labelled: its rows stay as they are
+            if existing is not None:  # already labelled: its rows stay as they are (scorer_only: scored too)
                 agreement.append((category(a, b), all(real_label == (lab if first == a.file else MIRRORED[lab])
                                                       for first, real_label in existing)))
-                continue
+                if not scorer_only:
+                    continue
             scored.append(dict(filename=f"{a.file}__{b.file}.mp4", label=lab, reason=reason, category=category(a, b),
                                score_a=a.score, score_b=b.score, success_a=a.success, success_b=b.success,
                                length_a=a.length, length_b=b.length))
@@ -231,6 +235,8 @@ def compose_all_pairs(test0=GROUP_TEST0, name=None, exclude_tries=(), real_path=
     rows = sorted(rows)  # by layout, then tries (the real rows' order)
     scored_rows = pd.DataFrame(dict(filename=[r[0] for r in rows], label=[r[1] for r in rows], iteration=0, round=0),
                                columns=LABEL_COLUMNS)
+    if scorer_only:
+        real = real.iloc[:0]
     target = _prepare(test0, name, overwrite)
     path = _write_labels(target, pd.concat([real, scored_rows], ignore_index=True))
     _write_source(target, real=real_path)
@@ -266,6 +272,8 @@ def main(argv=None):
     parser.add_argument("--exclude_tries", type=int, nargs="*", default=None,
                         help="real tries to leave out (default: 3 for pretrain_only, none for all_pairs)")
     parser.add_argument("--mirror", action="store_true", help="all_pairs: also write each scored pair as B__A")
+    parser.add_argument("--scorer_only", action="store_true",
+                        help="all_pairs: the scorer labels every within-layout pair, without group C's rows")
     parser.add_argument("--real_labels", default=REAL_LABELS)
     parser.add_argument("--overwrite", action="store_true")
     args = parser.parse_args(argv)
@@ -283,7 +291,7 @@ def main(argv=None):
                                         args.overwrite)
         else:
             tries = () if args.exclude_tries is None else tuple(args.exclude_tries)
-            out = compose_all_pairs(args.test0, args.name, tries, args.real_labels, args.mirror, args.overwrite)
+            out = compose_all_pairs(args.test0, args.name, tries, args.real_labels, args.mirror, args.overwrite, args.scorer_only)
     except (ValueError, FileExistsError, FileNotFoundError) as e:
         print(f"refused: {e}")
         return 1

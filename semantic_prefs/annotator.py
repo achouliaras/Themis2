@@ -6,8 +6,7 @@ import copy
 
 from minigrid.core.world_object import Ball, Key
 
-from semantic_prefs.env import reset_layout, scene_from_reset
-from xplain_rm.common.env_utils import ACTIONS
+from semantic_prefs.env import ACTIONS, reset_layout, scene_from_reset
 
 MILESTONES = ("key_picked", "ball_removed", "at_door_with_key", "door_opened", "entered_room2", "reached_goal")
 PENALTIES = ("back_to_room1", "dropped_key_locked_unblocked", "closed_door_in_room1", "ball_put_back")

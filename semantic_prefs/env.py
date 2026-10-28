@@ -1,19 +1,21 @@
 """The env, the layout of a seed (the double reset), the seed of a real clip, and the scene fixed at reset."""
 from dataclasses import dataclass
 
+import gymnasium as gym
+import numpy as np
 from minigrid.core.world_object import Ball, Door, Goal, Key, Wall
+from minigrid.wrappers import ImgObsWrapper
 
-from xplain_rm.common.env_utils import obs_img_to_model_input
-from xplain_rm.common.model_loading import make_single_env  # importing it registers the repo env
-from xplain_rm.semantic_ablation.anchors import reset_like_trajectory_generation
+import src.env.minigrid_envs  # noqa: F401  registers the repo's envs (BlockedUnlockPickup with a goal square)
 
 ENV_NAME = "MiniGrid-BlockedUnlockPickup-v0"
+ACTIONS = dict(left=0, right=1, forward=2, pickup=3, drop=4, toggle=5, done=6)  # MiniGrid's action ids
 
 
 def make_env():
     """The wrapped single env (ImgObsWrapper, rgb_array rendering) of the repo's BlockedUnlockPickup with a goal
     square. Observations are HWC (7, 7, 3) uint8."""
-    env = make_single_env(ENV_NAME)()
+    env = ImgObsWrapper(gym.make(ENV_NAME, render_mode="rgb_array"))
     # Without the repo env registered, gym.make silently returns MiniGrid's own box-pickup task
     assert type(env.unwrapped).__module__ == "src.env.minigrid_envs", type(env.unwrapped)
     return env
@@ -22,18 +24,20 @@ def make_env():
 def reset_layout(env, seed):
     """Reset `env` to the layout of `seed` the way trajectory generation does (the double reset: reset(seed=seed),
     then reset(), the seed's second layout, as in the real clips); returns the first observation (HWC)."""
-    return reset_like_trajectory_generation(env, seed)
+    env.reset(seed=seed)
+    img, _ = env.reset()
+    return img
 
 
 def real_seed(run, env):
-    """The seed of the real clips traj{run}_{env}_{TT}: the 4 tries of a layout share it (trial locked to 0, as
-    xplain_rm's reconstructed_seed has it), played after the double reset."""
+    """The seed of the real clips traj{run}_{env}_{TT}: the 4 tries of a layout share it (trajectory generation locks
+    the trial), played after the double reset."""
     return run * 1000 + env * 100
 
 
 def model_obs(img):
     """The npz row of an observation: CHW (3, 7, 7) uint8."""
-    return obs_img_to_model_input(img)[0]
+    return np.transpose(img, (2, 0, 1))  # HWC -> CHW, as ImgObsWrapper + VecTransposeImage give the model
 
 
 def agent_pose(base_env):

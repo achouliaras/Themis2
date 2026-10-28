@@ -1,6 +1,6 @@
 """Annotator: the events of hand-made action sequences (the main line, the deviations the penalties and their
 unpenalised look-alikes are defined on, and the edge cases of SPEC.md), the xplain_rm scripted solver, random walks,
-and the point system."""
+and the point system. The cross-check against xplain_rm's solver is skipped when xplain_rm is not there."""
 import copy
 
 import numpy as np
@@ -11,8 +11,6 @@ from semantic_prefs.annotator import (DEFAULT_POINTS, DIAGNOSTICS, EVENTS, MAIN_
                                       Annotator, check_points, facts, region_of, replay, score_of, scored_events)
 from semantic_prefs.env import make_env, reset_layout
 from semantic_prefs.tests.helpers import Driver
-from xplain_rm.semantic_ablation.phases import phase_of, scene_from_reset as xplain_scene_from_reset
-from xplain_rm.trajectory_probing.bfs_solver import make_scripted_solver
 
 LAYOUT_SEEDS = tuple(10**6 + k for k in range(6))  # six layouts, none with the goal right behind the door
 
@@ -263,6 +261,9 @@ def test_replay_reproduces_events():
 def test_xplain_solver_scores_six_in_main_line_order(seed):
     """The xplain_rm scripted solver earns all six milestones in the main-line order, without penalties.
     Also: the scene matches phases.py's, and at_door is phases.py's door_w_key at every state."""
+    phases = pytest.importorskip("xplain_rm.semantic_ablation.phases")
+    phase_of, xplain_scene_from_reset = phases.phase_of, phases.scene_from_reset
+    make_scripted_solver = pytest.importorskip("xplain_rm.trajectory_probing.bfs_solver").make_scripted_solver
     env = make_env()
     reset_layout(env, seed)
     base = env.unwrapped
