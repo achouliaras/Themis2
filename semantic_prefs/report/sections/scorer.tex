@@ -1,0 +1,167 @@
+% The scorer: environment facts, the scene, the state facts, the events and the score.
+% Sources: semantic_prefs/env.py (make_env, scene_from_reset), semantic_prefs/annotator.py (MILESTONES, PENALTIES,
+% DIAGNOSTICS, DEFAULT_POINTS, facts, step_events, Annotator, score_of).
+\section{The scorer}\label{ch:scorer}
+
+\subsection{The environment}\label{sec:scorer-env}
+
+\code{env.make\_env} builds the repository's BlockedUnlockPickup with a goal square (\file{src/\allowbreak env/\allowbreak
+minigrid\_envs}; MiniGrid 3.0.0), wrapped so that observations are the agent's $7\times7\times3$ view. Importing
+\code{semantic\_prefs.env} registers the repository's environments, and \code{make\_env} checks that the environment
+it built is the repository's: without that registration \code{gym.make} would silently return MiniGrid's own
+BlockedUnlockPickup, a box-pickup task. The grid is
+$11\times6$ (\cref{fig:scorer-layout}). The first room's interior is $x=1..4$ and the second room's $x=6..9$; the
+shared wall is $x=5$. The door is at $(5,d_y)$ with $d_y\in1..4$, locked, of the key's colour. The ball stands on the
+\emph{blocking cell} $(4,d_y)$, the only first-room cell next to the door. The key lies on a free cell of the first
+room, the goal is in the second room, and the agent starts in the first room. The ball's colour can equal the door's,
+so the scorer identifies objects by type, never by colour.
+
+The actions (\code{env.ACTIONS}) are 0 left, 1 right, 2 forward, 3 pickup, 4 drop, 5 toggle and 6 done. Toggling the locked door while
+carrying its key unlocks and opens it in one step; on an unlocked door, toggle flips it between open and closed and
+needs no key; the door is never locked again. \code{done}, and toggle on other objects, change nothing. A success
+therefore follows the \emph{main line}: remove the ball from the blocking cell (\stg{B}), pick up the key
+(\stg{K}), stand on the blocking cell facing the door (\stg{D}), unlock it (\stg{U}), enter the second room
+(\stg{R}) and reach the goal (\stg{G}); \stg{B} and \stg{K} can come in either order.
+
+\begin{figure}[htbp]
+  \centering
+  \begin{tikzpicture}[x=0.62cm,y=0.62cm]
+    % cells: x 0..10, y 0..5 (MiniGrid y grows downward, drawn here top to bottom)
+    \foreach \x in {0,...,10} \foreach \y in {0,...,5} {
+      \pgfmathsetmacro{\wall}{(\x==0 || \x==10 || \y==0 || \y==5 || \x==5) ? 1 : 0}
+      \ifdim\wall pt=1pt \fill[gray!45] (\x,-\y) rectangle (\x+1,-\y-1); \fi
+      \draw[gray!60] (\x,-\y) rectangle (\x+1,-\y-1);
+    }
+    \fill[orange!70] (5.08,-2.08) rectangle (5.92,-2.92);                 % door (5, 2), locked
+    \draw[orange!70!black,thick] (5.08,-2.08) rectangle (5.92,-2.92);
+    \fill[blue!25] (4,-2) rectangle (5,-3);                               % blocking cell (4, 2)
+    \fill[blue!70] (4.5,-2.5) circle (0.28);                              % ball
+    \node[font=\scriptsize\bfseries,orange!60!black] at (2.5,-3.5) {key};  % key (2, 3)
+    \fill[green!55] (8,-3) rectangle (9,-4);                              % goal (8, 3)
+    \fill[red!75] (1.2,-1.2) -- (1.2,-1.8) -- (1.85,-1.5) -- cycle;       % agent (1, 1), facing right
+    \node[font=\scriptsize,anchor=north] at (2.5,-6.05) {room1 ($x<d_x$)};
+    \node[font=\scriptsize,anchor=north] at (5.5,-6.05) {doorway};
+    \node[font=\scriptsize,anchor=north] at (8.5,-6.05) {room2 ($x>d_x$)};
+    \node[font=\scriptsize,anchor=west] at (11.2,-2.5) {door $(d_x,d_y)$, locked};
+    \node[font=\scriptsize,anchor=west] at (11.2,-1.5) {blocking cell $(d_x-1,d_y)$, ball};
+    \node[font=\scriptsize,anchor=west] at (11.2,-3.5) {goal (green)};
+    \draw[-{Stealth[length=4pt]},gray] (11.15,-2.5) -- (6.0,-2.5);
+    \draw[-{Stealth[length=4pt]},gray] (11.15,-1.5) -- (4.8,-2.2);
+    \draw[-{Stealth[length=4pt]},gray] (11.15,-3.5) -- (9.05,-3.5);
+  \end{tikzpicture}
+  \caption{A schematic layout (the positions of the door, key, goal and agent vary with the layout). The agent (red)
+    starts in the first room; the ball (blue) stands on the blocking cell in front of the locked door.}
+  \label{fig:scorer-layout}
+\end{figure}
+
+\subsection{Steps, scene and state facts}\label{sec:scorer-facts}
+
+A transition $s\xrightarrow{a}s'$ is step $t$ of a clip, the step whose \code{last\_obs[t]} is $s$ (the indexing of
+the npz files). The \emph{scene} is computed once at reset (\code{env.scene\_from\_reset}): the door's position
+$(d_x,d_y)$, the blocking cell $(d_x-1,d_y)$ and the goal's position. \code{scene\_from\_reset} asserts the reset
+state it relies on: each task object exactly once, the door locked and closed in the wall between the rooms, the
+ball on the blocking cell, the goal in the second room and the agent in the first. Objects are re-read from the grid
+at every step, so that a deep copy of the environment carries no stale reference.
+
+On each state the annotator computes the facts of \cref{tab:scorer-facts} (\code{annotator.facts}); every event is a
+condition on the facts before and after a step, and on the action.
+
+\begin{table}[htbp]
+  \centering
+  \caption{The state facts (\code{annotator.facts}). \code{pos} and \code{front} are the agent's cell and the cell
+    in front of it.}
+  \label{tab:scorer-facts}
+  \small
+  \begin{tabularx}{\textwidth}{@{}lX@{}}
+    \toprule
+    Fact & Definition \\
+    \midrule
+    \code{carrying\_key}, \code{carrying\_ball} & the carried object is a key, a ball (by type) \\
+    \code{ball\_on\_block} & the blocking cell holds a ball \\
+    \code{block\_empty} & the blocking cell holds nothing \\
+    \code{door\_locked}, \code{door\_open} & the door's state \\
+    \code{region} & \code{room1} if $x<d_x$, \code{doorway} if $x=d_x$, \code{room2} if $x>d_x$, for the agent's $x$ \\
+    \code{at\_door} & \code{carrying\_key} and \code{door\_locked} and $\code{front}=(d_x,d_y)$: on the blocking cell
+      facing the door with the key, the precondition of the unlocking toggle (the second room cannot be reached while
+      the door is locked) \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+\subsection{Events}\label{sec:scorer-events}
+
+\code{annotator.step\_events} returns the events of a step (\cref{tab:scorer-events}), with \emph{pre} and
+\emph{post} the facts before and after it. There are 17: six milestones, four penalties and seven diagnostics. A
+step can fire several events, and an event can fire on several steps; the annotator records every occurrence, the
+first step and the number of occurrences of each event.
+
+\begin{table}[htbp]
+  \centering
+  \caption{The events of a step (\code{annotator.step\_events}), in the order of \code{EVENTS}. Points are those of
+    \code{DEFAULT\_POINTS}; diagnostics have none.}
+  \label{tab:scorer-events}
+  \small
+  \renewcommand{\arraystretch}{1.08}
+  \begin{tabularx}{\textwidth}{@{}l r X@{}}
+    \toprule
+    Event & Points & Fires when \\
+    \midrule
+    \multicolumn{3}{@{}l}{\emph{Milestones}} \\
+    \ev{key\_picked} & $+1$ & not carrying the key before, carrying it after \\
+    \ev{ball\_removed} & $+1$ & the ball was on the blocking cell before and is not after (at the pickup) \\
+    \ev{at\_door\_with\_key} & $+1$ & not \code{at\_door} before, \code{at\_door} after (on the turn or forward that
+      completes the pose) \\
+    \ev{door\_opened} & $+1$ & the door was locked before and is not after (unlocking and opening are one toggle) \\
+    \ev{entered\_room2} & $+1$ & region not \code{room2} before, \code{room2} after \\
+    \ev{reached\_goal} & $+1$ & the step terminates the episode with a reward above 0 \\
+    \midrule
+    \multicolumn{3}{@{}l}{\emph{Penalties}} \\
+    \ev{back\_to\_room1} & $-1$ & the second room was visited at or before \emph{pre}, region not \code{room1}
+      before and \code{room1} after \\
+    \ev{dropped\_key\_locked\_unblocked} & $-1$ & the action is drop, carrying the key before and nothing after,
+      the door locked and the blocking cell empty before (this includes dropping the key onto the blocking cell) \\
+    \ev{closed\_door\_in\_room1} & $-1$ & the door open before and closed after, with the agent in \code{room1}
+      before (only possible from the blocking cell facing the door; closing it from the second room is not
+      penalised) \\
+    \ev{ball\_put\_back} & $-1$ & the ball was not on the blocking cell before and is after \\
+    \midrule
+    \multicolumn{3}{@{}l}{\emph{Diagnostics}} \\
+    \ev{ball\_picked}, \ev{ball\_dropped} & 0 & not carrying the ball before and carrying it after; the reverse \\
+    \ev{key\_dropped} & 0 & carrying the key before, not after \\
+    \ev{door\_closed} & 0 & the door open before, closed after \\
+    \ev{door\_reopened} & 0 & the door closed and unlocked before, open after \\
+    \ev{entered\_doorway} & 0 & region not \code{doorway} before, \code{doorway} after \\
+    \ev{left\_room2} & 0 & region \code{room2} before, not after \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+The penalties name the ways of undoing progress. Dropping the key is penalised only while it is still needed (the
+door locked) and once the ball is out of the way (the blocking cell empty): a key dropped while the ball still blocks
+the door, or after unlocking, costs nothing. Every change of object state (the carried object, the ball, the key or
+the door) fires at least one event (tested on random walks, \cref{sec:usage-tests}).
+
+\subsection{The score}\label{sec:scorer-score}
+
+The score of a clip is the sum of the points of the events that occurred in it, each event counted once however often
+it fired (\code{annotator.score\_of}). Under the default points (\code{DEFAULT\_POINTS}: $+1$ per milestone, $-1$
+per penalty) the score is the number of distinct milestones reached minus the number of distinct penalties incurred.
+A clip is a \emph{success} when \ev{reached\_goal} occurred.
+
+\begin{itemize}[nosep]
+  \item \emph{A success earns all six milestones.} The ball blocks the only first-room cell next to the door, so it
+    must be removed; unlocking needs the key and the at-door pose; the goal lies beyond the door. A success therefore
+    scores $6$ minus its number of distinct penalties.
+  \item \emph{Scores lie in $0..6$.} Each penalty needs a milestone of its own to have occurred first:
+    \ev{back\_to\_room1} needs \ev{entered\_room2}, \ev{dropped\_key\_locked\_unblocked} needs
+    \ev{key\_picked}, \ev{closed\_door\_in\_room1} needs \ev{door\_opened}, and \ev{ball\_put\_back} needs
+    \ev{ball\_removed} (the ball starts on the blocking cell).
+\end{itemize}
+Another point system maps event names to numbers (\code{Annotator(points=...)}, checked by
+\code{check\_points}); its \emph{scored events} are those with non-zero points, and diagnostics can be given points
+too. Scores are rounded to 9 decimals, so that mathematically equal scores under decimal points compare equal and
+every comparison of scores is exact; integer points keep integer scores. Everything in this report uses the default
+points.
+
+The \code{Annotator} is built on the freshly reset environment and \code{observe}s each step after it is taken;
+\code{predict} gives the events an action would produce, simulated on a deep copy without touching the environment.

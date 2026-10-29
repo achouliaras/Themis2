@@ -1,0 +1,186 @@
+% Applied to group C. Sources: test/0/real_all/{scored_clips,scored_pairs}.csv, test/0/real_pretrain_all/...,
+% their labels/preferences_raw.csv, and group C's label file. A read-only replay with the current code into a scratch
+% copy of test/0 (traj_data linked) reproduced all these files byte for byte (2026-10-23). The agreement per scorer
+% reason and the 10 disagreements: labels.label on scored_clips.csv for each of group C's 406 pairs.
+\section{Applied to group C}\label{ch:groupc}
+
+All 400 clips of group C replay from their seeds (\cref{ch:replay}). The numbers below are measured on the audit
+files of \file{test/\allowbreak 0/\allowbreak real\_all} and \file{real\_pretrain\_all} (both built from the label
+file with SHA-256 \code{6e5a4a3a\dots}); a fresh replay with the present code, into a scratch copy, reproduces both
+folders byte for byte.
+
+\subsection{Scores of the clips}\label{sec:groupc-scores}
+
+\Cref{tab:groupc-scores} gives the scores per try. The 181 successes score 6 (151), 5 (29) or 4 (1); every failure
+scores between 0 and 5, most often 1 (148 of 219). The trained checkpoint's try 03 is nearly uniform: 96 of its 100
+clips are successes without a penalty. \Cref{tab:groupc-events} gives how many clips incur each scored event. The most
+frequent penalty is \ev{dropped\_key\_locked\_unblocked}: 102 failures and 23 successes put the key down while the
+door is locked and the way to it is clear; the commonest failure (84 clips) removes the ball and picks up the key, drops
+the key, and never reaches the at-door pose (score 1).
+
+\begin{table}[htbp]
+  \centering
+  \caption{Clips of group C by try, success and score (default points; \file{real\_all/\allowbreak
+    scored\_clips.csv}).}
+  \label{tab:groupc-scores}
+  \small
+  \begin{tabular}{@{}l rrrrrr rrr r@{}}
+    \toprule
+    & \multicolumn{6}{c}{Failures, score} & \multicolumn{3}{c}{Successes, score} & \\
+    \cmidrule(lr){2-7}\cmidrule(lr){8-10}
+    Try & 0 & 1 & 2 & 3 & 4 & 5 & 4 & 5 & 6 & Clips \\
+    \midrule
+    00 & 4 & 45 & 12 & 4 & 2 & 2 & 0 &  9 & 22 & 100 \\
+    01 & 2 & 55 & 11 & 2 & 4 & 1 & 0 &  7 & 18 & 100 \\
+    02 & 5 & 47 & 16 & 1 & 1 & 3 & 1 & 11 & 15 & 100 \\
+    03 & 1 &  1 &  0 & 0 & 0 & 0 & 0 &  2 & 96 & 100 \\
+    \midrule
+    All & 12 & 148 & 39 & 7 & 7 & 6 & 1 & 29 & 151 & 400 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{table}[htbp]
+  \centering
+  \caption{Clips in which each scored event occurs (at least once).}
+  \label{tab:groupc-events}
+  \small
+  \begin{tabular}{@{}l rrrr@{}}
+    \toprule
+    Event & Failures (219) & Successes (181) & Try 03 (100) & All (400) \\
+    \midrule
+    \ev{ball\_removed}                  & 203 & 181 & 99 & 384 \\
+    \ev{key\_picked}                    & 185 & 181 & 99 & 366 \\
+    \ev{at\_door\_with\_key}            &  26 & 181 & 98 & 207 \\
+    \ev{door\_opened}                   &  20 & 181 & 98 & 201 \\
+    \ev{entered\_room2}                 &  13 & 181 & 98 & 194 \\
+    \ev{reached\_goal}                  &   0 & 181 & 98 & 181 \\
+    \midrule
+    \ev{back\_to\_room1}                &   5 &   4 &  0 &   9 \\
+    \ev{dropped\_key\_locked\_unblocked} & 102 &  23 &  2 & 125 \\
+    \ev{closed\_door\_in\_room1}        &   1 &   0 &  0 &   1 \\
+    \ev{ball\_put\_back}                &  34 &   4 &  1 &  38 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{The scored pairs}\label{sec:groupc-pairs}
+
+\file{real\_all} scores all 194 unlabelled pairs (\cref{tab:groupc-pairs}). Of the 191 pairs of two failures, 87 are
+decided by score and 104 are \var{Equal} (both clips score the same: 94 pairs at score 1 and 10 at score 2). The two
+pairs of \file{traj05\_09\_00}, a success on its 100th step with one penalty (score 5), against failures scoring 0 and
+1, go to the success; the two successes of 43 steps on layout \file{traj08\_00} both score 6 and are \var{Equal}. No
+scored pair is decided by \var{goal} or \var{length}. \file{real\_pretrain\_all} leaves out try 03 and scores the 190
+unlabelled pairs among tries 00 to 02: the same pairs except the 4 that involve a try 03 clip, all four between two
+failures. \Cref{tab:groupc-ff} gives the score pairs of the failure pairs decided by score.
+
+\begin{table}[htbp]
+  \centering
+  \caption{The scored pairs of \file{real\_all} and \file{real\_pretrain\_all} by category, reason and label
+    (\file{scored\_pairs.csv}).}
+  \label{tab:groupc-pairs}
+  \small
+  \begin{tabular}{@{}ll rrrr c rrrr@{}}
+    \toprule
+    & & \multicolumn{4}{c}{\file{real\_all}} & & \multicolumn{4}{c}{\file{real\_pretrain\_all}} \\
+    \cmidrule(lr){3-6}\cmidrule(lr){8-11}
+    Category & Reason & \var{Left} & \var{Right} & \var{Equal} & Pairs & & \var{Left} & \var{Right} & \var{Equal} & Pairs \\
+    \midrule
+    \var{FF} & \var{score} & 40 & 47 &   0 &  87 & & 38 & 47 &   0 &  85 \\
+    \var{FF} & \var{equal} &  0 &  0 & 104 & 104 & &  0 &  0 & 102 & 102 \\
+    \var{SF} & \var{score} &  2 &  0 &   0 &   2 & &  2 &  0 &   0 &   2 \\
+    \var{SS} & \var{equal} &  0 &  0 &   1 &   1 & &  0 &  0 &   1 &   1 \\
+    \midrule
+    All & & 42 & 47 & 105 & 194 & & 40 & 47 & 103 & 190 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{table}[htbp]
+  \centering
+  \caption{The 87 pairs of two failures that \file{real\_all} decides by score, by the higher and the lower score.}
+  \label{tab:groupc-ff}
+  \small
+  \begin{tabular}{@{}l rrrrrrrrrrrr r@{}}
+    \toprule
+    Higher, lower & 1, 0 & 2, 0 & 2, 1 & 3, 0 & 3, 1 & 3, 2 & 4, 0 & 4, 1 & 4, 2 & 5, 1 & 5, 3 & 5, 4 & All \\
+    \midrule
+    Pairs & 13 & 2 & 47 & 1 & 7 & 2 & 1 & 7 & 1 & 4 & 1 & 1 & 87 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+Without \code{-{}-scorer\_only}, the composed label files hold group C's rows unchanged followed by the scored
+rows: \file{real\_all} has
+$812+194=1{,}006$ rows (\var{Left} 448, \var{Right} 453, \var{Equal} 105) and \file{real\_pretrain\_all}
+$220+190=410$ rows (\var{Left} 150, \var{Right} 157, \var{Equal} 103). A scored pair weighs half a group C pair
+(one row against two) unless \code{-{}-mirror} is given (\cref{sec:compose-all}). With \code{-{}-mirror} each scored
+pair is also written as \file{<B>\_\_<A>.mp4} with the label mirrored, while the audit files stay one row per pair:
+\file{real\_all\_mirror} has $812+388=1{,}200$ rows (\var{Left} 495, \var{Right} 495, \var{Equal} 210) and
+\file{real\_pretrain\_all\_mirror} $220+380=600$ rows (\var{Left} 197, \var{Right} 197, \var{Equal} 206). These two
+are the data of the locked reward-model runs. With \code{-{}-scorer\_only} the scorer labels every within-layout pair,
+the 406 that group C labelled included, and group C's rows are not written; on the 10 pairs of
+\cref{tab:groupc-disagree} the scorer's label then replaces group C's. No run uses this mode yet.
+
+\subsection{Agreement with group C}\label{sec:groupc-agreement}
+
+On the 406 pairs that group C labelled, the rule agrees with group C on 396 (\cref{tab:groupc-agree}): on all 273
+pairs of a success and a failure, and on 123 of the 133 pairs of two successes. All 86 pairs of two successes with
+equal scores agree, since \rul{R4} also prefers the shorter clip; of the 47 decided by score, 37 agree (the
+higher-scoring clip is also the shorter) and 10 disagree. On the 110 pairs of \file{real\_pretrain\_all} the rule
+agrees on 100: the same 10 disagreements, all among tries 00 to 02.
+
+\begin{table}[htbp]
+  \centering
+  \caption{Agreement of the rule with group C on its labelled pairs, by category and by the reason the rule would
+    give.}
+  \label{tab:groupc-agree}
+  \small
+  \begin{tabular}{@{}ll rr c rr@{}}
+    \toprule
+    & & \multicolumn{2}{c}{All tries (406 pairs)} & & \multicolumn{2}{c}{Tries 00--02 (110 pairs)} \\
+    \cmidrule(lr){3-4}\cmidrule(lr){6-7}
+    Category & Reason & Pairs & Agree & & Pairs & Agree \\
+    \midrule
+    \var{SF} & \var{score}  & 271 & 271 & & 56 & 56 \\
+    \var{SF} & \var{goal}   &   2 &   2 & &  2 &  2 \\
+    \var{SS} & \var{length} &  86 &  86 & & 32 & 32 \\
+    \var{SS} & \var{score}  &  47 &  37 & & 20 & 10 \\
+    \midrule
+    All & & 406 & 396 (0.975) & & 110 & 100 (0.909) \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\paragraph{The 10 disagreements} (\cref{tab:groupc-disagree}) are pairs of two successes on 6 layouts in which
+group C preferred the shorter clip and the scorer the one with fewer penalties. In every one the shorter clip dropped the key with the door
+locked and the blocking cell empty. In 8 it has no other penalty (score 5) and the longer clip none (score 6); in the
+other 2, \file{traj03\_01\_02} also went back to the first room after entering the second (score 4), against a clip
+without a penalty (6) and one that also dropped the key (5). They are the cases in which ``shorter'' and ``cleaner''
+differ; a length rule cannot see the penalty.
+
+\begin{table}[htbp]
+  \centering
+  \caption{The 10 labelled pairs on which the rule and group C disagree. Group C prefers the shorter clip, the rule
+    the higher score. Penalties: \code{dk} \ev{dropped\_key\_locked\_unblocked}, \code{b1} \ev{back\_to\_room1}.}
+  \label{tab:groupc-disagree}
+  \small
+  \begin{tabular}{@{}l l rrl l rrl@{}}
+    \toprule
+    & \multicolumn{4}{c}{Preferred by group C} & \multicolumn{4}{c}{Preferred by the rule} \\
+    \cmidrule(lr){2-5}\cmidrule(lr){6-9}
+    Layout & Clip & Length & Score & Penalties & Clip & Length & Score & Penalties \\
+    \midrule
+    \file{traj01\_08} & \file{\_00} & 58 & 5 & \code{dk} & \file{\_02} & 93 & 6 & -- \\
+    \file{traj03\_01} & \file{\_01} & 81 & 5 & \code{dk} & \file{\_00} & 90 & 6 & -- \\
+    \file{traj03\_01} & \file{\_02} & 61 & 4 & \code{dk}, \code{b1} & \file{\_00} & 90 & 6 & -- \\
+    \file{traj03\_01} & \file{\_02} & 61 & 4 & \code{dk}, \code{b1} & \file{\_01} & 81 & 5 & \code{dk} \\
+    \file{traj03\_08} & \file{\_01} & 35 & 5 & \code{dk} & \file{\_00} & 68 & 6 & -- \\
+    \file{traj03\_08} & \file{\_01} & 35 & 5 & \code{dk} & \file{\_02} & 59 & 6 & -- \\
+    \file{traj06\_00} & \file{\_00} & 65 & 5 & \code{dk} & \file{\_02} & 79 & 6 & -- \\
+    \file{traj08\_04} & \file{\_02} & 51 & 5 & \code{dk} & \file{\_00} & 65 & 6 & -- \\
+    \file{traj08\_04} & \file{\_02} & 51 & 5 & \code{dk} & \file{\_01} & 59 & 6 & -- \\
+    \file{traj08\_07} & \file{\_01} & 62 & 5 & \code{dk} & \file{\_02} & 73 & 6 & -- \\
+    \bottomrule
+  \end{tabular}
+\end{table}

@@ -1,0 +1,72 @@
+% The point-based evaluator of BlockedUnlockPickup clips (semantic_prefs), applied to group C's real preference data.
+% Build: ~/installations/miniconda3/envs/latex/bin/tectonic evaluator.tex  (from this folder)
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=2.3cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs,tabularx,longtable,array,multirow}
+\usepackage{algorithm}
+\usepackage[noend]{algpseudocode}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta}
+\usepackage[hidelinks]{hyperref}
+\usepackage{cleveref}
+% Unique hyperref anchors for algorithm line numbers (they restart in every algorithm)
+\makeatletter
+% \_ allows a line break after it (no hyphen is added), so that long identifiers and paths can wrap
+\DeclareRobustCommand{\_}{\ifmmode\nfss@text{\textunderscore}\else\textunderscore\allowbreak\fi}
+\def\theHALG@line{\arabic{algorithm}.\arabic{ALG@line}}
+\makeatother
+% Captions sit above tables: leave a gap between a caption and the table's top rule
+\setlength{\belowcaptionskip}{4pt}
+% Long paths and identifiers: let TeX stretch a line rather than overflow the margin
+\setlength{\emergencystretch}{3em}
+
+% Shared notation
+\newcommand{\ev}[1]{\texttt{#1}}          % an event name, e.g. \ev{key\_picked} (escape underscores)
+\newcommand{\var}[1]{\texttt{#1}}         % a value of a column, e.g. a label or a reason
+\newcommand{\rul}[1]{\textsf{#1}}         % a label rule, e.g. \rul{R1}
+\newcommand{\stg}[1]{\textbf{\textsf{#1}}} % a stage of the main line, e.g. \stg{B}
+\newcommand{\file}[1]{\texttt{#1}}        % a path or file name
+\newcommand{\code}[1]{\texttt{#1}}        % code identifier
+\newcommand{\Score}{\operatorname{score}}
+\newcommand{\Succ}{\operatorname{succ}}
+\newcommand{\Len}{\operatorname{len}}
+
+\title{A point-based evaluator for preference labels\\ in MiniGrid BlockedUnlockPickup}
+\author{}
+\date{\today}
+
+\begin{document}
+\maketitle
+\begin{abstract}
+% Numbers: the group C label file (crowdsourcing-platform/label-studio/data/cgroup/labels/preferences_raw.csv) checked
+% against the npz files of test/0/traj_data, and the audit files of test/0/real_all and test/0/real_pretrain_all
+% (reproduced byte for byte by a read-only replay with the current code, 2026-10-23).
+Group C's preference data for MiniGrid BlockedUnlockPickup labels 406 of the 600 pairs of clips played on the same
+layout, and every one of its 812 rows prefers the shorter clip. The 194 pairs it leaves unlabelled are all ties in
+length, 191 of them between two failures cut at 100 steps, so a rule based on length cannot rank them. The
+evaluator in \file{semantic\_prefs} labels them from task progress instead. Each real clip is replayed from the seed
+of its layout, the replay must reproduce the stored observations and rewards, and an annotator detects six milestones
+(+1 each) and four penalties ($-1$ each) on the environment state, each counted once. A label rule turns the scores of
+two clips into a preference: a success beats a failure, then the higher score wins, two failures with equal scores are
+Equal, and of two successes with equal scores the shorter wins. On the 406 labelled pairs the rule agrees with group C
+on 396; the 10 disagreements are pairs of successes in which group C preferred the shorter clip and the scorer the
+clip with fewer penalties. The tool writes the scorer's labels next to group C's as preference folders for
+\file{train\_rm.py}: \file{real\_all} (194 scored pairs: 89 decided by score and 105 Equal) and
+\file{real\_pretrain\_all} (without the trained checkpoint's try 03: 190 scored pairs). With \code{-{}-mirror} each
+scored pair is also written in the reverse order (\file{real\_all\_mirror}, \file{real\_pretrain\_all\_mirror}: the data
+of the locked reward-model runs), and with \code{-{}-scorer\_only} the scorer labels every within-layout pair and
+group C's rows are left out.
+\end{abstract}
+\tableofcontents
+
+\input{sections/overview}
+\input{sections/scorer}
+\input{sections/labels}
+\input{sections/replay}
+\input{sections/compose}
+\input{sections/groupc}
+\input{sections/usage}
+\end{document}

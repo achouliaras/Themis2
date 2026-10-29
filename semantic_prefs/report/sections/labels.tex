@@ -1,0 +1,54 @@
+% The label rule. Sources: semantic_prefs/labels.py (label, category, LABELS, REASONS, CATEGORIES),
+% semantic_prefs/compose.py (the agreement in compose_all_pairs), src/algo/reward_models/rm_trainer.py (label_mapping)
+% and src/algo/reward_models/mlp_ensemble.py (the preference loss).
+\section{The label rule}\label{ch:labels}
+
+\code{labels.label(a, b)} gives the label and the reason of the pair A${}={}$\code{a}, B${}={}$\code{b} from the
+success, score and length of the two clips (\cref{alg:labels}). The rules apply in order:
+\begin{description}[leftmargin=0pt,nosep]
+  \item[\rul{R1}] A clip that reaches the goal is preferred to one that does not. The reason is \var{score} if the
+    success also scores higher, and \var{goal} otherwise.
+  \item[\rul{R2}] Otherwise (both succeed or both fail) the higher score wins, with the reason \var{score}.
+  \item[\rul{R3}] Two failures with equal scores are \var{Equal}, with the reason \var{equal}.
+  \item[\rul{R4}] Of two successes with equal scores, the shorter clip wins (\var{length}); equal lengths are
+    \var{Equal} (\var{equal}).
+\end{description}
+The labels are the reward-model trainer's: \var{Left} prefers A, \var{Right} prefers B, and \var{Equal} is a tie
+(group C's file uses only \var{Left} and \var{Right}; only the rule writes \var{Equal}). The trainer maps them to $0$, $1$ and $0.5$, the probability that B is preferred
+(\code{label\_mapping} in \file{rm\_trainer.py}).
+
+Success comes first because the task is defined by it: a success always scores $6$ minus its penalties, so it can
+score no higher than a failure only after a penalty, and rule \rul{R1} still prefers it (reason \var{goal}). Length
+decides only between two successes of equal score. Between two failures it never decides: a failure is cut at 100
+steps, whatever its progress, so its length carries no information. The reasons are \var{score}, \var{goal},
+\var{length} and \var{equal} (\code{REASONS}).
+
+\begin{algorithm}[htbp]
+  \caption{The label rule, \code{labels.label(a, b)}.}
+  \label{alg:labels}
+  \begin{algorithmic}[1]
+    \If{$\Succ(a)\neq\Succ(b)$} \Comment{\rul{R1}}
+      \State $w,l \gets (a,b)$ if $\Succ(a)$ else $(b,a)$
+      \State \Return (\var{Left} if $\Succ(a)$ else \var{Right}, \var{score} if $\Score(w)>\Score(l)$ else \var{goal})
+    \EndIf
+    \If{$\Score(a)\neq\Score(b)$} \Comment{\rul{R2}}
+      \State \Return (\var{Left} if $\Score(a)>\Score(b)$ else \var{Right}, \var{score})
+    \EndIf
+    \If{not $\Succ(a)$} \Return (\var{Equal}, \var{equal}) \Comment{\rul{R3}}
+    \EndIf
+    \If{$\Len(a)\neq\Len(b)$} \Return (\var{Left} if $\Len(a)<\Len(b)$ else \var{Right}, \var{length})
+      \Comment{\rul{R4}}
+    \EndIf
+    \State \Return (\var{Equal}, \var{equal})
+  \end{algorithmic}
+\end{algorithm}
+
+\code{labels.category(a, b)} is \var{SS}, \var{SF} or \var{FF} by the number of successes in the pair (two, one or
+none).
+
+\paragraph{Agreement.}\label{sec:labels-agreement} On the pairs that group C labelled, \code{compose all\_pairs} reports how often the rule agrees
+with group C, overall and per category. A pair agrees when the rule gives each of its rows' labels: the rule's label
+for a row \file{<A>\_\_<B>.mp4}, and its mirror image (\var{Left} and \var{Right} swapped) for a row
+\file{<B>\_\_<A>.mp4}. Since group C's labels prefer the shorter clip, the rule agrees with them on every labelled pair of a success and a
+failure (the shorter clip is the success, \rul{R1}), and on a pair of two successes unless the shorter one scores
+lower, that is, incurred more distinct penalties (\rul{R2}; with equal scores \rul{R4} also prefers the shorter).

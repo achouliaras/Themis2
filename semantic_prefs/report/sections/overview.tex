@@ -1,0 +1,70 @@
+% Purpose: group C's real preference data, what its labels express and which pairs they leave out.
+% Sources: the label file (crowdsourcing-platform/label-studio/data/cgroup/labels/preferences_raw.csv: 812 rows,
+% columns filename, label, iteration, round; labels Left 406, Right 406) checked against the npz files of
+% logs/MiniGrid-BlockedUnlockPickup-v0/PPO/AEGIS_C_group/test/0/traj_data (400 clips; length = first done + 1).
+\section{Purpose}\label{ch:overview}
+
+\subsection{Group C's preference data}\label{sec:overview-data}
+
+The real preference data of BlockedUnlockPickup belongs to group C. Its clips are in
+\file{test/\allowbreak 0/\allowbreak traj\_data} of the group folder
+\file{logs/\allowbreak MiniGrid-BlockedUnlockPickup-v0/\allowbreak PPO/\allowbreak AEGIS\_C\_group}: 400 files
+\file{traj\{RR\}\_\{EE\}\_\{TT\}.npz}, for 10 runs (\code{RR}), 10 layouts per run (\code{EE}) and 4 tries per
+layout (\code{TT}), which makes 100 layouts. The four tries of a layout start from the same state. Tries 00 to 02 are clips
+of pretraining (the \emph{pretrain} clips). Try 03 holds demonstration-like clips of the trained checkpoint: 98 of its 100 clips reach
+the goal, against 31, 25 and 27 of tries 00, 01 and 02. In total 181 clips reach the goal, in 16 to 100 steps (median
+33). The other 219 are cut at 100 steps. The clips hold 29{,}882 steps.
+
+Group C's label file, \file{cgroup/\allowbreak labels/\allowbreak preferences\_raw.csv} in the labelling platform's
+data folder (\file{crowdsourcing-platform/\allowbreak label-studio/\allowbreak data}), has 812 rows with the columns \code{filename}, \code{label},
+\code{iteration} and \code{round}. A row \file{<A>\_\_<B>.mp4} with label \var{Left} prefers A, and one with
+\var{Right} prefers B. The rows are 406 pairs of two tries of the same layout, each stored in both orders with
+mirrored labels. No row is \var{Equal}, no labelled pair has two clips of equal length, and in all 812 rows the
+shorter clip is the preferred one. Every labelled pair contains at least one success: 273 pairs are a success
+against a failure and 133 are two successes. Since every failure lasts 100 steps, a pair of two failures has no
+shorter clip.
+
+\subsection{The unlabelled pairs}\label{sec:overview-unlabelled}
+
+A layout's 4 tries form 6 pairs, so the 100 layouts have 600 within-layout pairs; group C labelled 406 of them
+(\cref{tab:overview-pairs}). The 194 that it did not label are all ties in length:
+\begin{itemize}[nosep]
+  \item 191 pairs of two failures, both cut at 100 steps;
+  \item 2 pairs of \file{traj05\_09\_00}, which reaches the goal on its 100th step, with a failure of its layout;
+  \item 1 pair of two successes of 43 steps (\file{traj08\_00\_00} and \file{traj08\_00\_01}).
+\end{itemize}
+A rule that prefers the shorter clip cannot rank any of them. In particular, no pair of two failures is labelled,
+although 219 of the 400 clips fail; 190 of the 194 unlabelled pairs are between two pretraining tries.
+
+\begin{table}[htbp]
+  \centering
+  \caption{Within-layout pairs of group C's clips by the tries they pair: labelled by group C (each stored in two
+    rows) and unlabelled.}
+  \label{tab:overview-pairs}
+  \small
+  \begin{tabular}{@{}lrrrrrrr@{}}
+    \toprule
+    Tries & 00--01 & 00--02 & 00--03 & 01--02 & 01--03 & 02--03 & All \\
+    \midrule
+    Labelled pairs   & 36 & 39 & 99 & 35 & 98 & 99 & 406 \\
+    Unlabelled pairs & 64 & 61 &  1 & 65 &  2 &  1 & 194 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{What the evaluator does}\label{sec:overview-evaluator}
+
+The evaluator labels the unlabelled pairs from task progress. It replays every real clip from the seed of its
+layout and checks that the replay reproduces the clip (\cref{ch:replay}), annotates the replay with a scorer of
+milestones and penalties (\cref{ch:scorer}), and labels each unlabelled pair with a fixed rule on the two scores
+(\cref{ch:labels}). The command \code{compose} writes a preference folder that \file{train\_rm.py} reads in place of
+group C's (\cref{ch:compose}): group C's rows and the scorer's rows for the unlabelled pairs (optionally in both
+orders), or with \code{-{}-scorer\_only} the scorer's rows for every within-layout pair. \Cref{ch:groupc} reports what it produces on
+group C's data, including how often the rule agrees with group C on the pairs that group C labelled, and
+\cref{ch:usage} the commands and tests.
+
+The package \file{semantic\_prefs} consists of four modules: \file{env.py} (the environment, whose import registers the
+repository's MiniGrid environments; MiniGrid's action ids; the layout of a seed, the seed of a real clip and the scene
+fixed at reset), \file{annotator.py} (the state facts, the events, the
+\code{Annotator} and \code{replay}), \file{labels.py} (the label rule) and \file{compose.py} (the replay verification
+and the composers).
