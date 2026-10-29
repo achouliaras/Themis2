@@ -10,7 +10,8 @@ from matplotlib import pyplot as plt
 from src.algo.buffers.ppo_buffer import PPORolloutBuffer
 from src.algo.buffers.preference_buffer import rl_next_inputs
 from src.algo.reward_models.mlp_ensemble import MLPEnsemble
-from src.utils.loggers import StatisticsLogger, LocalLogger
+from src.env.subproc_vec_env import set_obs_options, obs_options_changed
+from src.utils.loggers import StatisticsLogger, LocalLogger, progress_line
 from src.utils.common_func import set_random_seed
 from src.utils.enum_types import ModelType, EnvSrc
 
@@ -210,11 +211,12 @@ class PPORollout(BaseAlgorithm):
             self._last_obs = self._last_obs["rgb"]
 
         if self.env_source == EnvSrc.MiniGrid:
-            # Set advanced options for MiniGrid envs
-            self.env.can_see_walls = self.can_see_walls
-            self.env.image_noise_scale = self.image_noise_scale
-            self.env.image_rng = np.random.default_rng(seed=self.run_id + 1313)                    
-            
+            # Set advanced options for MiniGrid envs (on the CustomSubprocVecEnv inside SB3's wrappers), so that they
+            # apply from the first observations of the reset below. One noise generator per trainer: a later learn
+            # call (e.g. pretraining, then training) continues its stream instead of replaying the same noise
+            if getattr(self, "_image_rng", None) is None:
+                self._image_rng = np.random.default_rng(seed=self.run_id + 1313)
+            set_obs_options(self.env, self.can_see_walls, self.image_noise_scale, image_rng=self._image_rng)
             self._last_obs = self.env.reset()
 
             # Init variables for logging
@@ -226,6 +228,8 @@ class PPORollout(BaseAlgorithm):
             self.global_reward_map_nums = np.zeros([self.width, self.height], dtype=np.int32)
             self.global_value_map_sums = np.zeros([self.width, self.height], dtype=np.float64)
             self.global_value_map_nums = np.zeros([self.width, self.height], dtype=np.int32)
+        elif obs_options_changed(self.can_see_walls, self.image_noise_scale):
+            raise ValueError("--can_see_walls=0 and --image_noise_scale>0 are only supported for MiniGrid envs")
 
         self.global_episode_rewards = np.zeros(self.n_envs, dtype=np.float32)
         self.global_episode_true_rewards = np.zeros(self.n_envs, dtype=np.float32)
@@ -903,13 +907,22 @@ class PPORollout(BaseAlgorithm):
             # ppo_rollout_buffer.include_true_rewards
             ppo_rollout_buffer.compute_rm_rewards()
         ppo_rollout_buffer.compute_intrinsic_rewards(num_timesteps=self.num_timesteps, total_timesteps=self.total_timesteps+self.num_timesteps_completed)
-        ppo_rollout_buffer.compute_returns_and_advantage(new_values, dones)
+        # With --rm_critic_calibration, the first rollout with a reward model fits the critic's level to the new
+        # rewards (the critic and the advantage statistics come from pretraining), see `compute_returns_and_advantage`
+        calibrate = reward_model is not None and getattr(self, 'rm_critic_calibration', False) \
+            and not getattr(self, '_rm_critic_calibrated', False)
+        offset = ppo_rollout_buffer.compute_returns_and_advantage(new_values, dones, calibrate_critic=calibrate)
+        if calibrate:
+            with th.no_grad():
+                self.policy.value_net.bias += offset
+            self._rm_critic_calibrated = True
+            print(f"Critic calibrated to the reward model: value offset {offset:+.4f}")
         self._sum_used_rewards(ppo_rollout_buffer)
-        self._drift_row = self._drift_metrics(drift) if drift is not None else None
+        self._drift_row = self._drift_metrics(drift, offset if calibrate else None) if drift is not None else None
         callback.on_rollout_end()
         return True
 
-    def _drift_metrics(self, drift: dict) -> dict:
+    def _drift_metrics(self, drift: dict, critic_offset: Optional[float]) -> dict:
         """
         The drift.csv row of a rollout with a reward model (no true reward needed):
           memory_rel            sum of ||h_agent - h_ref|| over sum of ||h_ref||: the agent's GRU memories against
@@ -920,6 +933,7 @@ class PPORollout(BaseAlgorithm):
           rm_reward_mean/std/pos_share  the RM's raw per-step reward on the rollout
           rm_reward_mean_z      (mean - mean of the first rollout with this RM) / std of that rollout
           rm_disagreement       mean variance of the RM members' rewards
+          critic_calibration_offset  the value offset of --rm_critic_calibration, at the rollout it was applied
         """
         rewards = np.concatenate(drift['rewards']) if drift['rewards'] else np.array([np.nan])
         mean, std = float(np.mean(rewards)), float(np.std(rewards))
@@ -938,6 +952,8 @@ class PPORollout(BaseAlgorithm):
             "drift/rm_reward_mean_z": (mean - base_mean) / base_std if base_std > 0 else np.nan,
             "drift/rm_disagreement": float(np.mean(np.concatenate(drift['disagreements']))) if drift['disagreements'] else np.nan,
         }
+        if critic_offset is not None:
+            row["drift/critic_calibration_offset"] = critic_offset
         return row
 
     def _sum_used_rewards(self, buffer: PPORolloutBuffer) -> None:
@@ -1038,15 +1054,8 @@ class PPORollout(BaseAlgorithm):
             int_rew_mean = self.rollout_used_int_rew_mean
             true_rew_mean = self.rollout_sum_true_rewards / (self.rollout_done_episodes + 1e-8)
             # int_rew_str = f"0.0 ({int_rew_mean:.3f})" if self.int_rew_decay else f"{int_rew_mean:.6f}"
-            print(f'--RL-- '
-                  f'run: {self.run_id:2d}, '
-                  f'iters: {self.iteration}, '
-                  f'frames: {self.num_timesteps}, '
-                  f'rew: {rew_mean:.6f}, '
-                  f'int_rew: {int_rew_mean:.6f}, '
-                  f'true_rew: {true_rew_mean:.6f}, '
-                  f'rollout: {collect_end_time - collect_start_time:.3f} sec, '
-                  f'train: {train_end_time - train_start_time:.3f} sec')
+            print(progress_line(self.run_id, self.iteration, self.num_timesteps, rew_mean, int_rew_mean, true_rew_mean,
+                                collect_end_time - collect_start_time, train_end_time - train_start_time))
         callback.on_training_end()
         return self
 
@@ -1092,7 +1101,8 @@ class PPORollout(BaseAlgorithm):
         ])
         # The KL reference policy is saved as its parameters (the module itself is not part of the data)
         exclude_list = list(exclude) if exclude is not None else []
-        exclude_list.extend(["_kl_ref_policy", "_last_rm_mems", "_last_ref_mems", "_drift_row", "_drift_quantiles_row"])
+        exclude_list.extend(["_kl_ref_policy", "_last_rm_mems", "_last_ref_mems", "_drift_row", "_drift_quantiles_row",
+                             "_image_rng"])
         # Non-parameter state of the IR model (e.g. AEGIS/DEIR observation queue, running statistics)
         int_rew_model = getattr(self.policy, "int_rew_model", None)
         self._int_rew_model_state = int_rew_model.get_checkpoint_state() if int_rew_model is not None else None

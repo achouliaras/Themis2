@@ -28,9 +28,9 @@ def pad_to_max_length(arr_list, pad_value=0.0):
 
 def recorded_next_valid(rewards: np.ndarray, dones: np.ndarray) -> np.ndarray:
     """
-    Whether the next observation of each step of a recorded clip is the step's outcome. The recorders
-    (src/generate_trajectories.py, semantic_prefs) store the VecEnv's next observation, which after an episode the env
-    ended is the next episode's reset observation. With MiniGrid clips shorter than the time limit, the env ends an
+    Whether the next observation of each step of a recorded clip is the step's outcome. The recorder
+    (src/generate_trajectories.py) stores the VecEnv's next observation, which after an episode the env ended is the
+    next episode's reset observation. With MiniGrid clips shorter than the time limit, the env ends an
     episode only on a success, the only step with a positive reward; a clip the recorder cut keeps its true next
     observation (its last done is set by the recorder).
     """
@@ -219,13 +219,18 @@ class PreferenceBuffer(BaseBuffer):
             )
 
 
-    def get(self, batch_size: Optional[int] = None) -> Generator[PreferenceBufferSamples, None, None]:
+    def get(self, batch_size: Optional[int] = None, shuffle: bool = True) -> Generator[PreferenceBufferSamples, None, None]:
+        """
+        Batches of the prepared pairs. With shuffle (training), the pairs are in a new random order at each call; without
+        (validation), they are in their stored order and no numpy random number is drawn, so that every call yields
+        the same batches.
+        """
         num_generated_pairs = self.labels_array.shape[0]
 
         if batch_size is None:
             batch_size = min(num_generated_pairs // 4, 64) # 64 pairs per batch or 4 minibatches
 
-        indices = np.random.permutation(num_generated_pairs)
+        indices = np.random.permutation(num_generated_pairs) if shuffle else np.arange(num_generated_pairs)
         
         start_idx = 0
         end_idx = num_generated_pairs

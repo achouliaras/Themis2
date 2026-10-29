@@ -13,6 +13,7 @@ import warnings
 from minigrid.core.world_object import Key, Door, Goal
 from src.algo.buffers.preference_buffer import PreferenceBuffer, rl_next_inputs
 from src.algo.reward_models.mlp_ensemble import MLPEnsemble
+from src.env.subproc_vec_env import set_obs_options, obs_options_changed
 from src.utils.loggers import StatisticsLogger, LocalLogger
 from src.utils.common_func import set_random_seed
 from src.utils.enum_types import ModelType, EnvSrc
@@ -201,11 +202,12 @@ class RewardModelTrainer(BaseAlgorithm):
             self._last_obs = self._last_obs["rgb"]
 
         if self.env_source == EnvSrc.MiniGrid:
-            # Set advanced options for MiniGrid envs
-            self.env.can_see_walls = self.can_see_walls
-            self.env.image_noise_scale = self.image_noise_scale
-            self.env.image_rng = np.random.default_rng(seed=self.run_id + 1313)                    
-            
+            # Set advanced options for MiniGrid envs (on the CustomSubprocVecEnv inside SB3's wrappers), so that they
+            # apply from the first observations of the reset below. One noise generator per trainer, so that every
+            # reward-learning round draws new noise; seeded apart from the agent's env (run_id + 1313)
+            if getattr(self, "_image_rng", None) is None:
+                self._image_rng = np.random.default_rng(seed=self.run_id + 1314)
+            set_obs_options(self.env, self.can_see_walls, self.image_noise_scale, image_rng=self._image_rng)
             self._last_obs = self.env.reset()
 
             # Init variables for logging
@@ -217,6 +219,8 @@ class RewardModelTrainer(BaseAlgorithm):
             self.global_reward_map_nums = np.zeros([self.width, self.height], dtype=np.int32)
             self.global_value_map_sums = np.zeros([self.width, self.height], dtype=np.float64)
             self.global_value_map_nums = np.zeros([self.width, self.height], dtype=np.int32)
+        elif obs_options_changed(self.can_see_walls, self.image_noise_scale):
+            raise ValueError("--can_see_walls=0 and --image_noise_scale>0 are only supported for MiniGrid envs")
 
         self.global_episode_rewards = np.zeros(self.n_envs, dtype=np.float32)
         self.global_episode_intrinsic_rewards = np.zeros(self.n_envs, dtype=np.float32)
@@ -706,7 +710,7 @@ class RewardModelTrainer(BaseAlgorithm):
                              preference_path: str,
                              traj_data_subdir: str = "traj_data",
     ) -> None:
-        # The trajectories are in data_path/traj_data_subdir (e.g. synth_traj_data for the synthetic dataset)
+        # The trajectories are in data_path/traj_data_subdir (default traj_data)
         data_input_path = os.path.join(data_path, traj_data_subdir)
         preferences_input_path = os.path.join(preference_path, "labels/preferences_raw.csv")
 
@@ -811,6 +815,9 @@ class RewardModelTrainer(BaseAlgorithm):
                          tb_log_name: str = "CustomOnPolicyAlgorithm", 
                          reset_num_timesteps: bool = True,
     ) -> None:    
+        if obs_options_changed(self.can_see_walls, self.image_noise_scale):
+            # The recorded clips are used as stored: an RM trained on them would not see what the agent sees
+            raise ValueError("--can_see_walls=0 and --image_noise_scale>0 are not applied to recorded preference clips")
         if curr_iter is None:
             self.iteration = 0
         else:
@@ -883,7 +890,24 @@ class RewardModelTrainer(BaseAlgorithm):
     def init_encoder_from_rl_policy(self, rl_policy: ActorCriticPolicy) -> None:
         self.policy.init_encoder_from_rl_policy(rl_policy)
 
+    def validation_loss(self) -> float:
+        """
+        The preference loss of the reward model on the validation pairs: the mean of the pairs' losses. Each batch's
+        loss (`MLPEnsemble.evaluate`) is the mean over its pairs of the BCE of the members' mean returns (padding steps
+        add nothing), so it is weighted by its number of pairs: the short last batch does not weigh more than the
+        others, and the loss does not depend on the batch size. The pairs are taken in a fixed order (no shuffling,
+        no random number drawn), so that a model has the same validation loss at every epoch.
+        """
+        loss_sum, num_pairs = 0.0, 0
+        for val_traj_data in self.val_buffer.get(self.reward_batch_size, shuffle=False):  # separate validation buffer
+            val_loss, _, _ = self.policy.evaluate(val_traj_data)
+            batch_pairs = val_traj_data.labels.shape[0]
+            loss_sum += val_loss.item() * batch_pairs
+            num_pairs += batch_pairs
+        return loss_sum / num_pairs
+
     def train(self, timestep_log: int) -> None:
+        # Keeps the model of the epoch with the lowest validation loss (`validation_loss`)
         best_val_loss = float('inf')
         epochs_no_improve = 0
         patience = 10  # you can make this configurable
@@ -898,26 +922,26 @@ class RewardModelTrainer(BaseAlgorithm):
             self.training_stats = StatisticsLogger(mode='train')
             # --- Training phase ---
             self.policy.train()
+            batch_pairs = []
             for traj_data in self.preference_buffer.get(self.reward_batch_size):
                 self.policy.optimize(traj_data=traj_data, stats_logger=self.training_stats)
+                batch_pairs.append(traj_data.labels.shape[0])
+            # Mean over the training pairs of the epoch (each batch's loss, a mean over its pairs, weighted by its
+            # number of pairs); logging only
             train_losses=self.training_stats.data['rew_model_loss']
-            avg_train_loss = sum(train_losses) / len(train_losses)
+            avg_train_loss = float(np.average(train_losses, weights=batch_pairs))
             
             # --- Validation phase ---
             # In eval mode, so that the validation data neither uses nor updates the batch statistics of the
             # normalisation layers
             self.policy.eval()
-            val_losses = []
-            for val_traj_data in self.val_buffer.get(self.reward_batch_size):  # separate validation buffer
-                val_loss, _, _ = self.policy.evaluate(val_traj_data)
-                val_losses.append(val_loss.item())
-            avg_val_loss = sum(val_losses) / len(val_losses)
+            avg_val_loss = self.validation_loss()
 
             if self.verbose>0 and epoch % log_frequency == 0: 
                 print(f"[Epoch {epoch+1}/{self.reward_epochs}] Train loss: {avg_train_loss:.6f}, Val loss: {avg_val_loss:.6f}")
 
             # --- Early stopping check ---
-            if avg_val_loss < best_val_loss:  # small threshold to avoid noise
+            if avg_val_loss < best_val_loss:  # strictly lower: on a tie, the earlier epoch is kept
                 best_val_loss = avg_val_loss
                 epochs_no_improve = 0
                 best_model_state = {
@@ -972,6 +996,7 @@ class RewardModelTrainer(BaseAlgorithm):
             "preference_buffer",
             "val_buffer",
             "rl_policy",
+            "_image_rng",
         ])
         super(RewardModelTrainer, self).save(path, include=include_list, exclude=exclude_list)
 

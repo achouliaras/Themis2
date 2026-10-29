@@ -4,6 +4,14 @@ from typing import Any
 from torch import Tensor
 
 
+def progress_line(run_id, iteration, frames, rew, int_rew, true_rew, rollout_time, train_time) -> str:
+    """The `--RL--` console line: fixed-width fields with a reserved sign position, so that negative values do not
+    shift the rest of the line."""
+    return (f'--RL-- run: {run_id:2d}, iters: {iteration:4d}, frames: {frames:8d}, '
+            f'rew: {rew: 11.6f}, int_rew: {int_rew: 10.6f}, true_rew: {true_rew: 9.6f}, '
+            f'rollout: {rollout_time:7.3f} sec, train: {train_time:7.3f} sec')
+
+
 class StatisticsLogger:
 
     def __init__(self, mode: str = ""):

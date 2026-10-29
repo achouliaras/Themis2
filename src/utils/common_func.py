@@ -25,6 +25,15 @@ def bkdr_hash(inputs, seed=131, mask=0x7fffffff):
     return res
 
 
+REDRAW_SEED_OFFSET = 100_000  # far from every run_id, so that no redraw reuses another run's seed
+
+
+def run_seed(run_id: int, redraw: int = 0) -> int:
+    """The global seed of a run (network initialisation, action sampling): its run_id, or with --redraw K > 0 another
+    draw of them. The environments keep the run_id's seeds, so the run plays the same layouts."""
+    return run_id + REDRAW_SEED_OFFSET * redraw
+
+
 def normalize_rewards(norm_type, rewards, mean, std, eps=1e-5):
     """
     Normalize the input rewards using a specified normalization method (norm_type).

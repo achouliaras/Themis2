@@ -4,4 +4,5 @@
 /wandb
 *.png
 *.mp4
+*.out
 .pytest_cache/

@@ -84,6 +84,8 @@ def ppo_options(func):
                      help='[PPO] Linear / exponential KL schedules: samples over which the coefficient is annealed (0: the training phase)'),
         click.option('--kl_final_ratio', default=0.01, type=float,
                      help='[PPO] Exponential KL schedule: final coefficient as a fraction of --kl_coef'),
+        click.option('--rm_critic_calibration', default=0, type=int,
+                     help='[PPO] At the first rollout with a reward model, shift the critic\'s output to the level of the RM rewards (the offset that makes the mean TD error zero) and restart the advantage statistics from that rollout, instead of keeping those of pretraining (0: off; only runs with a reward model are affected)'),
     ])
 
 
@@ -235,6 +237,7 @@ def get_ppo_trainer_kwargs(config, policy_kwargs, env, **overrides) -> dict:
         kl_horizon=getattr(config, 'kl_horizon', 10000),
         kl_anneal_steps=getattr(config, 'kl_anneal_steps', 0) or get_training_phase_steps(config),
         kl_final_ratio=getattr(config, 'kl_final_ratio', 0.01),
+        rm_critic_calibration=bool(getattr(config, 'rm_critic_calibration', 0)),
     ))
     trainer_kwargs.update(overrides)
     return trainer_kwargs

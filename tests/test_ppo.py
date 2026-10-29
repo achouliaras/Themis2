@@ -4,6 +4,7 @@ import gymnasium as gym
 import numpy as np
 import pytest
 import torch as th
+from stable_baselines3.common.save_util import load_from_zip_file
 from torch import nn
 
 from src.algo.buffers.ppo_buffer import PPORolloutBuffer
@@ -219,8 +220,58 @@ def test_learn_with_subproc_vec_env():
         model = make_trainer(env, ModelType.DEIR)
         model.learn(total_timesteps=2 * N_STEPS * 2)
         assert model._n_updates > 0
+        # The default observation options: the observations are those of the env (integer-valued, with walls)
+        assert model.env.venv is env and env.can_see_walls is True and env.image_noise_scale == 0.0
+        obs = model.ppo_rollout_buffer.observations
+        assert (obs == np.round(obs)).all() and (obs[..., 0, :, :] == 2).any()
     finally:
         env.close()
+
+
+def test_learn_with_invisible_walls():
+    # --can_see_walls=0 reaches the CustomSubprocVecEnv inside SB3's VecTransposeImage, from the first observations
+    env = make_minigrid_env(vec_env_cls=CustomSubprocVecEnv)
+    try:
+        model = make_trainer(env, ModelType.DEIR, can_see_walls=0)
+        model.learn(total_timesteps=2 * N_STEPS * 2)
+        assert model.env.venv is env and env.can_see_walls is False
+        # OBJECT_TO_IDX 'empty', 'wall' (read as 'unseen')
+        for obs in [model.ppo_rollout_buffer.observations, model._last_obs]:
+            assert not np.isin(obs[..., 0, :, :], [1, 2]).any()
+    finally:
+        env.close()
+
+
+def test_image_noise_follows_the_run_id(tmp_path):
+    env = make_minigrid_env(vec_env_cls=CustomSubprocVecEnv)
+    try:
+        first_obs = []
+        for run_id in [0, 0, 1]:
+            model = make_trainer(env, run_id=run_id, image_noise_scale=0.5)
+            model.on_training_start()
+            first_obs.append(model._last_obs)
+        np.testing.assert_array_equal(first_obs[0], first_obs[1])
+        assert not np.array_equal(first_obs[0], first_obs[2])
+        model.learn(total_timesteps=2 * N_STEPS)
+        obs = model.ppo_rollout_buffer.observations
+        assert (obs != np.round(obs)).all()
+        # A later learn call continues the trainer's noise stream (no replay of the first draws), and checkpoints
+        # do not hold the generator
+        rng = model._image_rng
+        model.on_training_start()
+        assert model._image_rng is rng and env.image_rng is rng
+        model.save(str(tmp_path / "noisy"))
+        data, _, _ = load_from_zip_file(str(tmp_path / "noisy.zip"))
+        assert "_image_rng" not in data
+    finally:
+        env.close()
+
+
+def test_obs_options_are_not_ignored(minigrid_env):
+    # A DummyVecEnv cannot apply them
+    model = make_trainer(minigrid_env, can_see_walls=0)
+    with pytest.raises(ValueError, match="CustomSubprocVecEnv"):
+        model.learn(total_timesteps=2 * N_STEPS)
 
 
 def test_pretrain_and_train_modes(minigrid_env):
@@ -553,6 +604,91 @@ def test_kl_anneal_steps_default_to_the_training_phase():
     assert get_training_phase_steps(config) == 100_000
 
 
+# ----------------------------------------------------------------------------------------------------
+# Critic calibration to a reward model, drift logging, progress line
+# ----------------------------------------------------------------------------------------------------
+
+def test_running_mean_std_restart_starts_from_the_next_batch():
+    from src.utils.running_mean_std import RunningMeanStd
+    x = np.array([[1.0, 3.0], [2.0, 5.0], [3.0, 7.0]])
+    for momentum in (0.9, None):
+        stats = RunningMeanStd(momentum=momentum)
+        stats.update(np.full((3, 2), -100.0))  # old statistics
+        stats.restart()
+        stats.update(x)
+        np.testing.assert_allclose(stats.mean, x.mean(axis=0), rtol=1e-3)
+        assert stats.var == pytest.approx(np.mean(np.square(x - x.mean(axis=0))), rel=1e-3) or momentum is None
+
+
+def test_critic_calibration_zeroes_the_mean_td_error():
+    # Rewards of -0.5 per step with a critic predicting 0: every TD error is -0.5. Shifting the values by
+    # c = sum(delta) / sum(1 - gamma * nonterminal) = -0.5 / (1 - 0.9) = -5 makes them all 0
+    buffer = make_buffer(buffer_size=4, adv_norm=2, adv_momentum=0.9)
+    buffer.advantage_stats.update(np.full((4, 1), 0.0) + np.array([[0.01], [-0.01], [0.0], [0.0]]))  # stale, tiny std
+    fill_buffer(buffer, rewards=[-0.5] * 4, values=[0.0] * 4)
+    plain = make_buffer(buffer_size=4, adv_norm=2, adv_momentum=0.9)
+    plain.advantage_stats = __import__('copy').deepcopy(buffer.advantage_stats)
+    fill_buffer(plain, rewards=[-0.5] * 4, values=[0.0] * 4)
+
+    offset = buffer.compute_returns_and_advantage(th.zeros(1), np.zeros(1), calibrate_critic=True)
+    assert offset == pytest.approx(-5.0)
+    np.testing.assert_allclose(buffer.values, -5.0)
+    np.testing.assert_allclose(buffer.returns, -5.0, atol=1e-5)
+    np.testing.assert_allclose(buffer.advantages, 0.0, atol=1e-4)
+    # Without calibration the stale statistics turn the uniform -0.5 TD errors into large negative advantages
+    assert plain.compute_returns_and_advantage(th.zeros(1), np.zeros(1)) == 0.0
+    assert plain.advantages.mean() < -0.5
+
+
+def test_critic_calibration_counts_terminal_steps():
+    # A step that ends the episode has no next value: the offset only enters it once (1 - gamma * 0 = 1)
+    buffer = make_buffer(buffer_size=3)
+    fill_buffer(buffer, rewards=[-1.0, -1.0, -1.0], values=[0.0, 0.0, 0.0], episode_starts=[0.0, 0.0, 1.0])
+    offset = buffer.compute_returns_and_advantage(th.zeros(1), np.zeros(1), calibrate_critic=True)
+    # nonterminal: step 0 -> 1, step 1 -> 0 (step 2 starts an episode), step 2 -> 1
+    assert offset == pytest.approx(-3.0 / ((1 - 0.9) + 1.0 + (1 - 0.9)))
+
+
+def _spy_calibration(model):
+    flags = []
+    compute = model.ppo_rollout_buffer.compute_returns_and_advantage
+
+    def spy(last_values, dones, calibrate_critic=False):
+        flags.append(calibrate_critic)
+        return compute(last_values, dones, calibrate_critic=calibrate_critic)
+    model.ppo_rollout_buffer.compute_returns_and_advantage = spy
+    return flags
+
+
+@pytest.mark.parametrize("option, with_rm", [(True, True), (False, True), (True, False)])
+def test_rm_critic_calibration_runs_once_and_only_with_a_reward_model(minigrid_env, monkeypatch, option, with_rm):
+    model = make_trainer(minigrid_env, rm_rew_coef=1.0, rm_critic_calibration=option)
+    ensemble = make_ensemble(model)
+    flags = _spy_calibration(model)
+    monkeypatch.setattr(model, "train", lambda: None)  # the critic changes only by the calibration
+    bias = model.policy.value_net.bias.detach().clone()
+    model.learn(total_timesteps=2 * N_STEPS * 3, reward_model=types.SimpleNamespace(policy=ensemble) if with_rm else None)
+    expected = option and with_rm
+    assert flags == [expected, False, False]
+    assert getattr(model, '_rm_critic_calibrated', False) == expected
+    shift = (model.policy.value_net.bias - bias).item()
+    if expected:
+        # The RM's rewards are negative on average here, so the critic moves down
+        assert shift != 0.0
+    else:
+        assert shift == 0.0
+
+
+def test_rm_critic_calibration_is_kept_by_a_checkpoint(minigrid_env, tmp_path):
+    model = make_trainer(minigrid_env, rm_rew_coef=1.0, rm_critic_calibration=True)
+    model.learn(total_timesteps=2 * N_STEPS, reward_model=types.SimpleNamespace(policy=make_ensemble(model)))
+    model.save(str(tmp_path / "ppo_model"))
+    loaded = PPOTrainer.load(str(tmp_path / "ppo_model"), env=minigrid_env, rm_critic_calibration=True)
+    assert loaded._rm_critic_calibrated  # a resumed training phase does not calibrate again
+    # ... and keeps the drift baseline: the first RM rollout's mean and std that rm_reward_mean_z compares against
+    assert tuple(loaded._drift_baseline) == tuple(model._drift_baseline)  # saved as a list
+
+
 DRIFT_COLUMNS = ["iterations", "time/total_timesteps", "drift/memory_rel", "drift/rm_reward_mem_error",
                  "drift/rm_reward_mean", "drift/rm_reward_std", "drift/rm_reward_pos_share", "drift/rm_reward_mean_z",
                  "drift/rm_disagreement"]
@@ -563,7 +699,7 @@ def test_drift_csv_with_a_reward_model(minigrid_env, tmp_path, own_memories):
     import pandas as pd
     from src.utils.loggers import LocalLogger
     model = make_trainer(minigrid_env, rm_rew_coef=1.0, kl_coef=0.1, kl_schedule='none',
-                         local_logger=LocalLogger(str(tmp_path)))
+                         local_logger=LocalLogger(str(tmp_path)), rm_critic_calibration=True)
     model.learn(total_timesteps=2 * N_STEPS)  # pretraining: no reward model, no drift.csv
     assert not (tmp_path / "drift.csv").exists()
     model.train_mode()  # creates the KL reference: the pretrained policy
@@ -587,6 +723,7 @@ def test_drift_csv_with_a_reward_model(minigrid_env, tmp_path, own_memories):
     assert drift["drift/memory_rel"].iloc[0] == pytest.approx(0.0, abs=1e-6)
     assert (drift["drift/memory_rel"] >= 0).all() and (drift["drift/rm_disagreement"] >= 0).all()
     assert drift["drift/rm_reward_mem_error"].isna().all() == own_memories
+    assert drift["drift/critic_calibration_offset"].notna().sum() == 1
 
 
 def test_drift_csv_follows_restarts(tmp_path):
@@ -610,6 +747,6 @@ def test_drift_metrics_keep_the_baseline_of_a_checkpoint():
     from src.algo.ppo_rollout import PPORollout
     state = types.SimpleNamespace(_drift_baseline=(0.0, 1.0))
     drift = dict(mem_dist=0.0, mem_norm=0.0, rewards=[np.array([1.0, 3.0])], mem_errors=[], disagreements=[])
-    row = PPORollout._drift_metrics(state, drift)
+    row = PPORollout._drift_metrics(state, drift, None)
     assert row["drift/rm_reward_mean_z"] == pytest.approx(2.0)
     assert state._drift_quantiles_row["q000"] == 1.0 and state._drift_quantiles_row["q100"] == 3.0

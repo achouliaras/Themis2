@@ -1,19 +1,25 @@
-"""Tests of the supported env suites beyond MiniGrid (Atari, Box2D) and of vector observations."""
+"""Tests of the supported env suites beyond MiniGrid (Atari, Box2D), of vector observations and of the MiniGrid
+observation options (--can_see_walls, --image_noise_scale)."""
 import importlib.util
+import types
 
 import gymnasium as gym
 import numpy as np
 import pytest
 import torch as th
+from stable_baselines3.common.vec_env import VecTransposeImage
 
 from src.algo.common_models.mlp_extractors import MlpFeaturesExtractor
 from src.algo.ppo_model import PPOModel
 from src.algo.ppo_trainer import PPOTrainer
+from src.algo.reward_models.mlp_ensemble import MLPEnsemble
+from src.algo.reward_models.rm_trainer import RewardModelTrainer
 from src.algo.sac_model import SACModel
 from src.algo.sac_trainer import SACTrainer
+from src.env.subproc_vec_env import CustomSubprocVecEnv, set_obs_options
 from src.utils.configs import TrainingConfig
 from src.utils.enum_types import EnvSrc, ModelType
-from tests.common import FEATURES_DIM, make_policy_kwargs
+from tests.common import FEATURES_DIM, make_policy_kwargs, make_minigrid_env
 
 requires_ale = pytest.mark.skipif(importlib.util.find_spec("ale_py") is None, reason="ale-py is not installed")
 requires_box2d = pytest.mark.skipif(importlib.util.find_spec("Box2D") is None, reason="Box2D is not installed")
@@ -156,3 +162,121 @@ def types_free_aegis():
     model.obs_rng = np.random.default_rng(0)
     model.lmdp_obs_queue_len = 2
     return model
+
+
+# ----------------------------------------------------------------------------------------------------
+# MiniGrid observation options
+# ----------------------------------------------------------------------------------------------------
+
+def play(env, n_steps=110):
+    """The reset and step observations of `env` and the terminal ones (infos), for the same random actions"""
+    rng = np.random.default_rng(0)
+    observations, terminal_observations = [env.reset()], []
+    for _ in range(n_steps):  # Longer than the episodes (100 steps at most)
+        obs, _, _, infos = env.step(rng.integers(0, 3, size=env.num_envs))
+        observations.append(obs)
+        terminal_observations += [info["terminal_observation"] for info in infos if "terminal_observation" in info]
+    return observations, terminal_observations
+
+
+def cells(obs):
+    """Channel-first observations as (..., height, width, [type, colour, state])"""
+    return np.moveaxis(np.asarray(obs), -3, -1)
+
+
+@pytest.fixture
+def minigrid_envs():
+    # The vec env of the trainers (wrapped by SB3) and a reference without the options, both seeded alike
+    env = VecTransposeImage(make_minigrid_env(vec_env_cls=CustomSubprocVecEnv))
+    reference = VecTransposeImage(make_minigrid_env())
+    yield env, reference
+    env.close()
+    reference.close()
+
+
+def test_default_obs_options_leave_the_observations_unchanged(minigrid_envs):
+    env, reference = minigrid_envs
+    assert set_obs_options(env, 1, 0.0, np.random.default_rng(0)) is env.venv
+    assert env.venv.can_see_walls is True and env.venv.image_noise_scale == 0.0
+    (observations, terminal), (ref_observations, ref_terminal) = play(env), play(reference)
+    assert len(terminal) == len(ref_terminal) > 0
+    for obs, ref_obs in zip(observations + terminal, ref_observations + ref_terminal):
+        np.testing.assert_array_equal(obs, ref_obs)
+    # As returned by SubprocVecEnv.reset and by step_wait (float64), terminal observations as the workers keep them
+    assert observations[0].dtype == np.uint8 and observations[1].dtype == np.float64 and terminal[0].dtype == np.uint8
+    assert (cells(observations[0])[..., 0] == 2).any()  # OBJECT_TO_IDX['wall']
+
+
+def test_invisible_walls(minigrid_envs):
+    # Algorithm A5: unseen, empty and wall cells all read as unseen (zeros), the others are unchanged
+    env, reference = minigrid_envs
+    set_obs_options(env, 0, 0.0, np.random.default_rng(0))
+    assert env.venv.can_see_walls is False
+    (observations, terminal), (ref_observations, ref_terminal) = play(env), play(reference)
+    assert len(terminal) == len(ref_terminal) > 0
+    for obs, ref_obs in zip(observations + terminal, ref_observations + ref_terminal):
+        hidden = np.isin(cells(ref_obs)[..., 0], [0, 1, 2])  # OBJECT_TO_IDX 'unseen', 'empty', 'wall'
+        assert not np.isin(cells(obs)[..., 0], [1, 2]).any()
+        np.testing.assert_array_equal(cells(obs)[hidden], 0)
+        np.testing.assert_array_equal(cells(obs)[~hidden], cells(ref_obs)[~hidden])
+    assert any((cells(ref_obs)[..., 0] == 2).any() for ref_obs in ref_observations + ref_terminal)
+
+
+def test_image_noise(minigrid_envs):
+    # Algorithm A4: Gaussian noise on every observation, the same for the same generator seed
+    env, _ = minigrid_envs
+    clean = env.reset()  # The same at every reset in this env
+    noisy = []
+    for seed in [7, 7, 8]:
+        set_obs_options(env, 1, 0.5, np.random.default_rng(seed))
+        noisy.append(env.reset())
+    np.testing.assert_array_equal(noisy[0], noisy[1])
+    assert not np.array_equal(noisy[0], noisy[2])
+    noise = noisy[0] - clean
+    assert noisy[0].dtype == np.float64 and abs(noise.mean()) < 0.1 and 0.4 < noise.std() < 0.6
+    observations, terminal = play(env)
+    assert len(terminal) > 0
+    for obs in observations + terminal:
+        assert (obs != np.round(obs)).all()
+
+
+def test_obs_options_need_a_custom_subproc_vec_env(minigrid_env):
+    env = VecTransposeImage(minigrid_env)  # A DummyVecEnv inside
+    assert set_obs_options(env, 1, 0.0) is None  # The defaults: nothing to do
+    for can_see_walls, image_noise_scale in [(0, 0.0), (1, 0.1)]:
+        with pytest.raises(ValueError, match="CustomSubprocVecEnv"):
+            set_obs_options(env, can_see_walls, image_noise_scale, np.random.default_rng(0))
+
+
+def test_reward_model_trainer_applies_the_obs_options():
+    venv = make_minigrid_env(n_envs=1, vec_env_cls=CustomSubprocVecEnv)
+    try:
+        trainer = RewardModelTrainer(policy=MLPEnsemble, env=venv, env_source=EnvSrc.MiniGrid, can_see_walls=0,
+                                     _init_setup_model=False)
+        assert isinstance(trainer.env, VecTransposeImage) and trainer.env.venv is venv  # Wrapped by SB3
+        trainer.rl_policy = PPOModel(trainer.observation_space, trainer.action_space, lambda _: 3e-4,
+                                     **make_policy_kwargs(n_envs=1))
+        trainer.on_training_start()
+        assert venv.can_see_walls is False
+        assert not np.isin(cells(trainer._last_obs)[..., 0], [1, 2]).any()
+        # Its noise generator is its own (seeded apart from the agent's env) and kept across reward-learning rounds,
+        # so a later round draws new noise
+        rng = trainer._image_rng
+        assert venv.image_rng is rng
+        assert rng.bit_generator.state != np.random.default_rng(trainer.run_id + 1313).bit_generator.state
+        trainer.on_training_start()
+        assert trainer._image_rng is rng and venv.image_rng is rng
+        # The recorded clips of the human-teacher path are not processed: the options are refused there
+        with pytest.raises(ValueError, match="recorded preference clips"):
+            trainer.learn_from_human(data_path="unused", preference_path="unused")
+    finally:
+        venv.close()
+
+
+def test_trajectory_generation_rejects_the_obs_options():
+    # Its envs (DummyVecEnv) cannot apply them: it stops before removing any trajectory
+    from src.generate_trajectories import generate_trajectories
+    for can_see_walls, image_noise_scale in [(0, 0.0), (1, 0.1)]:
+        config = types.SimpleNamespace(can_see_walls=can_see_walls, image_noise_scale=image_noise_scale)
+        with pytest.raises(ValueError, match="generating trajectories"):
+            generate_trajectories(config)

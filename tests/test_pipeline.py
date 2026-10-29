@@ -28,7 +28,8 @@ from tests.common import FEATURES_DIM, make_policy_kwargs, make_minigrid_env
 
 PPO_OPTIONS = dict(n_epochs=4, model_n_epochs=4, gae_lambda=0.95, pg_coef=1.0, vf_coef=0.5, ent_coef=0.01,
                    clip_range=0.2, clip_range_vf=-1, adv_norm=2, adv_eps=1e-5, adv_momentum=0.9, kl_coef=0.0,
-                   kl_schedule='exponential', kl_target=0.0, kl_horizon=10000, kl_anneal_steps=0, kl_final_ratio=0.01)
+                   kl_schedule='exponential', kl_target=0.0, kl_horizon=10000, kl_anneal_steps=0, kl_final_ratio=0.01,
+                   rm_critic_calibration=0)
 SAC_OPTIONS = dict(buffer_size=100_000, learning_starts=1_000, train_freq=1, gradient_steps=1, tau=0.005,
                    target_update_interval=1, sac_ent_coef='auto', target_entropy_scale=0.3, backup_entropy=True,
                    sac_max_grad_norm=-1.0, save_replay_buffer=1)
@@ -355,13 +356,13 @@ def test_load_preference_data_accepts_single_step_episodes(reward_trainer, tmp_p
     np.testing.assert_array_equal(reward_trainer.preference_buffer.episode_index, [[0, 3], [3, 4]])
 
 
-@pytest.mark.parametrize("subdir", [None, "synth_traj_data"])
+@pytest.mark.parametrize("subdir", [None, "other_traj_data"])
 def test_load_preference_data_reads_the_trajectory_subdir(reward_trainer, tmp_path, subdir):
-    # --traj_data_subdir: the trajectories are in <data_path>/<subdir> (default traj_data), e.g. the synthetic
-    # dataset's synth_traj_data next to the real traj_data of test/0. A pair of the other folder's clips is unknown.
+    # --traj_data_subdir: the trajectories are in <data_path>/<subdir> (default traj_data), e.g. other_traj_data next
+    # to traj_data. A pair of the other folder's clips is unknown.
     write_trajectories(tmp_path, [("traj00_00_00", 3), ("traj00_00_01", 4)])
     write_trajectories(tmp_path, [("traj10_00_00", 5), ("traj10_00_01", 6), ("traj10_00_02", 7)],
-                       subdir="synth_traj_data")
+                       subdir="other_traj_data")
     write_labels(tmp_path, [("traj00_00_00__traj00_00_01.mp4", "Left", 0, 0),
                             ("traj10_00_02__traj10_00_00.mp4", "Right", 0, 0)])
     kwargs = {} if subdir is None else dict(traj_data_subdir=subdir)
@@ -373,7 +374,7 @@ def test_load_preference_data_reads_the_trajectory_subdir(reward_trainer, tmp_pa
     assert episode_num == len(episode_lengths(reward_trainer)) and pair_num == 1
 
 
-@pytest.mark.parametrize("subdir", [None, "synth_traj_data"])
+@pytest.mark.parametrize("subdir", [None, "other_traj_data"])
 def test_learn_from_human_reads_the_trajectory_subdir(reward_trainer, tmp_path, monkeypatch, subdir):
     # As train_rm.py calls it: the subdir reaches load_preference_data (10 pairs, so that 1 is validated)
     names = [f"traj10_00_{i:02d}" for i in range(5)]
@@ -388,7 +389,7 @@ def test_learn_from_human_reads_the_trajectory_subdir(reward_trainer, tmp_path, 
     assert loaded == [(str(tmp_path), str(tmp_path), subdir or "traj_data")]
 
 
-@pytest.mark.parametrize("args, subdir", [([], "traj_data"), (["--traj_data_subdir=synth_traj_data"], "synth_traj_data")])
+@pytest.mark.parametrize("args, subdir", [([], "traj_data"), (["--traj_data_subdir=other_traj_data"], "other_traj_data")])
 def test_train_rm_traj_data_subdir_option(tmp_path, monkeypatch, args, subdir):
     from src import train_rm
     received = {}
@@ -487,13 +488,17 @@ def test_reward_model_learns_the_labelled_preferences(reward_trainer):
 
 def test_reward_model_training_options_and_per_epoch_loss(tmp_path):
     # --reward_epochs and --reward_learning_rate are applied (the epochs were hardcoded to 100, and the RM optimizer
-    # ran at model_learning_rate), and train/loss in rm_train.csv is each epoch's mean, not a running mean
-    trainer = make_reward_trainer(reward_epochs=3, learning_rate=1e-3)
+    # ran at model_learning_rate), and train/loss in rm_train.csv is each epoch's mean over its pairs, not a running
+    # mean (with 4 pairs in batches of 3, the last batch of 1 pair weighs a quarter, not a half)
+    trainer = make_reward_trainer(reward_epochs=3, learning_rate=1e-3, reward_batch_size=3)
     try:
         assert [group['lr'] for group in trainer.policy.model_optimizer.param_groups] == [1e-3]
         trainer.local_logger = LocalLogger(str(tmp_path))
         add_episodes(trainer.preference_buffer, [4] * 4)
         trainer.preference_buffer.separate_episodes()
+        # Distinct episodes, so that the batches' losses differ (with equal ones every mean would agree)
+        for k, (start, end) in enumerate(trainer.preference_buffer.episode_index):
+            trainer.preference_buffer.observations[start:end] = k
         pairs = np.array([[0, 1], [2, 3], [1, 2], [3, 0]])
         trainer.preference_buffer.prepare_pair_data(pairs, pair_labels=np.array([1, 0, 1, 0], dtype=np.float32),
                                                     pair_mask=np.ones(4, dtype=bool))
@@ -502,8 +507,86 @@ def test_reward_model_training_options_and_per_epoch_loss(tmp_path):
         assert epochs == 3
         log = pd.read_csv(tmp_path / "rm_train.csv")
         assert list(log['time/epochs']) == [1, 2, 3]
-        last_epoch_losses = trainer.training_stats.data['rew_model_loss']
-        assert log['train/loss'].iloc[-1] == pytest.approx(float(np.mean([float(x) for x in last_epoch_losses])))
+        last_epoch_losses = [float(x) for x in trainer.training_stats.data['rew_model_loss']]
+        assert len(last_epoch_losses) == 2 and last_epoch_losses[0] != pytest.approx(last_epoch_losses[1])
+        expected = (3 * last_epoch_losses[0] + last_epoch_losses[1]) / 4
+        assert log['train/loss'].iloc[-1] == pytest.approx(expected)
+    finally:
+        trainer.env.close()
+
+
+def prepare_validation_pairs(trainer, n_episodes=6, n_pairs=7):
+    """Pairs of episodes of different lengths and contents in the trainer's buffer, also used as validation buffer."""
+    add_episodes(trainer.preference_buffer, [3 + k % 4 for k in range(n_episodes)])
+    trainer.preference_buffer.separate_episodes()
+    obs = trainer.preference_buffer.observations
+    for k, (start, end) in enumerate(trainer.preference_buffer.episode_index):
+        obs[start:end] = k
+    rng = np.random.default_rng(0)
+    pairs = np.array([rng.choice(n_episodes, 2, replace=False) for _ in range(n_pairs)])
+    labels = rng.integers(0, 2, n_pairs).astype(np.float32)
+    trainer.preference_buffer.prepare_pair_data(pairs, pair_labels=labels, pair_mask=np.ones(n_pairs, dtype=bool))
+    trainer.val_buffer = trainer.preference_buffer
+
+
+def test_reward_model_validation_loss_is_the_mean_over_the_pairs(reward_trainer):
+    # The validation loss is the mean of the pairs' losses whatever the batch size (the short last batch does not weigh
+    # more), it is the same at every call with the same model, and it draws no random number (no shuffling)
+    trainer = reward_trainer
+    prepare_validation_pairs(trainer)
+    trainer.policy.eval()
+    pair_losses = []
+    for one_pair in trainer.val_buffer.get(1, shuffle=False):
+        pair_losses.append(trainer.policy.evaluate(one_pair)[0].item())
+    assert len(pair_losses) == 7 and np.std(pair_losses) > 0
+    expected = float(np.mean(pair_losses))
+    for batch_size in (3, 7, 32):
+        trainer.reward_batch_size = batch_size
+        state = np.random.get_state()
+        first, second = trainer.validation_loss(), trainer.validation_loss()
+        after = np.random.get_state()
+        assert first == pytest.approx(expected, rel=1e-5)
+        assert second == first
+        assert after[0] == state[0] and np.array_equal(after[1], state[1]) and after[2:] == state[2:]
+    # The mean of the batch means differs: with batches of 3, 3 and 1 pairs the last pair weighs more
+    batch_means = [float(np.mean(pair_losses[i:i + 3])) for i in range(0, 7, 3)]
+    assert float(np.mean(batch_means)) != pytest.approx(expected, rel=1e-5)
+
+
+def test_preference_buffer_get_without_shuffle_keeps_the_stored_order(reward_trainer):
+    trainer = reward_trainer
+    prepare_validation_pairs(trainer)
+    buffer = trainer.preference_buffer
+    labels = th.cat([batch.labels for batch in buffer.get(3, shuffle=False)]).cpu().numpy()
+    assert np.array_equal(labels, buffer.labels_array.astype(np.float32))
+    # Training batches are still shuffled
+    np.random.seed(0)
+    shuffled = [batch.labels.shape[0] for batch in buffer.get(3)]
+    assert shuffled == [3, 3, 1]
+
+
+def test_reward_model_keeps_the_epoch_with_the_lowest_validation_loss(monkeypatch):
+    trainer = make_reward_trainer(reward_epochs=6, learning_rate=1e-2, reward_batch_size=3)
+    try:
+        prepare_validation_pairs(trainer)
+        validation_loss = trainer.validation_loss
+        epochs = []
+
+        def recorded_validation_loss():
+            loss = validation_loss()
+            epochs.append((loss, {k: v.detach().clone() for k, v in trainer.policy.state_dict().items()}))
+            return loss
+
+        monkeypatch.setattr(trainer, "validation_loss", recorded_validation_loss)
+        _, best_val_loss = trainer.train(timestep_log=0)
+        losses = [loss for loss, _ in epochs]
+        assert len(losses) == 6 and len(set(losses)) > 1
+        best = int(np.argmin(losses))
+        assert best_val_loss == losses[best]
+        state = trainer.policy.state_dict()
+        assert all(th.equal(state[k].cpu(), v.cpu()) for k, v in epochs[best][1].items())
+        # The kept model has that validation loss
+        assert validation_loss() == pytest.approx(best_val_loss, rel=1e-6)
     finally:
         trainer.env.close()
 
@@ -1209,3 +1292,15 @@ def test_transition_reward_model_saves_and_loads(tmp_path):
                                     policy_kwargs=policy_kwargs)
     finally:
         trainer.env.close()
+
+
+def test_redraw_changes_only_the_global_seed_and_defaults_to_the_runs_own_draw():
+    # --redraw K: another draw of a run's network initialisation and exploration (the environments keep the run_id's
+    # seeds); 0, the default of both entry points, is the run's own draw, so every existing run is reproduced
+    from src.utils.common_func import REDRAW_SEED_OFFSET, run_seed
+    import src.train, src.train_rm
+    assert run_seed(7) == run_seed(7, 0) == 7
+    assert run_seed(7, 1) == 7 + REDRAW_SEED_OFFSET != run_seed(7, 2)
+    assert len({run_seed(r, k) for r in range(10) for k in range(3)}) == 30  # no draw reuses another run's seed
+    for main in (src.train.main, src.train_rm.main):
+        assert {p.name: p.default for p in main.params}["redraw"] == 0

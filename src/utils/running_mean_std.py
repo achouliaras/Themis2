@@ -18,6 +18,15 @@ class RunningMeanStd(object):
     def clear(self):
         self.__init__(self.eps, self.momentum)
 
+    def restart(self):
+        """Forget the statistics, so that the next `update` starts them from its batch alone. (`clear` would not do
+        for an EMA: its mean and variance would start from 0 and 1 and only move by 1 - momentum.)"""
+        if self.momentum is None or self.momentum < 0:
+            self.clear()
+        else:
+            self.mean = None
+            self.var = None
+
     @staticmethod
     def update_ema(old_data, new_data, momentum):
         if old_data is None:

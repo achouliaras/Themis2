@@ -14,6 +14,7 @@ import torch as th
 import gymnasium as gym
 
 from src.env.minigrid_envs import *
+from src.env.subproc_vec_env import obs_options_changed
 from src.algo.algo_utils import algo_option, ppo_options, sac_options, set_config_options, get_algo_classes, \
     get_algo_name, get_policy_kwargs, get_trainer_kwargs
 from src.utils.configs import TrainingConfig
@@ -43,6 +44,10 @@ def get_trajectory_ids(path, run_id, max_trials=10):
     return existing, missing, next_id
 
 def generate_trajectories(config):
+    # The trajectories are played in DummyVecEnvs (`config.get_env`), which do not apply the observation options of
+    # the training envs (CustomSubprocVecEnv): stop before any existing trajectory is removed
+    if obs_options_changed(config.can_see_walls, config.image_noise_scale):
+        raise ValueError("--can_see_walls=0 and --image_noise_scale>0 are not supported when generating trajectories")
     th.autograd.set_detect_anomaly(False)
     th.set_default_dtype(th.float32)
     th.backends.cudnn.benchmark = False

@@ -304,6 +304,26 @@ def test_learn_with_subproc_vec_env():
         env.close()
 
 
+def test_noisy_observations_in_the_replay_buffer():
+    # With --image_noise_scale>0 the images are stored as float32, not uint8
+    env = make_minigrid_env(vec_env_cls=CustomSubprocVecEnv)
+    try:
+        model = make_trainer(env, EnvSrc.MiniGrid, image_noise_scale=0.5)
+        model.learn(total_timesteps=64)
+        assert env.image_noise_scale == 0.5
+        size = model.replay_buffer.size()
+        for obs in [model.replay_buffer.observations[:size], model.replay_buffer.new_observations[:size]]:
+            assert obs.dtype == np.float32 and (obs != np.round(obs)).all()
+    finally:
+        env.close()
+
+
+def test_obs_options_need_minigrid(pendulum_env):
+    model = make_trainer(pendulum_env, EnvSrc.ClassicControl, image_noise_scale=0.5)
+    with pytest.raises(ValueError, match="only supported for MiniGrid"):
+        model.learn(total_timesteps=64)
+
+
 @pytest.mark.parametrize("int_rew_source", [ModelType.NoModel, ModelType.RND, ModelType.NovelD])
 def test_learn_continuous_pendulum(pendulum_env, int_rew_source):
     model = make_trainer(pendulum_env, EnvSrc.ClassicControl, int_rew_source)

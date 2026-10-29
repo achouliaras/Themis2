@@ -17,6 +17,7 @@ import torch as th
 from src.env.minigrid_envs import *
 from src.algo.algo_utils import algo_option, ppo_options, sac_options, set_config_options, get_algo_classes, \
     get_policy_kwargs, get_trainer_kwargs, save_checkpoint
+from src.utils.common_func import run_seed
 from src.utils.configs import TrainingConfig
 
 from src.algo.reward_models.rm_trainer import RewardModelTrainer
@@ -184,6 +185,7 @@ def train(config):
 # Training params
 @algo_option
 @click.option('--run_id', default=0, type=int, help='Index (and seed) of the current run')
+@click.option('--redraw', default=0, type=int, help='Another random draw of the run (network initialisation and exploration; its environments keep the run_id\'s seeds): 0 keeps the run\'s own draw')
 @click.option('--group_name', type=str, help='Group name (wandb option), leave blank if not logging with wandb')
 @click.option('--exp_group_name', default='cgroup', type=str, help='Experimenal group name for organizing output videos')
 @click.option('--log_dir', default='./logs', type=str, help='Directory for saving training logs')
@@ -217,7 +219,7 @@ def train(config):
 # Reward Model params
 @click.option('--preference_dir', default='/home/achouliaras/crowdsourcing-platform/label-studio/data', type=str, help='Directory with the human preference labels of each experimental group')
 @click.option('--traj_data_dir', default=None, type=str, help='Directory whose traj_data/ (--traj_data_subdir) holds the labelled trajectories (default: this run\'s log dir). Point every seed at the aggregated one (e.g. <int_rew_source>/test/0) so each seed trains on the whole preference dataset')
-@click.option('--traj_data_subdir', default='traj_data', type=str, help='Subdirectory of --traj_data_dir with the labelled trajectories (e.g. synth_traj_data for the synthetic semantic dataset of semantic_prefs)')
+@click.option('--traj_data_subdir', default='traj_data', type=str, help='Subdirectory of --traj_data_dir with the labelled trajectories (default traj_data)')
 @click.option('--reward_learning_frequency', default=int(0), type=int, help='Frequency of Reward Model updates per agent updates (0: no updates, -1: only once at the beginning, >=1: every X steps)')
 @click.option('--episode_num', default=64, type=int, help='Number of episodes to be generated for Reward Model training')
 @click.option('--tries_per_episode', default=5, type=int, help='Number of times the agent tries to solve each episode')
@@ -294,7 +296,7 @@ def train(config):
 @click.option('--env_render', default=0, type=int, help='Whether to render games in human mode')
 @click.option('--use_status_predictor', default=0, type=int, help='Whether to train status predictors for analysis (MiniGrid only)')
 def main(
-    algo, run_id, group_name, exp_group_name, log_dir, total_steps, pretrain_percentage, features_dim, model_features_dim, learning_rate, model_learning_rate,
+    algo, run_id, redraw, group_name, exp_group_name, log_dir, total_steps, pretrain_percentage, features_dim, model_features_dim, learning_rate, model_learning_rate,
     num_processes, batch_size, n_steps, env_source, game_name, project_name, map_size, can_see_walls, fully_obs,
     image_noise_scale, procgen_mode, procgen_num_threads, log_explored_states, fixed_seed,
     gamma, max_grad_norm, preference_dir, traj_data_dir, traj_data_subdir, reward_learning_frequency, episode_num, tries_per_episode, preference_buffer_capacity, sampling_strategy, rm_init_from_rl, rm_own_memories, rm_transition, pair_num, curr_iter, train_for,
@@ -308,7 +310,7 @@ def main(
     rmsprop_alpha, rmsprop_momentum, write_local_logs, enable_plotting, plot_interval, plot_colormap, record_video,
     rec_interval, video_length, log_dsc_verbose, env_render, use_status_predictor, **algo_options
 ):
-    set_random_seed(run_id, using_cuda=True)
+    set_random_seed(run_seed(run_id, redraw), using_cuda=True)
     args = locals().items()
     config = TrainingConfig()
     for k, v in args: setattr(config, k, v)

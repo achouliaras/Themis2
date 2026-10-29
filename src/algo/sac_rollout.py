@@ -8,7 +8,7 @@ from src.algo.buffers.preference_buffer import rl_next_inputs
 from src.algo.buffers.sac_buffer import SACReplayBuffer
 from src.algo.ppo_rollout import PPORollout
 from src.algo.reward_models.mlp_ensemble import MLPEnsemble
-from src.utils.loggers import StatisticsLogger, LocalLogger
+from src.utils.loggers import StatisticsLogger, LocalLogger, progress_line
 from src.utils.common_func import set_random_seed
 from src.utils.enum_types import ModelType, EnvSrc
 
@@ -523,15 +523,8 @@ class SACRollout(PPORollout):
             rew_mean = self.rollout_sum_rewards / (self.rollout_done_episodes + 1e-8)
             int_rew_mean = self.rollout_sum_intrinsic_rewards / (self.rollout_done_episodes + 1e-8)
             true_rew_mean = self.rollout_sum_true_rewards / (self.rollout_done_episodes + 1e-8)
-            print(f'--RL-- '
-                  f'run: {self.run_id if self.run_id is not None else 0:2d}, '
-                  f'iters: {self.iteration}, '
-                  f'frames: {self.num_timesteps}, '
-                  f'rew: {rew_mean:.6f}, '
-                  f'int_rew: {int_rew_mean:.6f}, '
-                  f'true_rew: {true_rew_mean:.6f}, '
-                  f'rollout: {rollout_time:.3f} sec, '
-                  f'train: {train_time:.3f} sec')
+            print(progress_line(self.run_id if self.run_id is not None else 0, self.iteration, self.num_timesteps,
+                                rew_mean, int_rew_mean, true_rew_mean, rollout_time, train_time))
         callback.on_training_end()
         return self
 

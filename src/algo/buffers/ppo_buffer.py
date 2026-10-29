@@ -236,7 +236,15 @@ class PPORolloutBuffer(BaseBuffer):
         if self.rm_rew_clip > 0:
             self.rewards = np.clip(self.rewards, -self.rm_rew_clip, self.rm_rew_clip)
 
-    def compute_returns_and_advantage(self, last_values: th.Tensor, dones: np.ndarray) -> None:
+    def compute_returns_and_advantage(self, last_values: th.Tensor, dones: np.ndarray,
+                                      calibrate_critic: bool = False) -> float:
+        """
+        Returns and advantages of the rollout. With `calibrate_critic` (at the first rollout with a reward model, see
+        `PPORollout.collect_rollouts`), the critic's level is first fitted to the rewards: the values are shifted by
+        the constant c that makes the rollout's mean TD error zero, and the advantage statistics restart from this
+        rollout. A critic off by c shifts every TD error by c * (gamma * nonterminal - 1), so
+        c = sum(delta) / sum(1 - gamma * nonterminal). Returns c (0 without calibration).
+        """
         # Rescale extrinsic rewards based on pretraining/training phase
         self.rewards *= self.get_curr_ext_rew_coef()
 
@@ -247,6 +255,17 @@ class PPORolloutBuffer(BaseBuffer):
         
         # Convert to numpy
         last_values = last_values.clone().cpu().numpy().flatten()
+
+        offset = 0.0
+        if calibrate_critic:
+            next_non_terminal = np.concatenate([1.0 - self.episode_starts[1:], (1.0 - dones)[None]], axis=0)
+            next_values = np.concatenate([self.values[1:], last_values[None]], axis=0)
+            delta = self.rewards + self.intrinsic_rewards + self.gamma * next_values * next_non_terminal - self.values
+            offset = float(delta.sum() / (1.0 - self.gamma * next_non_terminal).sum())
+            self.values = self.values + offset
+            last_values = last_values + offset
+            # The statistics of the earlier rewards would rescale these advantages: start them from this rollout
+            self.advantage_stats.restart()
 
         last_gae_lam = 0
         for step in reversed(range(self.buffer_size)):
@@ -279,6 +298,7 @@ class PPORolloutBuffer(BaseBuffer):
             # Standardization without subtracting the mean value
             if self.adv_norm == 3:
                 self.advantages = self.advantages / (self.adv_std + self.adv_eps)
+        return offset
 
     def add(
         self,

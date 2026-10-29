@@ -265,11 +265,12 @@ class MLPEnsemble(BaseRewardModel):
 
     def r_hat_and_memories(self, curr_obs: Tensor, curr_act: Tensor, last_rm_mems: Tensor,
                            next_obs: Optional[Tensor] = None,
-                           next_valid: Optional[Tensor] = None) -> Tuple[Tensor, Tensor]:
-        """Rewards of one step of a reward model with its own memories, and its memories after the step."""
+                           next_valid: Optional[Tensor] = None, get_disagreement: bool = False) -> Tuple[Tensor, Tensor]:
+        """Rewards of one step of a reward model with its own memories, and its memories after the step (with
+        `get_disagreement`, the rewards are (r_hat, disagreement) as in `r_hat`)."""
         _, curr_rnn_embs, curr_mems, deltas = self._embed(curr_obs, last_rm_mems, next_obs=next_obs,
                                                           next_valid=next_valid, with_deltas=self.transition)
-        return self._r_hat_of_embeddings(curr_rnn_embs, curr_act, deltas=deltas), curr_mems
+        return self._r_hat_of_embeddings(curr_rnn_embs, curr_act, get_disagreement, deltas), curr_mems
 
     def next_memories(self, curr_obs: Tensor, last_mems: Tensor) -> Tensor:
         """The reward model's own memories after a step (from those before it)."""

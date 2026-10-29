@@ -86,6 +86,7 @@ class PPOTrainer(PPORollout):
         kl_horizon: int = 10000,
         kl_anneal_steps: int = 0,
         kl_final_ratio: float = 0.01,
+        rm_critic_calibration: bool = False,
     ):
         super(PPOTrainer, self).__init__(
             policy,
@@ -196,6 +197,8 @@ class PPOTrainer(PPORollout):
         self.kl_final_ratio = kl_final_ratio
         self._kl_coef_value = kl_coef
         self._kl_start_timesteps = None
+        # Fit the critic's level to the reward model at its first rollout (`PPORollout.collect_rollouts`)
+        self.rm_critic_calibration = rm_critic_calibration
         self._kl_ref_policy = None
         if _init_setup_model:
             self._setup_model()
