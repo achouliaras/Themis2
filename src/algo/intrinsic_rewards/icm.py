@@ -6,7 +6,6 @@ from stable_baselines3.common.torch_layers import NatureCNN, BaseFeaturesExtract
 from src.algo.intrinsic_rewards.base_model import IntrinsicRewardBaseModel
 from src.algo.common_models.mlps import *
 from src.utils.enum_types import NormType
-from src.utils.loggers import StatisticsLogger
 
 
 class ICMModel(IntrinsicRewardBaseModel):

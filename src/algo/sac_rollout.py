@@ -247,6 +247,8 @@ class SACRollout(PPORollout):
             # Logging with local logger
             if self.local_logger is not None:
                 self.local_logger.write(log_data, log_type='rollout')
+            # Drift of a run with a reward model (`PPORollout._write_drift_rows`)
+            self._write_drift_rows()
 
         # Log visualized data (reuses PPO's plots)
         super(SACRollout, self).log_on_rollout_end(log_interval=None)
@@ -272,6 +274,37 @@ class SACRollout(PPORollout):
                 next_obs[env_id] = terminal_obs
         return next_obs
 
+
+    def _ref_log_probs_of(self, obs_tensor: th.Tensor, mems: th.Tensor):
+        # Log-probabilities of every action under the KL reference policy, and its memories after the step
+        features, ref_mems = self._kl_ref_policy.extract_features(obs_tensor, mems)
+        _, ref_log_probs = self._kl_ref_policy.action_probs(features)
+        return ref_log_probs, ref_mems
+
+    def _kl_reference_step(self, obs_tensor: th.Tensor):
+        # As `PPORollout._kl_reference_step`: the reference runs along its own memories over the episode
+        if getattr(self, '_kl_ref_policy', None) is None or not getattr(self.replay_buffer, 'n_ref_actions', 0) \
+                or getattr(self, 'kl_coef', 0.0) <= 0:
+            return None, None
+        if getattr(self, '_last_ref_mems', None) is None:
+            self._last_ref_mems = th.zeros_like(self._last_policy_mems)
+        return self._ref_log_probs_of(obs_tensor, self._last_ref_mems)
+
+    def _enable_kl_reference_in_buffer(self) -> None:
+        """
+        With a KL reference policy, the replay buffer stores its log-probabilities with each transition, as the PPO
+        rollout buffer does. The transitions already stored (pretraining's, loaded with the checkpoint) get the
+        reference's log-probabilities with the agent's memories stored with them, which are the memories the actor
+        loss reads; when the reference is created they are the pretrained policy's own.
+        """
+        # (as PPO's rollout buffer, only with a KL penalty: a reference loaded with a checkpoint is unused otherwise)
+        if getattr(self, '_kl_ref_policy', None) is None or getattr(self, 'kl_coef', 0.0) <= 0:
+            return
+        if not isinstance(self.action_space, gym.spaces.Discrete):
+            raise NotImplementedError("The KL penalty of SAC is only implemented for discrete actions")
+        self.replay_buffer.enable_ref_log_probs(
+            int(self.action_space.n), lambda obs, mems: self._ref_log_probs_of(obs, mems)[0],
+            batch_size=max(self.batch_size, 1024))
 
     def collect_rollouts(
         self,
@@ -302,6 +335,8 @@ class SACRollout(PPORollout):
                 actions, values, log_probs, policy_mems = \
                     self.policy.forward(obs_tensor, self._last_policy_mems)
                 actions = actions.cpu().numpy()
+                # The KL reference policy's action distribution on the same observations, with its own memories
+                ref_log_probs, ref_mems = self._kl_reference_step(obs_tensor)
 
             # Sample random actions during warm-up
             if self.num_timesteps < self.learning_starts:
@@ -337,9 +372,17 @@ class SACRollout(PPORollout):
                         rm_next_obs, rm_next_valid = rl_next_inputs(new_obs, dones, infos)
                         rm_next = dict(next_obs=obs_as_tensor(rm_next_obs, self.device),
                                        next_valid=th.as_tensor(rm_next_valid, dtype=th.bool, device=self.device))
-                    rm_rewards = reward_model.policy.r_hat(obs_tensor, actions_tensor, self._last_policy_mems,
-                                                           **rm_next)
+                    rm_rewards, disagreement = reward_model.policy.r_hat(
+                        obs_tensor, actions_tensor, self._last_policy_mems, get_disagreement=True, **rm_next)
+                    drift = getattr(self, '_drift', None)
+                    if drift is not None:
+                        # Drift of the agent away from where the reward model was trained (drift.csv), over the
+                        # iteration (`learn`)
+                        self._accumulate_drift(drift, reward_model, obs_tensor, actions_tensor, rm_next, rm_rewards,
+                                               disagreement, with_reference=ref_log_probs is not None)
                     rm_rewards = rm_rewards.cpu().numpy()
+                    if drift is not None:
+                        drift['rewards'].append(rm_rewards)
                 rewards = rm_rewards
 
             # IR Generation
@@ -388,7 +431,11 @@ class SACRollout(PPORollout):
                 self.curr_key_status,
                 self.curr_door_status,
                 self.curr_target_dists,
+                ref_log_prob=ref_log_probs,
             )
+            if ref_mems is not None:
+                ref_mems[th.as_tensor(dones, dtype=th.bool, device=self.device)] = 0.0
+                self._last_ref_mems = ref_mems
             self._last_obs = new_obs
             self._last_episode_starts = dones
             if policy_mems is not None:
@@ -422,6 +469,10 @@ class SACRollout(PPORollout):
     def relabel_rm_rewards(self, reward_model: Optional[Type[MLPEnsemble]]) -> None:
         # Relabel the replay buffer whenever the reward model has changed since last time
         if reward_model is None or self.rm_rew_coef == 0:
+            # Without a reward model, the stored transitions are rewarded as without one (as `PPORollout`), also when
+            # the buffer carries RM rewards of an earlier run; the next reward model relabels them all again
+            self.replay_buffer.use_rm_rewards = False
+            self._rm_fingerprint = None
             return
         self._check_rm_memories(reward_model)
         reward_model.policy.eval()  # As in `collect_rollouts`
@@ -484,6 +535,10 @@ class SACRollout(PPORollout):
             self.init_on_rollout_start()
             self.training_stats = StatisticsLogger(mode='train')
             rollout_time, train_time, n_train_calls = 0.0, 0.0, 0
+            # Drift of the agent away from where the reward model was trained, over the iteration's n_steps per env
+            # (`collect_rollouts` is called every train_freq steps), logged to drift.csv as PPO's rollouts
+            self._drift = dict(mem_dist=0.0, mem_norm=0.0, rewards=[], mem_errors=[], disagreements=[]) \
+                if reward_model is not None and self.rm_rew_coef != 0 else None
 
             while self.rollout_steps < self.n_steps and self.num_timesteps < total_timesteps:
                 collect_start_time = time.time()
@@ -515,9 +570,15 @@ class SACRollout(PPORollout):
 
             # Uploading rollout infos
             self.iteration += 1
+            if self._drift is not None:
+                self._drift_row = self._drift_metrics(self._drift, None)
+            else:  # (rows of an earlier iteration that log_interval skipped are not written for this one)
+                self._drift_row = self._drift_quantiles_row = None
+            self._drift = None
             self.log_on_rollout_end(log_interval)
             if n_train_calls > 0:
                 self.log_on_train_end(log_interval)
+                self._end_train_iteration()
 
             # Print to the console
             rew_mean = self.rollout_sum_rewards / (self.rollout_done_episodes + 1e-8)
@@ -528,6 +589,10 @@ class SACRollout(PPORollout):
         callback.on_training_end()
         return self
 
+
+    def _end_train_iteration(self) -> None:
+        # After an iteration with training (see `SACTrainer`)
+        pass
 
     def save_replay_buffer(self, path: str) -> None:
         # The replay buffer is not included in `save` (see `_excluded_save_params`)
@@ -543,6 +608,9 @@ class SACRollout(PPORollout):
         # Rewards are composed when sampling, so use the reward settings of the current run
         replay_buffer.int_rew_coef = self.int_rew_coef
         replay_buffer.int_rew_norm = self.int_rew_norm
+        # The normalisation statistics continue with the current run's momentum (as PPO's `_restore_rollout_buffer_state`)
+        replay_buffer.int_rew_momentum = replay_buffer.int_rew_stats.momentum = self.int_rew_momentum
+        replay_buffer.rm_rew_momentum = replay_buffer.rm_rew_stats.momentum = self.rm_rew_momentum
         replay_buffer.int_rew_clip = self.int_rew_clip
         replay_buffer.int_rew_eps = self.int_rew_eps
         replay_buffer.int_rew_decay = self.int_rew_decay
@@ -556,3 +624,5 @@ class SACRollout(PPORollout):
         self.replay_buffer = replay_buffer
         # Force relabelling with the next reward model
         self._rm_fingerprint = None
+        # A buffer loaded after `train_mode` also stores the KL reference's log-probabilities
+        self._enable_kl_reference_in_buffer()

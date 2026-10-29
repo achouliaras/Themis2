@@ -1,9 +1,8 @@
 import warnings
-from typing import Callable, List, Optional, Union, Sequence, Dict
+from typing import Callable, List, Optional, Sequence
 
 import gymnasium as gym
 import numpy as np
-from numpy import ndarray
 from stable_baselines3.common.vec_env import SubprocVecEnv, VecEnv, VecEnvWrapper
 from stable_baselines3.common.vec_env.base_vec_env import tile_images, VecEnvObs, VecEnvStepReturn
 from stable_baselines3.common.vec_env.subproc_vec_env import _stack_obs

@@ -1,7 +1,6 @@
 import requests
 import threading
 from flask import Flask
-import requests
 import logging
 
 PORT=6009

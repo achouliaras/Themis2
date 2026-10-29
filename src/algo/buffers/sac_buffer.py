@@ -31,6 +31,8 @@ class SACReplayBufferSamples(NamedTuple):
     curr_key_status: Optional[th.Tensor]
     curr_door_status: Optional[th.Tensor]
     curr_target_dists: Optional[th.Tensor]
+    # Log-probabilities of every action under the KL reference policy (with a KL penalty, see `enable_ref_log_probs`)
+    ref_log_probs: Optional[th.Tensor] = None
 
 
 class SACReplayBuffer(BaseBuffer):
@@ -116,6 +118,8 @@ class SACReplayBuffer(BaseBuffer):
         self._merge_rm_true_rew = _merge_rm_true_rew
         # Whether the stored transitions carry reward model outputs
         self.use_rm_rewards = False
+        # Actions of the KL reference policy's log-probabilities (0: no KL penalty, see `enable_ref_log_probs`)
+        self.n_ref_actions = 0
         self.reset()
 
     def reset(self) -> None:
@@ -135,8 +139,35 @@ class SACReplayBuffer(BaseBuffer):
             self.curr_key_status = np.zeros((self.buffer_size, self.n_envs), dtype=np.int32)
             self.curr_door_status = np.zeros((self.buffer_size, self.n_envs), dtype=np.int32)
             self.curr_target_dists = np.zeros((self.buffer_size, self.n_envs, 3), dtype=np.float32)
+        if getattr(self, 'n_ref_actions', 0):
+            self.ref_log_probs = np.zeros((self.buffer_size, self.n_envs, self.n_ref_actions), dtype=np.float32)
         self.use_rm_rewards = False
         super(SACReplayBuffer, self).reset()
+
+    def enable_ref_log_probs(self, n_actions: int, ref_log_probs_of_stored=None, batch_size: int = 1024) -> None:
+        """
+        Store the KL reference policy's log-probabilities of every action with each transition (`add`). The
+        transitions already stored (e.g. those of pretraining, loaded with the checkpoint) get theirs from
+        `ref_log_probs_of_stored(obs, last_policy_mems)`, with the memories stored with them.
+        """
+        if getattr(self, 'n_ref_actions', 0) == n_actions and getattr(self, 'ref_log_probs', None) is not None:
+            return
+        self.n_ref_actions = n_actions
+        self.ref_log_probs = np.zeros((self.buffer_size, self.n_envs, n_actions), dtype=np.float32)
+        upper_bound = self.size()
+        if upper_bound == 0 or ref_log_probs_of_stored is None:
+            return
+        n_samples = upper_bound * self.n_envs
+        obs = self.observations[:upper_bound].reshape((n_samples,) + self.obs_shape)
+        mems = self.last_policy_mems[:upper_bound].reshape(n_samples, self.gru_layers, self.dim_policy_traj)
+        log_probs = np.zeros((n_samples, n_actions), dtype=np.float32)
+        with th.no_grad():
+            for start_idx in range(0, n_samples, batch_size):
+                end_idx = min(start_idx + batch_size, n_samples)
+                obs_tensor = th.as_tensor(obs[start_idx:end_idx], dtype=th.float32, device=self.device)
+                mem_tensor = th.as_tensor(mems[start_idx:end_idx], device=self.device)
+                log_probs[start_idx:end_idx] = ref_log_probs_of_stored(obs_tensor, mem_tensor).cpu().numpy()
+        self.ref_log_probs[:upper_bound] = log_probs.reshape(upper_bound, self.n_envs, n_actions)
 
     def add(
         self,
@@ -155,6 +186,7 @@ class SACReplayBuffer(BaseBuffer):
         curr_key_status: Optional[np.ndarray],
         curr_door_status: Optional[np.ndarray],
         curr_target_dist: Optional[np.ndarray],
+        ref_log_prob: Optional[th.Tensor] = None,
     ) -> None:
         # Reshape needed when using multiple envs with discrete observations
         # as numpy cannot broadcast (n_discrete,) to (n_discrete, 1)
@@ -178,6 +210,8 @@ class SACReplayBuffer(BaseBuffer):
             self.curr_key_status[self.pos] = np.array(curr_key_status).copy()
             self.curr_door_status[self.pos] = np.array(curr_door_status).copy()
             self.curr_target_dists[self.pos] = np.array(curr_target_dist).copy()
+        if getattr(self, 'n_ref_actions', 0) and ref_log_prob is not None:
+            self.ref_log_probs[self.pos] = ref_log_prob.clone().cpu().numpy()
 
         self.pos += 1
         if self.pos == self.buffer_size:
@@ -346,7 +380,9 @@ class SACReplayBuffer(BaseBuffer):
         samples = tuple(map(lambda x: self.to_torch(x, copy=False), data))
         if not self.use_status_predictor:
             samples += (None, None, None,)
-        return SACReplayBufferSamples(*samples)
+        ref_log_probs = self.to_torch(self.ref_log_probs[batch_inds, env_inds], copy=False) \
+            if getattr(self, 'n_ref_actions', 0) else None
+        return SACReplayBufferSamples(*samples, ref_log_probs=ref_log_probs)
 
     def update_curr_timesteps(self, curr_timesteps: int) -> None:
         self.curr_timesteps = curr_timesteps

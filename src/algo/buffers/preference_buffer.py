@@ -7,7 +7,6 @@ from gymnasium.spaces import Dict
 from typing import Generator, Optional, Union
 
 from stable_baselines3.common.buffers import BaseBuffer
-from stable_baselines3.common.vec_env import VecNormalize
 
 from src.algo.buffers.type_aliases import PreferenceBufferSamples, TrajectoryData
 from src.algo.reward_models.sampling_strategies.uniform import uniform_sampling

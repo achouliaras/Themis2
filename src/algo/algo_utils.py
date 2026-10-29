@@ -5,6 +5,7 @@ the supported RL algorithms (PPO and SAC).
 """
 import os
 import click
+import warnings
 
 from src.algo.ppo_model import PPOModel
 from src.algo.ppo_trainer import PPOTrainer
@@ -57,7 +58,8 @@ def algo_option(func):
 
 
 def ppo_options(func):
-    """Click options of PPO-specific hyperparameters (ignored when running SAC)."""
+    """Click options of PPO-specific hyperparameters (ignored when running SAC), and of the KL penalty to the
+    pretrained policy (PPO and SAC)."""
     return _add_options(func, [
         click.option('--n_epochs', default=4, type=int, help='[PPO] Number of epochs to train policy and value nets'),
         click.option('--model_n_epochs', default=4, type=int, help='[PPO] Number of epochs to train common_models'),
@@ -73,19 +75,19 @@ def ppo_options(func):
         click.option('--adv_eps', default=1e-5, type=float, help='[PPO] Epsilon for advantage normalization'),
         click.option('--adv_momentum', default=0.9, type=float, help='[PPO] EMA smoothing factor for advantage normalization'),
         click.option('--kl_coef', default=0.0, type=float,
-                     help='[PPO] Coefficient of a KL penalty to the policy at the start of the training phase (the pretrained policy), as in RLHF (0: disabled); the initial coefficient of a --kl_schedule'),
+                     help='[PPO, SAC] Coefficient of a KL penalty to the policy at the start of the training phase (the pretrained policy), as in RLHF (0: disabled); the initial coefficient of a --kl_schedule'),
         click.option('--kl_schedule', default='exponential', type=click.Choice(['none', 'linear', 'exponential', 'adaptive']),
-                     help='[PPO] How the KL coefficient changes over the training phase: none (fixed), linear (to 0 over --kl_anneal_steps), exponential (to --kl_final_ratio x --kl_coef over --kl_anneal_steps; the default, best in RM_TEST), adaptive (keeps the KL near --kl_target, as in RLHF)'),
+                     help='[PPO, SAC] How the KL coefficient changes over the training phase: none (fixed), linear (to 0 over --kl_anneal_steps), exponential (to --kl_final_ratio x --kl_coef over --kl_anneal_steps; the default, best in RM_TEST), adaptive (keeps the KL near --kl_target, as in RLHF)'),
         click.option('--kl_target', default=0.0, type=float,
-                     help='[PPO] Adaptive KL schedule: target of KL(policy || pretrained) per state'),
+                     help='[PPO, SAC] Adaptive KL schedule: target of KL(policy || pretrained) per state'),
         click.option('--kl_horizon', default=10000, type=int,
-                     help='[PPO] Adaptive KL schedule: horizon in samples; each iteration changes the coefficient by at most 0.2 x samples per iteration / horizon'),
+                     help='[PPO, SAC] Adaptive KL schedule: horizon in samples; each iteration changes the coefficient by at most 0.2 x samples per iteration / horizon'),
         click.option('--kl_anneal_steps', default=0, type=int,
-                     help='[PPO] Linear / exponential KL schedules: samples over which the coefficient is annealed (0: the training phase)'),
+                     help='[PPO, SAC] Linear / exponential KL schedules: samples over which the coefficient is annealed (0: the training phase)'),
         click.option('--kl_final_ratio', default=0.01, type=float,
-                     help='[PPO] Exponential KL schedule: final coefficient as a fraction of --kl_coef'),
+                     help='[PPO, SAC] Exponential KL schedule: final coefficient as a fraction of --kl_coef'),
         click.option('--rm_critic_calibration', default=0, type=int,
-                     help='[PPO] At the first rollout with a reward model, shift the critic\'s output to the level of the RM rewards (the offset that makes the mean TD error zero) and restart the advantage statistics from that rollout, instead of keeping those of pretraining (0: off; only runs with a reward model are affected)'),
+                     help='[PPO] At the first rollout with a reward model, shift the critic\'s output to the level of the RM rewards (the offset that makes the mean TD error zero) and restart the advantage statistics from that rollout, instead of keeping those of pretraining (0: off; only runs with a reward model are affected). Not for SAC, whose actor a uniform shift of the Q-values does not change'),
     ])
 
 
@@ -244,6 +246,10 @@ def get_ppo_trainer_kwargs(config, policy_kwargs, env, **overrides) -> dict:
 
 
 def get_sac_trainer_kwargs(config, policy_kwargs, env, **overrides) -> dict:
+    if getattr(config, 'rm_critic_calibration', 0):
+        # PPO's calibration shifts the critic so that the advantages lose the bias of its old level. SAC's actor loss,
+        # sum_a pi(a|s) (alpha log pi(a|s) - Q(s, a)), does not change with a uniform shift of Q, so it has no such bias
+        warnings.warn("--rm_critic_calibration is PPO-only and is ignored by SAC")
     sac_ent_coef = getattr(config, 'sac_ent_coef', 'auto')
     if not str(sac_ent_coef).startswith('auto'):
         sac_ent_coef = float(sac_ent_coef)
@@ -261,6 +267,12 @@ def get_sac_trainer_kwargs(config, policy_kwargs, env, **overrides) -> dict:
         target_entropy_scale=getattr(config, 'target_entropy_scale', 0.3),
         backup_entropy=getattr(config, 'backup_entropy', True),
         max_grad_norm=sac_max_grad_norm if sac_max_grad_norm > 0 else None,
+        kl_coef=getattr(config, 'kl_coef', 0.0),
+        kl_schedule=getattr(config, 'kl_schedule', 'none'),
+        kl_target=getattr(config, 'kl_target', 0.0),
+        kl_horizon=getattr(config, 'kl_horizon', 10000),
+        kl_anneal_steps=getattr(config, 'kl_anneal_steps', 0) or get_training_phase_steps(config),
+        kl_final_ratio=getattr(config, 'kl_final_ratio', 0.01),
     ))
     trainer_kwargs.update(overrides)
     return trainer_kwargs

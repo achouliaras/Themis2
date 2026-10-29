@@ -7,8 +7,7 @@
                  (--mirror: both orders, as the real rows). Every clip is first replayed from its layout's seed and
                  must reproduce its stored observations and rewards. The clips stay in test/0/traj_data;
                  scored_clips.csv and scored_pairs.csv in the folder record what was scored.
-  check:         exits with 1 unless <folder> is a composed folder in --test0 (run_RM_test.sh checks before training on
-                 one).
+  check:         exits with 1 unless <folder> is a composed folder in --test0 (e.g. before training an RM on one).
 
 Both write <out_dir>/<name>/labels/preferences_raw.csv, so an RM trains with --preference_dir=<out_dir>
 --exp_group_name=<name>, and <out_dir>/<name>/source.json, the SHA-256 of the label file it was built from. Examples,
@@ -138,7 +137,7 @@ def replay_real_clip(env, path):
     """Replay a real clip from its layout's seed and annotate it with the default points. Raises ValueError unless
     the replay takes the clip's n steps (n = its first done + 1) and reproduces its last_obs, next_obs and rewards;
     the last next_obs of a success is not compared: it is the observation the VecEnv's auto-reset stored."""
-    # Imported here, so that `check` (run before every RM line of run_RM_test.sh) stays without the env
+    # Imported here, so that `check` stays without the env
     from semantic_prefs.annotator import replay
     from semantic_prefs.env import model_obs, real_seed
 

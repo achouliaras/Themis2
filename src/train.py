@@ -10,7 +10,6 @@ import warnings
 warnings.filterwarnings("ignore", message=".*attribute with value.*was provided to the.*Field.*function.*")
 warnings.filterwarnings("ignore", message=".*Overriding environment.*already in registry.*")
 
-from flask import config
 import torch as th
 
 # noinspection PyUnresolvedReferences
@@ -174,7 +173,6 @@ def train(config):
             pickle.dump(kwargs_to_save, file)
             print("r_model_kwargs saved to r_model_kwargs.pkl")
 
-    # raise NotImplementedError("TESTING PHASE - IGNORE THIS EXCEPTION")
     if config.reward_learning_frequency == 0:
         # do not train reward model
         print("Training with extrinsic + intrinsic rewards.")
@@ -187,7 +185,6 @@ def train(config):
         latest_rm_path = max(matching_files, key=os.path.getmtime)
         r_model = RewardModelTrainer.load(load_path=latest_rm_path, **r_model_kwargs)
 
-        # model.policy.soft_value_update(r_model.policy, tau=0.5) # Remember to disable action concat from ensemble model
         train_for = config.train_for
         print(f"Iter: {config.curr_iter}, Training for {train_for} steps total")
         model.learn(total_timesteps=train_for, num_timesteps_completed=num_timesteps_completed, callback=callbacks, reward_model=r_model)
@@ -210,7 +207,10 @@ def train(config):
                     rl_policy=model.policy,
                 )
                 r_model.learn_from_synthetic(episode_num=config.episode_num, pair_num=config.pair_num, timestep_log=model.num_timesteps, init = (i==0))
-            model.learn(total_timesteps=step, init = (i==0), reset_num_timesteps=(i==0), callback=callbacks, reward_model=r_model)
+            # The training phase continues the pretraining's step count (as the other flows), which the KL schedule
+            # and SAC's warm-up (`learning_starts`) read
+            model.learn(total_timesteps=step, num_timesteps_completed=num_timesteps_completed if i == 0 else 0,
+                        init = (i==0), reset_num_timesteps=(i==0), callback=callbacks, reward_model=r_model)
 
         num_timesteps_completed = model.num_timesteps
         r_model.save(path=config.log_dir+f'/reward_models/reward_model_step_{num_timesteps_completed}')
@@ -238,7 +238,6 @@ def train(config):
 @click.option('--env_source', default='minigrid', type=str, help='minigrid or procgen')
 @click.option('--game_name', default="DoorKey-8x8", type=str, help='e.g. DoorKey-8x8, ninja, jumper')
 @click.option('--project_name', required=False, type=str, help='Where to store training logs (wandb option)')
-@click.option('--map_size', default=5, type=int, help='Size of the minigrid room')
 @click.option('--can_see_walls', default=1, type=int, help='Whether walls are visible to the agent')
 @click.option('--fully_obs', default=0, type=int, help='Whether the agent can receive full observations')
 @click.option('--image_noise_scale', default=0.0, type=float, help='Standard deviation of the Gaussian noise')
@@ -334,7 +333,7 @@ def train(config):
 @click.option('--use_status_predictor', default=0, type=int, help='Whether to train status predictors for analysis (MiniGrid only)')
 def main(
     algo, run_id, redraw, group_name, exp_group_name, log_dir, total_steps, pretrain_percentage, features_dim, model_features_dim, learning_rate, model_learning_rate,
-    num_processes, batch_size, n_steps, env_source, game_name, project_name, map_size, can_see_walls, fully_obs,
+    num_processes, batch_size, n_steps, env_source, game_name, project_name, can_see_walls, fully_obs,
     image_noise_scale, procgen_mode, procgen_num_threads, log_explored_states, fixed_seed,
     gamma, max_grad_norm, rm_rew_norm, rm_rew_momentum,
     reward_learning_frequency, merge_rm_true_rew, episode_num, preference_buffer_capacity, sampling_strategy, rm_init_from_rl, rm_own_memories, rm_transition, pair_num, curr_iter, train_for,

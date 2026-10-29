@@ -30,7 +30,6 @@ LABELS = {"NoModel": "PPO",
           "AEGIS_C_rm_control_ext": "Extrinsic + intrinsic + RM",
           "AEGIS_C_ext_rm_control": "Extrinsic + RM",
           "AEGIS_C_rm_only_pretrain": "RM pretrain clips",
-          "AEGIS_C_rm_only_real": "RM pretrain + demo clips",
           "AEGIS_C_rm_only_pretrain_policy_kl": "RM pretrain clips, policy init + KL",
           "AEGIS_C_rm_only_real_policy_kl": "RM pretrain + demo clips, policy init + KL",
           "AEGIS_C_rmt_only_pretrain_policy_kl": "RMt pretrain clips, policy init + KL",
@@ -75,11 +74,6 @@ LABELS = {"NoModel": "PPO",
           "AEGIS_Ext_only_kl": "Pure RL (Extrinsic only) + KL to the pretrained policy",
           }
 
-MODES = {
-         "test": "Test",
-         "XAI_EVAL": "XAI Eval",
-         }
-
 # Custom colors and markers for each algo
 COLORS = {"NoModel": "black",
           "AEGIS_Pure_RL": "black",
@@ -102,7 +96,6 @@ COLORS = {"NoModel": "black",
           "AEGIS_C_rm_policy_kl_exp": "#e87ba4",
           "AEGIS_C_rm_control_x5": "#eb6834",
           "AEGIS_C_rm_only_pretrain": "#1baf7a",
-          "AEGIS_C_rm_only_real": "#4a3aa7",  # (the RM only line it can replace)
           # (the random-init line's hue: the same data)
           "AEGIS_C_rm_only_pretrain_policy_kl": "#1baf7a",
           "AEGIS_C_rm_only_real_policy_kl": "#4a3aa7",
@@ -172,7 +165,6 @@ MARKERS = {"NoModel": "o",
            "AEGIS_C_rm_control_ext": "H",
            "AEGIS_C_ext_rm_control": "8",
            "AEGIS_C_rm_only_pretrain": "v",
-           "AEGIS_C_rm_only_real": "*",
            "AEGIS_C_rm_only_pretrain_policy_kl": "^",
            "AEGIS_C_rm_only_real_policy_kl": "h",
            "AEGIS_C_rmt_only_pretrain_policy_kl": "<",
@@ -330,12 +322,6 @@ def plot_all_envs_modes(
     linestyles.update({algo: style for algo, style in (linestyles_override or {}).items() if algo in linestyles})
 
     for i, mode in enumerate(modes):
-        if n_rows == 4:
-            y_pos = 1 - 0.125 - 0.925*i / n_rows  # row center in figure coords
-        else:
-            y_pos = 1 - 0.235 - 0.925*i / n_rows  # row center in figure coords
-        # fig.text(0.01, y_pos, MODES[mode], va="center", ha="center",
-        #      rotation=90, fontsize=16, fontweight="bold")
         for j, env in enumerate(envs):
             ax = axes[i][j]
 
@@ -447,10 +433,6 @@ def plot_all_envs_modes(
                     color=colors[algo],
                     alpha=0.12
                 )
-
-                # --- AUC printout ---
-                if algo in ["DEIR", "AEGIS"]:
-                    print(f"Reward AUC in {env}-{mode}-{algo}: {merged['mean'].sum():.2f}")
 
             # --- formatting ---
             ax.xaxis.set_major_formatter(ScalarFormatter())
@@ -571,7 +553,7 @@ if __name__ == "__main__":
     parser.add_argument("--partial", action="store_true",
                         help="Progress plot: include runs in progress, aggregating each step over the seeds that reached it")
     parser.add_argument("--colors", nargs="+", default=[], metavar="GROUP=COLOR",
-                        help="Colour overrides for this figure, e.g. AEGIS_C_rm_only_real=#4a3aa7")
+                        help="Colour overrides for this figure, e.g. AEGIS_C_rm_only_control=#4a3aa7")
     parser.add_argument("--linestyles", nargs="+", default=[], metavar="GROUP=STYLE",
                         help="Line style overrides for this figure, e.g. AEGIS_C_rm_only_control=--")
     args = parser.parse_args()
@@ -582,6 +564,3 @@ if __name__ == "__main__":
                         linestyles_override=dict(entry.split("=", 1) for entry in args.linestyles),
                         colors_override=dict(entry.split("=", 1) for entry in args.colors),
                         figsize=(9, 5), save_kwargs={"dpi": 400})
-
-    # plot_all_envs_modes(envs, modes, algos_to_compare, data_to_plot="rollout/ep_info_rew_mean", base_path="logs", out_file_name="reward_all_envs_modes.png", n_seeds=10,
-    #                     figsize=(16, 7), save_kwargs={"dpi": 400})

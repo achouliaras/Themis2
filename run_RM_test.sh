@@ -31,15 +31,13 @@
 #   Extrinsic + RM          (AEGIS_C_ext_rm_control): as RM only (RM Control's reward models, no intrinsic reward) plus
 #                                the environment reward: does the RM help the environment reward without AEGIS?
 #   Extrinsic + RM, policy init (AEGIS_C_ext_rm_policy): as RM only, policy init, plus the environment reward.
-# RM only lines whose RM Control reward model is trained on other preference data (no intrinsic reward in RL):
+# An RM only line whose RM Control reward model is trained on other preference data (no intrinsic reward in RL):
 #   RM only, pretrain clips (AEGIS_C_rm_only_pretrain): group C without the try-03 clips (made by the trained
 #                                checkpoint): 220 of 812 rows (110 pairs), from test/0/real_pretrain_only.
-#   RM only, all real clips (AEGIS_C_rm_only_real): all of group C, retrained with the current code (optional; RM only
-#                                = AEGIS_C_rm_only_control reuses RM Control's earlier reward models).
 #   Prepare the data first: PYTHONPATH=./ python3 -m semantic_prefs.compose pretrain_only
-# The same two data sources with the best RM setup (policy init + exponential KL, as RM policy init + exponential
-# KL, without the intrinsic reward); each trains its policy-init reward models in its run folder (also on all real
-# clips: the earlier policy-init reward models had the validation split that leaked mirrored pairs):
+# These pretrain clips and all real clips with the best RM setup (policy init + exponential KL, as RM policy init +
+# exponential KL, without the intrinsic reward); each trains its policy-init reward models in its run folder (also on
+# all real clips: the earlier policy-init reward models had the validation split that leaked mirrored pairs):
 #   RM only, pretrain clips, policy init + KL (AEGIS_C_rm_only_pretrain_policy_kl)
 #   RM only, all real clips, policy init + KL (AEGIS_C_rm_only_real_policy_kl)
 # Both with a transition-aware reward model (RMt, --rm_transition=1 in both steps), which also reads how each step
@@ -133,7 +131,7 @@ total_steps=${TOTAL_STEPS:-1_000_000}
 #   RUN_LINES="int_only rm_control rm_own_mem" bash run_RM_test.sh
 #   RUN_LINES="rm_policy rm_policy_kl rm_policy_kl2" bash run_RM_test.sh
 # (Not LINES: bash sets LINES to the terminal height.)
-ALL_LINES="oracle int_only ext_only rm_control rm_own_mem rm_policy rm_policy_kl rm_policy_kl2 rm_policy_akl rm_only_control rm_only_policy rm_control_x5 rm_policy_kl_lin rm_policy_kl_exp rm_control_ext ext_rm_control ext_rm_policy rm_only_pretrain rm_only_real rm_only_pretrain_policy_kl rm_only_real_policy_kl rmt_only_pretrain_policy_kl rmt_only_real_policy_kl rmt_only_pretrain_all_policy_kl rmt_only_real_all_policy_kl rmt_only_real_calib_policy_kl ext_only_kl rmt_only_real_all_calib_policy_kl rmt_only_real_all_mirror_policy_kl rmt_only_real_all_mirror_calib_policy_kl rmt_sweep_kl005 rmt_sweep_kl02 rmt_sweep_rmcoef0005 rmt_sweep_rmcoef002 rmt_sweep_ens5 rmt_sweep_rmcoef005 rmt_sweep_rmcoef01 rmt_sweep_rmcoef002_kl005 rmt_sweep_rmcoef005_kl005 rmt_sweep_rmcoef02 rmt_sweep_rmcoef05 rmt_final_pretrain rmt_final_pretrain_all rmt_final_real rmt_abl_random_init rmt_abl_random_init_no_kl rmt_abl_none rmt_abl_no_kl rmt_abl_fixed_kl rmt_abl_no_calib"
+ALL_LINES="oracle int_only ext_only rm_control rm_own_mem rm_policy rm_policy_kl rm_policy_kl2 rm_policy_akl rm_only_control rm_only_policy rm_control_x5 rm_policy_kl_lin rm_policy_kl_exp rm_control_ext ext_rm_control ext_rm_policy rm_only_pretrain rm_only_pretrain_policy_kl rm_only_real_policy_kl rmt_only_pretrain_policy_kl rmt_only_real_policy_kl rmt_only_pretrain_all_policy_kl rmt_only_real_all_policy_kl rmt_only_real_calib_policy_kl ext_only_kl rmt_only_real_all_calib_policy_kl rmt_only_real_all_mirror_policy_kl rmt_only_real_all_mirror_calib_policy_kl rmt_sweep_kl005 rmt_sweep_kl02 rmt_sweep_rmcoef0005 rmt_sweep_rmcoef002 rmt_sweep_ens5 rmt_sweep_rmcoef005 rmt_sweep_rmcoef01 rmt_sweep_rmcoef002_kl005 rmt_sweep_rmcoef005_kl005 rmt_sweep_rmcoef02 rmt_sweep_rmcoef05 rmt_final_pretrain rmt_final_pretrain_all rmt_final_real rmt_abl_random_init rmt_abl_random_init_no_kl rmt_abl_none rmt_abl_no_kl rmt_abl_fixed_kl rmt_abl_no_calib"
 RUN_LINES=${RUN_LINES:-$ALL_LINES}
 for line in $RUN_LINES; do
   if [[ " $ALL_LINES " != *" $line "* ]]; then
@@ -222,7 +220,6 @@ ext_rm_control="AEGIS_C_ext_rm_control"
 ext_rm_policy="AEGIS_C_ext_rm_policy"
 # RM only (no intrinsic reward) with RM Control reward models trained on other preference data
 rm_only_pretrain="AEGIS_C_rm_only_pretrain" # group C without the try-03 (trained-model) clips
-rm_only_real="AEGIS_C_rm_only_real"         # all of group C, retrained with the current code (optional)
 # The same with policy-init reward models and exponential KL
 rm_only_pretrain_policy_kl="AEGIS_C_rm_only_pretrain_policy_kl"
 rm_only_real_policy_kl="AEGIS_C_rm_only_real_policy_kl"
@@ -583,8 +580,6 @@ for seed in $SEEDS; do
   # RM only with reward models trained on other preference data
   selected rm_only_pretrain && run_rm_only_data_line "RM only, pretrain clips" $rm_only_pretrain $traj_data_dir \
     $traj_data_dir $pretrain_only_data none ""
-  selected rm_only_real && run_rm_only_data_line "RM only, all real clips" $rm_only_real $traj_data_dir \
-    "$RM_PREF_DIR" $exp_group_name none ""
   # The same with the best RM setup: policy-init reward models and exponential KL
   selected rm_only_pretrain_policy_kl && run_rm_only_data_line "RM only, pretrain clips, policy init + KL" \
     $rm_only_pretrain_policy_kl $traj_data_dir $traj_data_dir $pretrain_only_data policy "" \

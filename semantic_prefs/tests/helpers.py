@@ -2,7 +2,7 @@
 from collections import deque
 
 from minigrid.core.constants import DIR_TO_VEC
-from minigrid.core.world_object import Ball, Goal, Key
+from minigrid.core.world_object import Goal, Key
 
 from semantic_prefs.annotator import ACTIONS, Annotator, facts, region_of
 from semantic_prefs.env import agent_pose, make_env, reset_layout
@@ -99,10 +99,6 @@ class Driver:
     @property
     def key_pos(self):
         return self.find(Key)
-
-    @property
-    def ball_pos(self):
-        return self.find(Ball)
 
     def free_cell(self):
         """The free first-room cell farthest from the blocking cell (a corner when free, so an object dropped there

@@ -7,6 +7,7 @@ Key identity: shifting F right by s gives G(x) = F(x - s) <= F(x), so
 the largest probability that any reward interval of width s = delta*sd holds. The calibrated threshold is a
 concentration measure: for small delta, D ~ delta * (sd * peak density); for a normal, sd * peak density = 0.399.
 """
+import os
 import numpy as np, pandas as pd
 from scipy.stats import norm
 from common import load_run, all_runs, SHORT, qfun, cdf_of, ks_pct, U1001, pct
@@ -63,7 +64,8 @@ for g, s in all_runs():
     )
     rows.append(r)
 df = pd.DataFrame(rows)
-df.to_csv("a3_calibrated.csv", index=False)
+# next to this script, where ks_vs_d.py reads it (whatever the working directory)
+df.to_csv(os.path.join(os.path.dirname(os.path.abspath(__file__)), "a3_calibrated.csv"), index=False)
 
 pd.set_option("display.width", 250)
 pd.set_option("display.max_columns", 40)

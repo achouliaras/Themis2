@@ -195,7 +195,7 @@ class PPOModel(ActorCriticCnnPolicy):
             use_status_predictor=self.use_status_predictor,
         )
 
-        if self.int_rew_source in [ModelType.AEGIS, ModelType.AEGIS_alt, ModelType.AEGIS_global_only, ModelType.AEGIS_local_only]:
+        if self.int_rew_source in [ModelType.AEGIS, ModelType.AEGIS_global_only, ModelType.AEGIS_local_only]:
             self.int_rew_model = AEGIS(
                 aegis_nem_capacity=aegis_nov_exp_mem_capacity,
                 **int_rew_model_kwargs,
@@ -332,10 +332,3 @@ class PPOModel(ActorCriticCnnPolicy):
         log_prob = distribution.log_prob(act)
         values = self.value_net(latent_vf)
         return values, log_prob, distribution.entropy(), memories
-    
-    
-    def soft_value_update(self, source_net: nn.Module, tau: float = 0.05):
-        target_net = self.mlp_extractor.value_latent_nn
-        for source_model in source_net.ensemble_nn:
-            for target_param, source_param in zip(target_net.parameters(), source_model.parameters()):
-                target_param.data.copy_(tau * source_param.data + (1.0 - tau) * target_param.data) 

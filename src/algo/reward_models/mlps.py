@@ -2,7 +2,7 @@ import torch as th
 
 from torch import Tensor, nn
 import torch.nn.functional as F
-from typing import Optional, Type, Tuple
+from typing import Optional, Type
 from src.utils.enum_types import NormType
 import torch
 

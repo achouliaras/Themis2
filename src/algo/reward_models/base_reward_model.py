@@ -1,5 +1,4 @@
 import gymnasium as gym
-import numpy as np
 
 from torch.nn import GRUCell
 from typing import Dict, Any, List

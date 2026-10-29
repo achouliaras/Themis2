@@ -1,12 +1,11 @@
-import numpy as np
 import torch as th
 import wandb
 import warnings
-import time
 from gymnasium import spaces
 from torch import Tensor
 
 from src.utils.loggers import StatisticsLogger, LocalLogger
+from src.algo.kl_reference import KLReferenceMixin
 from src.algo.ppo_rollout import PPORollout
 from src.algo.reward_models.mlp_ensemble import MLPEnsemble
 from src.utils.enum_types import ModelType
@@ -20,10 +19,7 @@ from torch.nn import functional as F
 from typing import Any, Dict, Optional, Type, Union
 
 
-KL_SCHEDULES = ("none", "linear", "exponential", "adaptive")
-
-
-class PPOTrainer(PPORollout):
+class PPOTrainer(KLReferenceMixin, PPORollout):
 
     def __init__(
         self,
@@ -175,31 +171,11 @@ class PPOTrainer(PPORollout):
         self.pg_loss_avg = None
         self.ent_loss_avg = None
         self.ent_coef_init = ent_coef
-        # KL penalty to the policy at the start of the training phase (the pretrained policy), as in RLHF:
-        # kl_coef * KL(policy || reference) is added to the loss. The reference is created by `train_mode`.
-        self.kl_coef = kl_coef
-        # How the KL coefficient changes over the training phase, starting from kl_coef:
-        #   none:        stays at kl_coef
-        #   linear:      decreases linearly to 0 over kl_anneal_steps (samples since the start of the training phase)
-        #   exponential: decreases exponentially to kl_coef * kl_final_ratio over kl_anneal_steps
-        #   adaptive:    adapted after every iteration to keep the measured KL near kl_target (Ziegler et al., 2019, as in
-        #                RLHF for LLMs; `_adapt_kl_coef`), kl_horizon (in samples) setting how fast
-        if kl_schedule not in KL_SCHEDULES:
-            raise ValueError(f"kl_schedule must be one of {KL_SCHEDULES}, not '{kl_schedule}'")
-        if kl_coef > 0 and kl_schedule == "adaptive" and kl_target <= 0:
-            raise ValueError("kl_schedule='adaptive' needs kl_target > 0")
-        if kl_coef > 0 and kl_schedule in ("linear", "exponential") and kl_anneal_steps <= 0:
-            raise ValueError(f"kl_schedule='{kl_schedule}' needs kl_anneal_steps > 0")
-        self.kl_schedule = kl_schedule
-        self.kl_target = kl_target
-        self.kl_horizon = kl_horizon
-        self.kl_anneal_steps = kl_anneal_steps
-        self.kl_final_ratio = kl_final_ratio
-        self._kl_coef_value = kl_coef
-        self._kl_start_timesteps = None
+        # KL penalty to the policy at the start of the training phase (the pretrained policy), as in RLHF
+        # (`KLReferenceMixin`): kl_coef * KL(policy || reference) is added to the loss
+        self._init_kl(kl_coef, kl_schedule, kl_target, kl_horizon, kl_anneal_steps, kl_final_ratio)
         # Fit the critic's level to the reward model at its first rollout (`PPORollout.collect_rollouts`)
         self.rm_critic_calibration = rm_critic_calibration
-        self._kl_ref_policy = None
         if _init_setup_model:
             self._setup_model()
 
@@ -212,14 +188,14 @@ class PPOTrainer(PPORollout):
                 assert self.clip_range_vf > 0, "`clip_range_vf` must be positive or `None`"
             self.clip_range_vf = FloatSchedule(self.clip_range_vf)
 
-    def train_policy_and_models(self, clip_range, clip_range_vf, model_to_train="Both") -> Tensor:
+    def train_policy_and_models(self, clip_range, clip_range_vf) -> Tensor:
         loss = None
         continue_training = True
         epochs = max(self.n_epochs, self.model_n_epochs)
         for epoch in range(epochs):
             for rollout_data in self.ppo_rollout_buffer.get(self.batch_size):
                 # Train intrinsic reward models
-                if epoch < self.model_n_epochs and model_to_train in ["IntRew", "Both"]:
+                if epoch < self.model_n_epochs:
                     if self.policy.int_rew_source != ModelType.NoModel:
                         self.policy.int_rew_model.optimize(
                             rollout_data=rollout_data,
@@ -227,7 +203,7 @@ class PPOTrainer(PPORollout):
                             int_rew_source=self.policy.int_rew_source,
                         )
                 # Training for policy and value nets
-                if epoch < self.n_epochs and model_to_train in ["Policy", "Both"]:
+                if epoch < self.n_epochs:
                     loss, continue_training = self.ppo_update(epoch, rollout_data, clip_range, clip_range_vf)
                 # END OF A TRAINING BATCH
                 if not continue_training:
@@ -346,7 +322,7 @@ class PPOTrainer(PPORollout):
         # Train PPO policy (+value function) and intrinsic reward models
         self._schedule_kl_coef()
         kl_coef_used = self._kl_coef_value
-        ppo_loss = self.train_policy_and_models(clip_range, clip_range_vf, "Both")
+        ppo_loss = self.train_policy_and_models(clip_range, clip_range_vf)
         self._adapt_kl_coef()
         
         # Update stats
@@ -409,52 +385,7 @@ class PPOTrainer(PPORollout):
     
     def train_mode(self) -> None:
         self.ppo_rollout_buffer.train
-        if self.kl_coef > 0 and self._kl_ref_policy is None:
-            self._kl_ref_policy = self._make_kl_reference()
-            # The training phase starts with the initial coefficient (a resumed run keeps its scheduled or adapted one)
-            self._kl_coef_value = self.kl_coef
-            self._kl_start_timesteps = self.num_timesteps
-
-    def _schedule_kl_coef(self) -> None:
-        # Linear / exponential annealing, from the samples collected since the start of the training phase
-        if self.kl_schedule not in ("linear", "exponential") or self._kl_ref_policy is None:
-            return
-        if getattr(self, '_kl_start_timesteps', None) is None:  # Checkpoints saved before the schedules existed
-            self._kl_start_timesteps = self.num_timesteps
-        progress = min(max((self.num_timesteps - self._kl_start_timesteps) / self.kl_anneal_steps, 0.0), 1.0)
-        if self.kl_schedule == "linear":
-            self._kl_coef_value = self.kl_coef * (1.0 - progress)
-        else:
-            self._kl_coef_value = self.kl_coef * self.kl_final_ratio ** progress
-
-    def _adapt_kl_coef(self) -> None:
-        # Proportional controller of Ziegler et al. (2019), as in TRL's AdaptiveKLController: the error is clipped to
-        # +-20% and scaled by the samples of this iteration over the horizon
-        kl_values = self.training_stats.data.get('kl_ref') if hasattr(self, 'training_stats') else None
-        if self.kl_schedule != "adaptive" or self._kl_ref_policy is None or not kl_values:
-            return
-        kl = float(np.mean([float(v) for v in kl_values]))
-        error = float(np.clip(kl / self.kl_target - 1.0, -0.2, 0.2))
-        self._kl_coef_value *= 1.0 + error * self.n_steps * self.n_envs / self.kl_horizon
-
-    def _make_kl_reference(self, state_dict: Optional[Dict[str, th.Tensor]] = None):
-        """A frozen copy of the policy without its IR model (of `state_dict` if given, else of the current policy)."""
-        ref_policy = self.policy_class(
-            self.observation_space,
-            self.action_space,
-            self.lr_schedule,
-            use_sde=self.use_sde,
-            **dict(self.policy_kwargs, int_rew_source=ModelType.NoModel),
-        ).to(self.device)
-        if state_dict is None:
-            state_dict = {k: v for k, v in self.policy.state_dict().items() if not k.startswith('int_rew_model.')}
-        missing, unexpected = ref_policy.load_state_dict(state_dict, strict=False)
-        if missing or unexpected:
-            raise ValueError(f"The KL reference policy does not match the policy (missing: {missing}, unexpected: {unexpected})")
-        ref_policy.optimizer = None
-        ref_policy.requires_grad_(False)
-        ref_policy.eval()
-        return ref_policy
+        self._start_kl_reference()
 
     def _get_optimizer_state_names(self):
         return ["policy.optimizer"] + super(PPOTrainer, self)._get_optimizer_state_names()

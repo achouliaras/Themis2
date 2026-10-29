@@ -37,7 +37,7 @@
 set -e
 case "${LINES_COPY:-}" in
   1) RUN_LINES="rmt_only_pretrain_all_policy_kl rmt_only_real_all_policy_kl" FIGURES="data" bash run_RM_test.sh ;;
-  2) RUN_LINES="rmt_only_real_calib_policy_kl ext_only_kl" FIGURES="calib" bash run_RM_test.sh ;;
+  2) REDRAW_SEEDS=7 RUN_LINES="rmt_only_real_calib_policy_kl ext_only_kl" FIGURES="calib" bash run_RM_test.sh ;;
   3) RUN_LINES="rmt_only_real_all_calib_policy_kl" FIGURES="real_all" bash run_RM_test.sh ;;
   4) RUN_LINES="rmt_only_real_all_mirror_policy_kl" FIGURES="real_all" bash run_RM_test.sh ;;
   5) RUN_LINES="rmt_only_real_all_mirror_calib_policy_kl" FIGURES="real_all" bash run_RM_test.sh ;;

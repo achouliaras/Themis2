@@ -1,6 +1,5 @@
 import numpy as np
 import itertools
-from typing import Optional
 import pandas as pd
 
 class BordaCopelandSampling:

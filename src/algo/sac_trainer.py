@@ -3,7 +3,8 @@ import torch as th
 import wandb
 from gymnasium import spaces
 
-from src.utils.loggers import StatisticsLogger, LocalLogger
+from src.utils.loggers import LocalLogger
+from src.algo.kl_reference import KLReferenceMixin
 from src.algo.sac_rollout import SACRollout
 from src.algo.buffers.sac_buffer import SACReplayBufferSamples
 from src.algo.reward_models.mlp_ensemble import MLPEnsemble
@@ -17,7 +18,7 @@ from torch.nn import functional as F
 from typing import Any, Dict, List, Optional, Tuple, Type, Union
 
 
-class SACTrainer(SACRollout):
+class SACTrainer(KLReferenceMixin, SACRollout):
     """
     Soft Actor-Critic for discrete (Christodoulou, 2019) and continuous
     (Haarnoja et al., 2018) action spaces, with the same intrinsic reward and
@@ -31,6 +32,9 @@ class SACTrainer(SACRollout):
         With sparse rewards given on termination (e.g. MiniGrid), the entropy bonus accumulated
         until a (bootstrapped) timeout can exceed the goal reward, so that the agent learns to
         avoid the goal. Disabling it keeps the entropy term in the actor loss only.
+    :param kl_coef: Coefficient of a KL penalty to the policy at the start of the training phase (the pretrained
+        policy), as `PPOTrainer`'s (discrete actions; see `sac_update`), with the same schedules (`kl_schedule`,
+        `kl_target`, `kl_horizon`, `kl_anneal_steps`, `kl_final_ratio`, see `KLReferenceMixin`).
     """
     def __init__(
         self,
@@ -84,6 +88,12 @@ class SACTrainer(SACRollout):
         log_explored_states: Optional[int] = None,
         local_logger: Optional[LocalLogger] = None,
         use_wandb: bool = False,
+        kl_coef: float = 0.0,
+        kl_schedule: str = "none",
+        kl_target: float = 0.0,
+        kl_horizon: int = 10000,
+        kl_anneal_steps: int = 0,
+        kl_final_ratio: float = 0.01,
     ):
         super(SACTrainer, self).__init__(
             policy,
@@ -148,6 +158,10 @@ class SACTrainer(SACRollout):
         self.log_ent_coef = None
         self.ent_coef_optimizer = None
         self.ent_coef_tensor = None
+        # KL penalty to the policy at the start of the training phase (the pretrained policy), as in RLHF
+        if kl_coef > 0 and not isinstance(self.action_space, spaces.Discrete):
+            raise NotImplementedError("The KL penalty of SAC is only implemented for discrete actions")
+        self._init_kl(kl_coef, kl_schedule, kl_target, kl_horizon, kl_anneal_steps, kl_final_ratio)
         if _init_setup_model:
             self._setup_model()
 
@@ -204,6 +218,16 @@ class SACTrainer(SACRollout):
     def sac_update(self, data: SACReplayBufferSamples) -> None:
         is_discrete = isinstance(self.action_space, spaces.Discrete)
         ent_coef = self.get_ent_coef()
+        # KL penalty to the reference policy, KL(policy || reference) over all actions, from the reference's
+        # log-probabilities stored with the transitions (`SACRollout._enable_kl_reference_in_buffer`). In PPO it is
+        # part of one loss, so it also pulls the shared CNN + GRU encoder (whose memories the reward model reads) back
+        # toward the reference's. SAC trains the encoder with the critic loss only, so the penalty is added to both
+        # losses: to the critic loss for the encoder (the gradients it leaves on the actor head are cleared before the
+        # actor update), and to the actor loss for the actor head
+        use_kl = self.kl_coef > 0 and self._kl_ref_policy is not None and data.ref_log_probs is not None
+
+        def kl_to_reference(probs, log_probs):
+            return (probs * (log_probs - data.ref_log_probs)).sum(dim=-1).mean()
 
         # Critic update (also trains the shared CNN + GRU encoder)
         target_q_values = self.compute_target_q_values(data, ent_coef if self.backup_entropy else th.zeros_like(ent_coef))
@@ -214,9 +238,12 @@ class SACTrainer(SACRollout):
         else:
             current_q_values = self.policy.q_values(features, data.actions)
         critic_loss = 0.5 * sum(F.mse_loss(current_q, target_q_values) for current_q in current_q_values)
+        encoder_loss = critic_loss
+        if use_kl:
+            encoder_loss = critic_loss + self._kl_coef_value * kl_to_reference(*self.policy.action_probs(features))
 
         self.policy.critic_optimizer.zero_grad()
-        critic_loss.backward()
+        encoder_loss.backward()
         self._clip_grad_norm(self.policy.critic_parameters())
         self.policy.critic_optimizer.step()
 
@@ -228,6 +255,9 @@ class SACTrainer(SACRollout):
                 min_q_values = self.policy.min_q_values(features)
             actor_loss = (probs * (ent_coef * log_probs - min_q_values)).sum(dim=-1).mean()
             entropy = -(probs * log_probs).sum(dim=-1)
+            if use_kl:
+                kl_ref = kl_to_reference(probs, log_probs)
+                actor_loss = actor_loss + self._kl_coef_value * kl_ref
         else:
             actions_pi, log_prob = self.policy.action_log_prob(features)
             min_q_values = self.policy.min_q_values(features, actions_pi)
@@ -259,6 +289,8 @@ class SACTrainer(SACRollout):
             rewards=data.rewards.mean(),
             intrinsic_rewards=data.intrinsic_rewards.mean(),
         )
+        if use_kl:
+            self.training_stats.add(kl_ref=kl_ref)
 
     def train(self, gradient_steps: int, batch_size: int = 256) -> None:
         # Update optimizers learning rate
@@ -266,6 +298,8 @@ class SACTrainer(SACRollout):
         if self.ent_coef_optimizer is not None:
             optimizers.append(self.ent_coef_optimizer)
         self._update_learning_rate(optimizers)
+        # The KL coefficient of these updates (annealed with the samples collected since the start of training)
+        self._schedule_kl_coef()
 
         for _ in range(gradient_steps):
             replay_data = self.replay_buffer.sample(batch_size)
@@ -294,6 +328,8 @@ class SACTrainer(SACRollout):
             "train/n_updates": self._n_updates,
             "train/target_entropy": self.target_entropy,
         }
+        if self._kl_ref_policy is not None:
+            log_data.update({"train/kl_coef": self._kl_coef_value})
         # Update with other stats
         log_data.update(self.training_stats.to_dict())
         # Logging with wandb
@@ -349,6 +385,12 @@ class SACTrainer(SACRollout):
 
     def train_mode(self) -> None:
         self.replay_buffer.train
+        self._start_kl_reference()
+        self._enable_kl_reference_in_buffer()
+
+    def _end_train_iteration(self) -> None:
+        # The adaptive KL coefficient follows the KL measured over the iteration's updates, as PPO's
+        self._adapt_kl_coef()
 
     def save(self, path: str) -> None:
         super(SACTrainer, self).save(path, include=["run_id"])

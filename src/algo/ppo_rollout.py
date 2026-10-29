@@ -17,14 +17,14 @@ from src.utils.enum_types import ModelType, EnvSrc
 
 from stable_baselines3.common.base_class import BaseAlgorithm
 from stable_baselines3.common.callbacks import BaseCallback
-from stable_baselines3.common.policies import ActorCriticPolicy, BasePolicy
+from stable_baselines3.common.policies import ActorCriticPolicy
 from stable_baselines3.common.type_aliases import GymEnv, MaybeCallback, Schedule
 from stable_baselines3.common.utils import obs_as_tensor, safe_mean
 from stable_baselines3.common.vec_env import VecEnv
 from stable_baselines3.common.callbacks import EvalCallback
 from stable_baselines3.common.save_util import load_from_zip_file
 
-from typing import Any, Dict, Iterable, List, Optional, Tuple, Type, Union
+from typing import Any, Dict, Iterable, List, Optional, Type, Union
 
 # Statistics that the rollout buffer accumulates across rollouts (its other attributes are configuration,
 # or data that is reset at the start of every rollout)
@@ -278,7 +278,7 @@ class PPORollout(BaseAlgorithm):
         self._last_rm_mems = None
         self._last_ref_mems = None
 
-        if self.int_rew_source in [ModelType.AEGIS, ModelType.AEGIS_alt, ModelType.AEGIS_global_only, ModelType.AEGIS_local_only]:
+        if self.int_rew_source in [ModelType.AEGIS, ModelType.AEGIS_global_only, ModelType.AEGIS_local_only]:
             self.policy.int_rew_model.init_obs_queue(self._last_obs)
             # last_obs_tensor = obs_as_tensor(self._last_obs, self.device)
             # self.policy.int_rew_model.init_novel_experience_memory(last_obs_tensor, 
@@ -445,7 +445,7 @@ class PPORollout(BaseAlgorithm):
             if dones[env_id]:
                 if policy_mems is not None: policy_mems[env_id] *= 0.0
                 if model_mems is not None: model_mems[env_id] *= 0.0
-                if self.int_rew_source in [ModelType.AEGIS, ModelType.AEGIS_alt, ModelType.AEGIS_global_only, ModelType.AEGIS_local_only]:
+                if self.int_rew_source in [ModelType.AEGIS, ModelType.AEGIS_global_only, ModelType.AEGIS_local_only]:
                     if self._last_global_novelty is not None: self._last_global_novelty[env_id] = 0.0
                 self.episodic_obs_emb_history[env_id] = None
                 self.episodic_trj_emb_history[env_id] = None
@@ -534,21 +534,8 @@ class PPORollout(BaseAlgorithm):
             # Logging with local logger
             if self.local_logger is not None:
                 self.local_logger.write(log_data, log_type='rollout')
-            # Drift of a run with a reward model, in its own file (rollout.csv keeps its columns)
-            drift_row = getattr(self, '_drift_row', None)
-            if drift_row is not None:
-                drift_row = {"iterations": self.iteration, "time/total_timesteps": self.num_timesteps, **drift_row}
-                if self.use_wandb:
-                    wandb.log(drift_row)
-                if self.local_logger is not None:
-                    self.local_logger.write(drift_row, log_type='drift')
-            self._drift_row = None
-            # The percentiles of the rollout's RM rewards, in their own file (to compare whole distributions offline)
-            quantiles_row = getattr(self, '_drift_quantiles_row', None)
-            if quantiles_row is not None and self.local_logger is not None:
-                self.local_logger.write({"iterations": self.iteration, "time/total_timesteps": self.num_timesteps,
-                                         **quantiles_row}, log_type='drift_quantiles')
-            self._drift_quantiles_row = None
+            # Drift of a run with a reward model
+            self._write_drift_rows()
 
         # Log visualized data
         if self.enable_plotting and self.use_wandb:
@@ -648,7 +635,7 @@ class PPORollout(BaseAlgorithm):
                 target_dists_tensor = None
 
         # Aegis
-        if self.int_rew_source in [ModelType.AEGIS, ModelType.AEGIS_alt, ModelType.AEGIS_global_only, ModelType.AEGIS_local_only]:
+        if self.int_rew_source in [ModelType.AEGIS, ModelType.AEGIS_global_only, ModelType.AEGIS_local_only]:
             intrinsic_rewards, model_mems, last_global_novelty = self.policy.int_rew_model.get_intrinsic_rewards(
                 curr_obs=curr_obs_tensor,
                 next_obs=next_obs_tensor,
@@ -812,7 +799,6 @@ class PPORollout(BaseAlgorithm):
             # If using reward model, modify the extrinsic rewards
             extrinsic_rewards = rewards.copy()
             if reward_model is not None:
-                # print(" ==== Shouldn't be here 1 ==== ")
                 with th.no_grad():
                     obs_tensor = obs_as_tensor(self._last_obs, self.device)
                     clipped_actions_tensor = th.as_tensor(clipped_actions, dtype=th.int64, device=self.device)
@@ -836,18 +822,8 @@ class PPORollout(BaseAlgorithm):
                         rewards, disagreement = reward_model.policy.r_hat(
                             obs_tensor, clipped_actions_tensor, self._last_policy_mems, get_disagreement=True,
                             **rm_next)
-                    if ref_log_probs is not None:
-                        # The agent's memories against those of the pretrained (KL reference) policy on the same
-                        # observations: the memories the RM's frozen copy of that GRU expects
-                        drift['mem_dist'] += th.linalg.vector_norm(
-                            (self._last_policy_mems - self._last_ref_mems).flatten(1), dim=1).sum().item()
-                        drift['mem_norm'] += th.linalg.vector_norm(self._last_ref_mems.flatten(1), dim=1).sum().item()
-                        if not getattr(reward_model.policy, 'own_memories', False):
-                            # The change of the RM's reward that the agent's memories cause
-                            ref_rewards = reward_model.policy.r_hat(
-                                obs_tensor, clipped_actions_tensor, self._last_ref_mems, **rm_next)
-                            drift['mem_errors'].append((rewards - ref_rewards).abs().cpu().numpy())
-                    drift['disagreements'].append(disagreement.reshape(-1).cpu().numpy())
+                    self._accumulate_drift(drift, reward_model, obs_tensor, clipped_actions_tensor, rm_next, rewards,
+                                           disagreement, with_reference=ref_log_probs is not None)
                     rewards = rewards.cpu().numpy()
                     drift['rewards'].append(rewards)
             
@@ -903,8 +879,6 @@ class PPORollout(BaseAlgorithm):
                 self._last_model_mems = model_mems.detach().clone()
 
         if reward_model is not None and self.rm_rew_coef > 0:
-            # print(" ==== Shouldn't be here 2 ==== ")
-            # ppo_rollout_buffer.include_true_rewards
             ppo_rollout_buffer.compute_rm_rewards()
         ppo_rollout_buffer.compute_intrinsic_rewards(num_timesteps=self.num_timesteps, total_timesteps=self.total_timesteps+self.num_timesteps_completed)
         # With --rm_critic_calibration, the first rollout with a reward model fits the critic's level to the new
@@ -921,6 +895,38 @@ class PPORollout(BaseAlgorithm):
         self._drift_row = self._drift_metrics(drift, offset if calibrate else None) if drift is not None else None
         callback.on_rollout_end()
         return True
+
+    def _accumulate_drift(self, drift: dict, reward_model, obs_tensor: th.Tensor, actions_tensor: th.Tensor,
+                          rm_next: dict, rewards: th.Tensor, disagreement: th.Tensor, with_reference: bool) -> None:
+        # One step's drift terms (`_drift_metrics`); the caller appends the step's RM rewards to drift['rewards']
+        if with_reference:
+            # The agent's memories against those of the pretrained (KL reference) policy on the same
+            # observations: the memories the RM's frozen copy of that GRU expects
+            drift['mem_dist'] += th.linalg.vector_norm(
+                (self._last_policy_mems - self._last_ref_mems).flatten(1), dim=1).sum().item()
+            drift['mem_norm'] += th.linalg.vector_norm(self._last_ref_mems.flatten(1), dim=1).sum().item()
+            if not getattr(reward_model.policy, 'own_memories', False):
+                # The change of the RM's reward that the agent's memories cause
+                ref_rewards = reward_model.policy.r_hat(obs_tensor, actions_tensor, self._last_ref_mems, **rm_next)
+                drift['mem_errors'].append((rewards - ref_rewards).abs().cpu().numpy())
+        drift['disagreements'].append(disagreement.reshape(-1).cpu().numpy())
+
+    def _write_drift_rows(self) -> None:
+        # The drift row of the last rollout, in its own file (rollout.csv keeps its columns), and the percentiles of
+        # its RM rewards, in their own file (to compare whole distributions offline)
+        drift_row = getattr(self, '_drift_row', None)
+        if drift_row is not None:
+            drift_row = {"iterations": self.iteration, "time/total_timesteps": self.num_timesteps, **drift_row}
+            if self.use_wandb:
+                wandb.log(drift_row)
+            if self.local_logger is not None:
+                self.local_logger.write(drift_row, log_type='drift')
+        self._drift_row = None
+        quantiles_row = getattr(self, '_drift_quantiles_row', None)
+        if quantiles_row is not None and self.local_logger is not None:
+            self.local_logger.write({"iterations": self.iteration, "time/total_timesteps": self.num_timesteps,
+                                     **quantiles_row}, log_type='drift_quantiles')
+        self._drift_quantiles_row = None
 
     def _drift_metrics(self, drift: dict, critic_offset: Optional[float]) -> dict:
         """
@@ -1102,7 +1108,7 @@ class PPORollout(BaseAlgorithm):
         # The KL reference policy is saved as its parameters (the module itself is not part of the data)
         exclude_list = list(exclude) if exclude is not None else []
         exclude_list.extend(["_kl_ref_policy", "_last_rm_mems", "_last_ref_mems", "_drift_row", "_drift_quantiles_row",
-                             "_image_rng"])
+                             "_drift", "_image_rng"])
         # Non-parameter state of the IR model (e.g. AEGIS/DEIR observation queue, running statistics)
         int_rew_model = getattr(self.policy, "int_rew_model", None)
         self._int_rew_model_state = int_rew_model.get_checkpoint_state() if int_rew_model is not None else None

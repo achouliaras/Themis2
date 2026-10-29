@@ -1,7 +1,5 @@
 import numpy as np
 import os, re, cv2
-import itertools
-from typing import Optional
 import pandas as pd
 
 class CustomSampling:

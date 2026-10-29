@@ -5,11 +5,9 @@ import warnings
 warnings.filterwarnings("ignore", message=".*attribute with value.*was provided to the.*Field.*function.*")
 warnings.filterwarnings("ignore", message=".*Overriding environment.*already in registry.*")
 
-from concurrent.futures import ThreadPoolExecutor
 import os, re, time, glob
 import imageio
 import numpy as np
-import pandas as pd
 import torch as th
 import gymnasium as gym
 
@@ -18,7 +16,7 @@ from src.env.subproc_vec_env import obs_options_changed
 from src.algo.algo_utils import algo_option, ppo_options, sac_options, set_config_options, get_algo_classes, \
     get_algo_name, get_policy_kwargs, get_trainer_kwargs
 from src.utils.configs import TrainingConfig
-from src.utils.enum_types import EnvSrc, XplainMethod
+from src.utils.enum_types import XplainMethod
 from src.utils.xai_utils import PPONetworkWrapper, SACNetworkWrapper, fetch_captum_explainer, generate_attribution_map
 from stable_baselines3.common.utils import set_random_seed
 from stable_baselines3.common.utils import obs_as_tensor
@@ -300,7 +298,6 @@ def generate_trajectories(config):
 @click.option('--env_source', default='minigrid', type=str, help='minigrid or procgen')
 @click.option('--game_name', default="DoorKey-8x8", type=str, help='e.g. DoorKey-8x8, ninja, jumper')
 @click.option('--project_name', required=False, type=str, help='Where to store training logs (wandb option)')
-@click.option('--map_size', default=5, type=int, help='Size of the minigrid room')
 @click.option('--can_see_walls', default=1, type=int, help='Whether walls are visible to the agent')
 @click.option('--fully_obs', default=0, type=int, help='Whether the agent can receive full observations')
 @click.option('--image_noise_scale', default=0.0, type=float, help='Standard deviation of the Gaussian noise')
@@ -393,7 +390,7 @@ def generate_trajectories(config):
 @click.option('--use_status_predictor', default=0, type=int, help='Whether to train status predictors for analysis (MiniGrid only)')
 
 def main(algo, run_id, group_name, log_dir, total_steps, features_dim, model_features_dim, learning_rate, model_learning_rate, num_processes, batch_size,
-         n_steps, env_source, game_name, project_name, map_size, can_see_walls, fully_obs, image_noise_scale, procgen_mode, procgen_num_threads,
+         n_steps, env_source, game_name, project_name, can_see_walls, fully_obs, image_noise_scale, procgen_mode, procgen_num_threads,
          log_explored_states, fixed_seed, gamma, max_grad_norm,
          reward_learning_frequency, episode_num, tries_per_episode, lock_env_tries, lock_env_run_id, preference_buffer_capacity,
          sampling_strategy, pair_num, curr_iter, reward_epochs, reward_batch_size, reward_learning_rate, reward_ensemble_size, reward_activation_fn,

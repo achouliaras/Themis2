@@ -6,10 +6,7 @@ import numpy as np
 import pandas as pd
 import time
 import torch as th
-from torch import nn
-import torch.nn.functional as F
 import wandb
-import warnings
 from minigrid.core.world_object import Key, Door, Goal
 from src.algo.buffers.preference_buffer import PreferenceBuffer, rl_next_inputs
 from src.algo.reward_models.mlp_ensemble import MLPEnsemble
@@ -24,9 +21,8 @@ from stable_baselines3.common.policies import ActorCriticPolicy
 from stable_baselines3.common.type_aliases import GymEnv, MaybeCallback, Schedule
 from stable_baselines3.common.utils import obs_as_tensor, safe_mean
 from stable_baselines3.common.vec_env import VecEnv
-from stable_baselines3.common.callbacks import EvalCallback
 
-from typing import Any, Dict, Iterable, Optional, Tuple, Type, Union
+from typing import Any, Dict, Iterable, Optional, Type, Union
 
 class RewardModelTrainer(BaseAlgorithm):
     def __init__(
@@ -257,7 +253,7 @@ class RewardModelTrainer(BaseAlgorithm):
         self._last_policy_mems = float_zeros([self.n_envs, self.rl_policy.gru_layers, self.rl_policy.dim_policy_features])
         self._last_model_mems = float_zeros([self.n_envs, self.rl_policy.gru_layers, self.rl_policy.dim_model_features])
 
-        if self.int_rew_source in [ModelType.AEGIS, ModelType.AEGIS_alt, ModelType.AEGIS_global_only, ModelType.AEGIS_local_only]:
+        if self.int_rew_source in [ModelType.AEGIS, ModelType.AEGIS_global_only, ModelType.AEGIS_local_only]:
             self._last_global_novelty = np.zeros(self.n_envs, dtype=np.float32)
         
     def init_on_rollout_start(self):
@@ -401,7 +397,7 @@ class RewardModelTrainer(BaseAlgorithm):
             if dones[env_id]:
                 if policy_mems is not None: policy_mems[env_id] *= 0.0
                 if model_mems is not None: model_mems[env_id] *= 0.0
-                if self.int_rew_source in [ModelType.AEGIS, ModelType.AEGIS_alt, ModelType.AEGIS_global_only, ModelType.AEGIS_local_only]:
+                if self.int_rew_source in [ModelType.AEGIS, ModelType.AEGIS_global_only, ModelType.AEGIS_local_only]:
                     if self._last_global_novelty is not None: self._last_global_novelty[env_id] = 0.0
                 self.episodic_obs_emb_history[env_id] = None
                 self.episodic_trj_emb_history[env_id] = None
@@ -909,8 +905,6 @@ class RewardModelTrainer(BaseAlgorithm):
     def train(self, timestep_log: int) -> None:
         # Keeps the model of the epoch with the lowest validation loss (`validation_loss`)
         best_val_loss = float('inf')
-        epochs_no_improve = 0
-        patience = 10  # you can make this configurable
         best_model_state = None
 
         # print(self.policy)
@@ -940,20 +934,13 @@ class RewardModelTrainer(BaseAlgorithm):
             if self.verbose>0 and epoch % log_frequency == 0: 
                 print(f"[Epoch {epoch+1}/{self.reward_epochs}] Train loss: {avg_train_loss:.6f}, Val loss: {avg_val_loss:.6f}")
 
-            # --- Early stopping check ---
+            # --- Best model check ---
             if avg_val_loss < best_val_loss:  # strictly lower: on a tie, the earlier epoch is kept
                 best_val_loss = avg_val_loss
-                epochs_no_improve = 0
                 best_model_state = {
                     k: v.detach().clone().cpu() for k, v in self.policy.state_dict().items()
                 }
                 print(f"   New best model found at epoch {epoch+1} with val loss: {best_val_loss:.6f}")
-            # else:
-            #     epochs_no_improve += 1
-            #     if epochs_no_improve >= patience:
-            #         if self.verbose>0:
-            #             print(f"   Early stopping triggered at epoch {epoch+1}. Best val loss: {best_val_loss:.6f}")
-            #         break
             # --- Logging ---
             log_data = {
                 "time/total_timesteps": timestep_log,

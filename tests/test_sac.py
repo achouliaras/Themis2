@@ -14,6 +14,7 @@ from src.algo.sac_model import SACModel, MlpFeaturesExtractor, get_features_extr
 from src.algo.sac_trainer import SACTrainer
 from src.env.subproc_vec_env import CustomSubprocVecEnv
 from src.utils.enum_types import ModelType, NormType, EnvSrc
+from src.utils.loggers import StatisticsLogger
 from tests.common import FEATURES_DIM, ALL_INT_REW_SOURCES, make_policy_kwargs, make_minigrid_env
 
 
@@ -483,7 +484,9 @@ def test_learn_with_transition_reward_model(minigrid_env):
             next_obs=flat(buffer.new_observations, *buffer.obs_shape).float(),
             next_valid=(flat(buffer.episode_dones).reshape(-1) == 0) | (flat(buffer.timeouts).reshape(-1) > 0),
         ).cpu().numpy()
-    np.testing.assert_allclose(buffer.rm_rewards[:n_stored].reshape(-1), expected, rtol=1e-5, atol=1e-6)
+    # The online rewards come from batches of n_envs (their CNN batch also holds the valid next observations), the
+    # expected ones from one batch: float32 differences of about 1e-5
+    np.testing.assert_allclose(buffer.rm_rewards[:n_stored].reshape(-1), expected, rtol=1e-5, atol=1e-4)
 
 
 @pytest.mark.parametrize("backup_entropy", [True, False])
@@ -517,3 +520,256 @@ def test_trainer_passes_merge_rm_true_rew_to_the_buffer(minigrid_env, tmp_path, 
     other.save_replay_buffer(str(tmp_path / "sac_buffer"))
     model.load_replay_buffer(str(tmp_path / "sac_buffer"))
     assert model.replay_buffer._merge_rm_true_rew is merge
+
+
+# ----------------------------------------------------------------------------------------------------
+# The locked RM configuration with SAC: KL penalty to the pretrained policy, drift logging
+# ----------------------------------------------------------------------------------------------------
+
+def make_reward_model(model, transition=False):
+    ensemble = MLPEnsemble(
+        model.observation_space, model.action_space,
+        optimizer_kwargs=dict(eps=1e-5),
+        model_cnn_features_extractor_class=BatchNormCnnFeaturesExtractor,
+        model_cnn_features_extractor_kwargs=dict(features_dim=FEATURES_DIM, activation_fn=nn.ReLU, model_type=0),
+        model_features_dim=FEATURES_DIM, model_latents_dim=32, use_model_rnn=1, ensemble_size=2, transition=transition,
+    ).to(model.device)
+    ensemble.init_encoder_from_rl_policy(model.policy)
+    return types.SimpleNamespace(policy=ensemble)
+
+
+def policy_state(policy):
+    return {k: v.detach().clone() for k, v in policy.state_dict().items()}
+
+
+def stored(buffer, name, *shape):
+    n_stored = buffer.size()
+    return th.as_tensor(getattr(buffer, name)[:n_stored].reshape(-1, *shape))
+
+
+def test_kl_penalty_to_the_policy_at_the_start_of_training(minigrid_env):
+    model = make_trainer(minigrid_env, EnvSrc.MiniGrid, ModelType.AEGIS, kl_coef=0.5)
+    model.pretrain_mode()
+    model.learn(total_timesteps=64)  # Pretraining: no reference, no penalty
+    assert model._kl_ref_policy is None and 'kl_ref' not in model.training_stats.data
+    assert model.replay_buffer.n_ref_actions == 0 and model.replay_buffer.sample(4).ref_log_probs is None
+
+    model.train_mode()
+    reference = policy_state(model._kl_ref_policy)
+    for k, v in policy_state(model.policy).items():
+        if not k.startswith('int_rew_model.'):
+            th.testing.assert_close(reference[k], v, msg=k)
+    assert not any(p.requires_grad for p in model._kl_ref_policy.parameters())
+    # The pretraining transitions get the reference's log-probabilities, with the memories stored with them
+    buffer, n_pretrain = model.replay_buffer, model.replay_buffer.size()
+    assert buffer.n_ref_actions == minigrid_env.action_space.n
+    with th.no_grad():
+        features, _ = model._kl_ref_policy.extract_features(
+            stored(buffer, 'observations', *buffer.obs_shape).float().to(model.device),
+            stored(buffer, 'last_policy_mems', buffer.gru_layers, buffer.dim_policy_traj).to(model.device))
+        _, expected = model._kl_ref_policy.action_probs(features)
+    th.testing.assert_close(stored(buffer, 'ref_log_probs', buffer.n_ref_actions).to(model.device), expected)
+
+    model.learn(total_timesteps=128, num_timesteps_completed=model.num_timesteps)
+    assert 'kl_ref' in model.training_stats.data
+    # The training-phase transitions carry the reference's distributions (from its own memories)
+    new = buffer.ref_log_probs[n_pretrain:buffer.size()]
+    np.testing.assert_allclose(np.exp(new).sum(axis=-1), 1.0, rtol=1e-5)
+    # The reference stays the policy of the start of training, while the policy is trained
+    for k, v in policy_state(model._kl_ref_policy).items():
+        th.testing.assert_close(v, reference[k], msg=k)
+    assert any(not th.allclose(v, reference[k]) for k, v in policy_state(model.policy).items() if k in reference)
+
+
+def test_kl_penalty_also_trains_the_encoder(minigrid_env):
+    # As in PPO, the penalty reaches the shared CNN + GRU encoder (trained by the critic loss in SAC) and the actor
+    import copy
+    model = make_trainer(minigrid_env, EnvSrc.MiniGrid, kl_coef=1.0, ent_coef=0.1)
+    model.learn(total_timesteps=64)
+    model.train_mode()
+    with th.no_grad():  # A reference away from the policy, so that the penalty has gradients
+        for p in model._kl_ref_policy.actor.parameters():
+            p.add_(0.5)
+    model.replay_buffer.n_ref_actions = 0  # Store the moved reference's log-probabilities
+    model._enable_kl_reference_in_buffer()
+    data = model.replay_buffer.sample(16)
+    policy = copy.deepcopy(model.policy)  # With its optimizers
+
+    def after_one_update(kl_coef_value):
+        model.policy = copy.deepcopy(policy)
+        model._kl_coef_value = kl_coef_value
+        model.training_stats = StatisticsLogger(mode='train')
+        model.sac_update(data)
+        return [policy_state(m) for m in (model.policy.features_extractor, model.policy.actor, model.policy.critic)]
+
+    (enc0, actor0, critic0), (enc1, actor1, critic1) = after_one_update(0.0), after_one_update(10.0)
+    assert any(not th.allclose(enc0[k], enc1[k]) for k in enc0)
+    assert any(not th.allclose(actor0[k], actor1[k]) for k in actor0)
+    for k in critic0:  # The Q heads are not in the penalty
+        th.testing.assert_close(critic0[k], critic1[k], msg=k)
+
+
+def test_kl_reference_and_its_log_probs_are_saved_and_loaded(minigrid_env, tmp_path):
+    model = make_trainer(minigrid_env, EnvSrc.MiniGrid, kl_coef=0.5)
+    model.learn(total_timesteps=64)
+    model.train_mode()
+    reference = policy_state(model._kl_ref_policy)
+    model.learn(total_timesteps=64, num_timesteps_completed=model.num_timesteps)
+    model.save(str(tmp_path / "sac_model"))
+    model.save_replay_buffer(str(tmp_path / "sac_buffer"))
+
+    loaded = SACTrainer.load(str(tmp_path / "sac_model"), env=minigrid_env)
+    assert loaded.kl_coef == 0.5 and loaded._kl_ref_policy is not None
+    for k, v in policy_state(loaded._kl_ref_policy).items():
+        th.testing.assert_close(v.cpu(), reference[k].cpu(), msg=k)
+    loaded.load_replay_buffer(str(tmp_path / "sac_buffer"))
+    np.testing.assert_array_equal(loaded.replay_buffer.ref_log_probs, model.replay_buffer.ref_log_probs)
+    loaded.train_mode()  # Keeps the loaded reference and the stored log-probabilities
+    for k, v in policy_state(loaded._kl_ref_policy).items():
+        th.testing.assert_close(v.cpu(), reference[k].cpu(), msg=k)
+    np.testing.assert_array_equal(loaded.replay_buffer.ref_log_probs, model.replay_buffer.ref_log_probs)
+    loaded.learn(total_timesteps=64, num_timesteps_completed=loaded.num_timesteps)
+
+
+@pytest.mark.parametrize("schedule", ["linear", "exponential"])
+def test_kl_coefficient_annealing(minigrid_env, tmp_path, schedule):
+    import pandas as pd
+    from src.utils.loggers import LocalLogger
+    samples = 32 * minigrid_env.num_envs
+    model = make_trainer(minigrid_env, EnvSrc.MiniGrid, kl_coef=0.1, kl_schedule=schedule, kl_anneal_steps=4 * samples,
+                         local_logger=LocalLogger(str(tmp_path)))
+    model.learn(total_timesteps=64)
+    model.train_mode()
+    start = model.num_timesteps
+    expected = (lambda p: 0.1 * (1 - p)) if schedule == "linear" else (lambda p: 0.1 * 0.01 ** p)
+    model.learn(total_timesteps=3 * samples, num_timesteps_completed=start)
+    # The coefficient of the last updates follows the samples collected since the start of the phase
+    assert model._kl_coef_value == pytest.approx(expected(min((model.num_timesteps - start) / (4 * samples), 1.0)),
+                                                 rel=0.02)
+    train = pd.read_csv(tmp_path / "train.csv")
+    coefs = train["train/kl_coef"].dropna().to_numpy()
+    assert len(coefs) == 3 and (np.diff(coefs) < 0).all() and coefs[0] < 0.1
+
+
+def test_adaptive_kl_coefficient_is_adapted_every_training_iteration(minigrid_env):
+    model = make_trainer(minigrid_env, EnvSrc.MiniGrid, kl_coef=0.1, kl_schedule='adaptive', kl_target=0.05,
+                         kl_horizon=1000)
+    samples = 32 * minigrid_env.num_envs
+    calls = []
+    adapt = model._adapt_kl_coef
+
+    def spy():
+        kl_values = model.training_stats.data.get('kl_ref')
+        before = model._kl_coef_value
+        adapt()
+        calls.append((kl_values, before, model._kl_coef_value))
+    model._adapt_kl_coef = spy
+
+    model.learn(total_timesteps=64)  # Pretraining: no reference, the coefficient does not change
+    assert all(after == before == 0.1 for _, before, after in calls)
+    calls.clear()
+    model.train_mode()
+    model.learn(total_timesteps=3 * samples, num_timesteps_completed=model.num_timesteps)
+    assert len(calls) == 3  # Once per training iteration, from that iteration's measured KL
+    for kl_values, before, after in calls:
+        kl = np.mean([float(v) for v in kl_values])
+        assert after == pytest.approx(before * (1 + np.clip(kl / 0.05 - 1, -0.2, 0.2) * samples / 1000))
+
+
+def test_kl_options_are_checked(minigrid_env, pendulum_env):
+    with pytest.raises(ValueError, match="kl_schedule must be one of"):
+        make_trainer(minigrid_env, EnvSrc.MiniGrid, kl_coef=0.1, kl_schedule="cosine")
+    with pytest.raises(ValueError, match="kl_anneal_steps"):
+        make_trainer(minigrid_env, EnvSrc.MiniGrid, kl_coef=0.1, kl_schedule="linear")
+    with pytest.raises(NotImplementedError, match="discrete actions"):
+        make_trainer(pendulum_env, None, kl_coef=0.1)
+
+
+def test_trainer_kwargs_pass_the_kl_options_and_warn_about_critic_calibration(monkeypatch):
+    from src.algo import algo_utils
+    monkeypatch.setattr(algo_utils, "_get_common_trainer_kwargs", lambda config, policy_kwargs, env: {})
+    config = types.SimpleNamespace(kl_coef=0.1, kl_schedule='exponential', kl_anneal_steps=0, train_for=1000,
+                                   reward_learning_frequency=-1, total_steps=5000, rm_critic_calibration=1)
+    with pytest.warns(UserWarning, match="rm_critic_calibration is PPO-only"):
+        kwargs = algo_utils.get_sac_trainer_kwargs(config, {}, None)
+    assert kwargs["kl_coef"] == 0.1 and kwargs["kl_schedule"] == 'exponential'
+    assert kwargs["kl_anneal_steps"] == 1000  # The training phase, as for PPO
+    assert "rm_critic_calibration" not in kwargs
+
+
+DRIFT_COLUMNS = ["iterations", "time/total_timesteps", "drift/memory_rel", "drift/rm_reward_mem_error",
+                 "drift/rm_reward_mean", "drift/rm_reward_std", "drift/rm_reward_pos_share", "drift/rm_reward_mean_z",
+                 "drift/rm_disagreement"]
+
+
+@pytest.mark.parametrize("kl_coef", [0.0, 0.1])
+def test_drift_csv_with_a_reward_model(minigrid_env, tmp_path, kl_coef):
+    import pandas as pd
+    from src.utils.loggers import LocalLogger
+    model = make_trainer(minigrid_env, EnvSrc.MiniGrid, rm_rew_coef=1.0, kl_coef=kl_coef,
+                         local_logger=LocalLogger(str(tmp_path)))
+    model.learn(total_timesteps=64)  # pretraining: no reward model, no drift.csv
+    assert not (tmp_path / "drift.csv").exists()
+    model.train_mode()
+    samples = 32 * minigrid_env.num_envs
+    model.learn(total_timesteps=3 * samples, num_timesteps_completed=model.num_timesteps,
+                reward_model=make_reward_model(model, transition=True))
+    drift = pd.read_csv(tmp_path / "drift.csv")
+    rollout = pd.read_csv(tmp_path / "rollout.csv")
+    assert set(DRIFT_COLUMNS) <= set(drift.columns) and len(drift) == 3
+    assert "drift/critic_calibration_offset" not in drift.columns
+    # One row per iteration (n_steps per env over the train_freq chunks), on the rollout rows' steps
+    assert list(drift["time/total_timesteps"]) == list(rollout["time/total_timesteps"].iloc[-3:])
+    assert drift["drift/rm_reward_mean_z"].iloc[0] == pytest.approx(0.0)
+    quantiles = pd.read_csv(tmp_path / "drift_quantiles.csv")
+    assert list(quantiles["time/total_timesteps"]) == list(drift["time/total_timesteps"])
+    assert (drift["drift/rm_disagreement"] >= 0).all()
+    if kl_coef > 0:
+        # The memory drift against the reference policy's own memories (none at the first steps of training)
+        assert (drift["drift/memory_rel"] >= 0).all() and drift["drift/rm_reward_mem_error"].notna().all()
+    else:
+        assert drift["drift/memory_rel"].isna().all() and drift["drift/rm_reward_mem_error"].isna().all()
+
+
+def test_no_reward_model_rewards_as_without_one(minigrid_env):
+    # A buffer that carries RM rewards (e.g. of an earlier run) is rewarded with the true rewards without an RM
+    model = make_trainer(minigrid_env, EnvSrc.MiniGrid, rm_rew_coef=1.0, ext_rew_coef=1.0)
+    model.learn(total_timesteps=64)
+    reward_model = make_reward_model(model)
+    model.learn(total_timesteps=64, init=False, reset_num_timesteps=False, reward_model=reward_model)
+    assert model.replay_buffer.use_rm_rewards
+    model.learn(total_timesteps=64, init=False, reset_num_timesteps=False)
+    assert not model.replay_buffer.use_rm_rewards
+    # The same reward model again: the whole buffer is relabelled (also the transitions stored without it)
+    model.learn(total_timesteps=64, init=False, reset_num_timesteps=False, reward_model=reward_model)
+    buffer, n_stored = model.replay_buffer, model.replay_buffer.size()
+    assert buffer.use_rm_rewards
+    with th.no_grad():
+        expected = reward_model.policy.r_hat(
+            stored(buffer, 'observations', *buffer.obs_shape).float().to(model.device),
+            stored(buffer, 'actions').long().reshape(-1).to(model.device),
+            stored(buffer, 'last_policy_mems', buffer.gru_layers, buffer.dim_policy_traj).to(model.device)).cpu().numpy()
+    np.testing.assert_allclose(buffer.rm_rewards[:n_stored].reshape(-1), expected, rtol=1e-5, atol=1e-4)
+
+
+def test_drift_rows_of_a_skipped_iteration_are_not_written_later(minigrid_env, tmp_path):
+    import pandas as pd
+    from src.utils.loggers import LocalLogger
+    model = make_trainer(minigrid_env, EnvSrc.MiniGrid, rm_rew_coef=1.0, local_logger=LocalLogger(str(tmp_path)))
+    samples = 32 * minigrid_env.num_envs
+    model.learn(total_timesteps=2 * samples, log_interval=2)  # iterations 1-2, no RM
+    model.learn(total_timesteps=samples, init=False, reset_num_timesteps=False, log_interval=2,
+                reward_model=make_reward_model(model))  # iteration 3 with an RM: not logged
+    model.learn(total_timesteps=samples, init=False, reset_num_timesteps=False, log_interval=2)  # 4, no RM: logged
+    assert not (tmp_path / "drift.csv").exists() and not (tmp_path / "drift_quantiles.csv").exists()
+    assert len(pd.read_csv(tmp_path / "rollout.csv")) == 2
+
+
+def test_loaded_replay_buffer_follows_the_current_momentums(minigrid_env, tmp_path):
+    other = make_trainer(minigrid_env, EnvSrc.MiniGrid, int_rew_momentum=0.9, rm_rew_momentum=0.9)
+    other.save_replay_buffer(str(tmp_path / "sac_buffer"))
+    model = make_trainer(minigrid_env, EnvSrc.MiniGrid, int_rew_momentum=0.5, rm_rew_momentum=None)
+    model.load_replay_buffer(str(tmp_path / "sac_buffer"))
+    buffer = model.replay_buffer
+    assert buffer.int_rew_momentum == buffer.int_rew_stats.momentum == 0.5
+    assert buffer.rm_rew_momentum is None and buffer.rm_rew_stats.momentum is None

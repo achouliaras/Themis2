@@ -156,10 +156,9 @@ class Annotator:
         return "reached_goal" in self.first
 
 
-def replay(env, seed, actions, points=None, on_step=None):
+def replay(env, seed, actions, points=None):
     """Replay `actions` from the layout of `seed` (double reset) until the episode ends. Returns (annotator,
-    observations, rewards): the reset observation and one per step (HWC), and the rewards as floats. `on_step(env)`
-    runs after each step (e.g. to render a video frame)."""
+    observations, rewards): the reset observation and one per step (HWC), and the rewards as floats."""
     observations = [reset_layout(env, seed)]
     base_env = env.unwrapped
     annotator = Annotator(base_env, points)
@@ -169,8 +168,6 @@ def replay(env, seed, actions, points=None, on_step=None):
         annotator.observe(base_env, int(action), terminated, reward)
         observations.append(img)
         rewards.append(float(reward))
-        if on_step is not None:
-            on_step(env)
         if terminated or truncated:
             break
     return annotator, observations, rewards

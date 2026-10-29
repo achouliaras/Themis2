@@ -1,10 +1,9 @@
 import gymnasium as gym
 from typing import Dict, Any
-import time
 import numpy as np
 from gymnasium import spaces
 from numpy.random import Generator
-from stable_baselines3.common.preprocessing import get_action_dim, get_obs_shape
+from stable_baselines3.common.preprocessing import get_obs_shape
 from stable_baselines3.common.torch_layers import NatureCNN, BaseFeaturesExtractor
 from stable_baselines3.common.utils import obs_as_tensor
 

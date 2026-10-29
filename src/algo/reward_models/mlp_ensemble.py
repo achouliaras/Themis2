@@ -1,19 +1,15 @@
 import contextlib
-from typing import Type, Tuple, Optional, Dict, Any, List
+from typing import Type, Tuple, Optional, Dict, Any
 from src.algo.reward_models.base_reward_model import BaseRewardModel
 from gymnasium import spaces
 
 import torch as th
 from torch import Tensor, nn
-from torch.nn import GRUCell
 import torch.nn.functional as F
-from stable_baselines3.common.preprocessing import preprocess_obs
 from stable_baselines3.common.torch_layers import NatureCNN, BaseFeaturesExtractor
 from stable_baselines3.common.utils import obs_as_tensor
 from src.utils.enum_types import NormType
 from src.algo.reward_models.mlps import RewardMemberModel
-from src.utils.common_func import init_module_with_name
-from src.utils.enum_types import NormType
 
 class MLPEnsemble(BaseRewardModel):
     def __init__(

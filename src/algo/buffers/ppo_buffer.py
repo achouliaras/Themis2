@@ -142,51 +142,6 @@ class PPORolloutBuffer(BaseBuffer):
         self.generator_ready = False
         super(PPORolloutBuffer, self).reset()
 
-    def half_reset(self, train_int_rew_flag) -> None:
-        if train_int_rew_flag:
-            # print("=== Resetting second half of the buffer with LMDP actions before policy training")
-            self.observations[self.buffer_size//2:] = 0
-            self.new_observations[self.buffer_size//2:] = 0
-            self.last_policy_mems[self.buffer_size//2:] = 0
-            self.last_model_mems[self.buffer_size//2:] = 0
-            self.actions[self.buffer_size//2:] = 0
-            self.rewards[self.buffer_size//2:] = 0
-            self.true_rewards[self.buffer_size//2:] = 0
-            self.intrinsic_rewards[self.buffer_size//2:] = 0
-            self.returns[self.buffer_size//2:] = 0
-            self.episode_starts[self.buffer_size//2:] = 0
-            self.episode_dones[self.buffer_size//2:] = 0
-            self.values[self.buffer_size//2:] = 0
-            self.log_probs[self.buffer_size//2:] = 0
-            self.advantages[self.buffer_size//2:] = 0
-            if self.use_status_predictor:
-                self.curr_key_status[self.buffer_size//2:] = 0
-                self.curr_door_status[self.buffer_size//2:] = 0
-                self.curr_target_dists[self.buffer_size//2:] = 0
-            self.pos = self.buffer_size//2
-        else:
-            # print("=== Resetting first half of the buffer with PPO actions before intrinsic reward training")
-            self.observations[:self.buffer_size//2] = 0
-            self.new_observations[:self.buffer_size//2] = 0
-            self.last_policy_mems[:self.buffer_size//2] = 0
-            self.last_model_mems[:self.buffer_size//2] = 0
-            self.actions[:self.buffer_size//2] = 0
-            self.rewards[:self.buffer_size//2] = 0
-            self.true_rewards[:self.buffer_size//2] = 0
-            self.intrinsic_rewards[:self.buffer_size//2] = 0
-            self.returns[:self.buffer_size//2] = 0
-            self.episode_starts[:self.buffer_size//2] = 0
-            self.episode_dones[:self.buffer_size//2] = 0
-            self.values[:self.buffer_size//2] = 0
-            self.log_probs[:self.buffer_size//2] = 0
-            self.advantages[:self.buffer_size//2] = 0
-            if self.use_status_predictor:
-                self.curr_key_status[:self.buffer_size//2] = 0
-                self.curr_door_status[:self.buffer_size//2] = 0
-                self.curr_target_dists[:self.buffer_size//2] = 0
-            self.pos = 0
-        self.generator_ready = False
-
     def compute_intrinsic_rewards(self, num_timesteps=0, total_timesteps=0) -> None:
         # Normalize intrinsic rewards per rollout buffer
         self.int_rew_stats.update(self.intrinsic_rewards.reshape(-1))
@@ -202,7 +157,6 @@ class PPORolloutBuffer(BaseBuffer):
 
         # Rescale by IR coef
         if not self._pretrain and self.int_rew_decay:
-            # print(" ==== Shouldn't be here 3 ==== ")
             # Calculate progress relative to the decay horizon
             progress = num_timesteps / total_timesteps
             progress = min(1.0, progress) # Stops decaying once it hits 0
@@ -351,7 +305,7 @@ class PPORolloutBuffer(BaseBuffer):
         if self.pos == self.buffer_size:
             self.full = True
 
-    def prepare_data(self, train_int_rew_flag: Optional[bool] = None) -> None:
+    def prepare_data(self) -> None:
         if not self.generator_ready:
             _tensor_names = [
                 ["temp_observations", "observations"],
@@ -374,28 +328,12 @@ class PPORolloutBuffer(BaseBuffer):
                 ]
             if self.n_ref_actions:
                 _tensor_names.append(["temp_ref_log_probs", "ref_log_probs"])
-            if train_int_rew_flag is None:
-                start_idx = 0
-                end_idx = self.buffer_size
-            elif train_int_rew_flag:
-                start_idx = (self.buffer_size//2)
-                end_idx = self.buffer_size
-                # print("Preparing Data for LMDP update")
-            else:
-                start_idx = 0
-                end_idx = (self.buffer_size//2)
-                # print("Preparing Data for PPO update")
-            
             for tensor in _tensor_names:
-                self.__dict__[tensor[0]][start_idx*self.n_envs:end_idx*self.n_envs] = self.swap_and_flatten(self.__dict__[tensor[1]][start_idx:end_idx])
+                self.__dict__[tensor[0]][:] = self.swap_and_flatten(self.__dict__[tensor[1]])
             self.generator_ready = True
 
-    def get(self, batch_size: Optional[int] = None, train_int_rew_flag: Optional[bool] = None) -> Generator[RolloutBufferSamples, None, None]:
-        # assert self.full, "Buffer must be full before you can get samples from it" # -- IGNORE FOR AEGIS -- removed for alternating updates
-        if train_int_rew_flag is None:
-            self.prepare_data()
-        else:
-            self.prepare_data(train_int_rew_flag)
+    def get(self, batch_size: Optional[int] = None) -> Generator[RolloutBufferSamples, None, None]:
+        self.prepare_data()
 
         # Total number of samples in the rollout
         total_samples = self.buffer_size * self.n_envs
@@ -406,8 +344,7 @@ class PPORolloutBuffer(BaseBuffer):
         indices = np.random.permutation(total_samples)
 
         start_idx = 0
-        end_idx = batch_size * self.n_envs
-        if not train_int_rew_flag and self.first_update:
+        if self.first_update:
             end_idx = (self.buffer_size//2) * self.n_envs
             self.first_update = False
         else:
@@ -461,8 +398,3 @@ class PPORolloutBuffer(BaseBuffer):
     @property
     def train(self) -> None:
         self._pretrain = False
-    
-    @property
-    def include_true_rewards(self) -> None:
-        if not self._merge_rm_true_rew:
-            self._merge_rm_true_rew = True
