@@ -1,5 +1,5 @@
 import numpy as np
-import os, re, cv2
+import os, re
 import pandas as pd
 
 class CustomSampling:
@@ -25,38 +25,35 @@ class CustomSampling:
         # 2. Convert to DataFrame
         self.traj_df = pd.DataFrame(rows)
 
-    def _get_video_length(self, input_dir: str, traj_id: int, length_cache: dict) -> int:
+    def _get_episode_length(self, input_dir: str, traj_id: str, length_cache: dict) -> int:
         """
-        Gets the length of a video. Uses a cache dictionary to ensure we only
-        read each file from the disk once during the entire tournament simulation.
+        Gets the number of steps of an episode from its saved trajectory (traj_data/<traj_id>.npz, next to the
+        video folder). Not the video's frame count: a terminated episode's video has an extra black end frame.
+        Uses a cache dictionary to ensure we only read each file from the disk once.
         """
-        # Return instantly if we already checked this video
+        # Return instantly if we already checked this episode
         if traj_id in length_cache:
             return length_cache[traj_id]
-            
-        filepath = os.path.join(input_dir, f"{traj_id}.mp4")
-        
+
+        filepath = os.path.join(os.path.dirname(os.path.normpath(input_dir)), "traj_data", f"{traj_id}.npz")
+
         if not os.path.exists(filepath):
-            raise FileNotFoundError(f"Heuristic failed: Video file not found at {filepath}")
-        
-        cap = cv2.VideoCapture(filepath)
-        if not cap.isOpened():
-            raise IOError(f"Cannot open video file: {filepath}")
-        
-        frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-        cap.release()
-        
+            raise FileNotFoundError(f"Heuristic failed: Trajectory file not found at {filepath}")
+
+        with np.load(filepath) as data:
+            step_count = len(data["actions"])
+
         # Save to cache before returning
-        length_cache[traj_id] = frame_count
-        return frame_count
-    
+        length_cache[traj_id] = step_count
+        return step_count
+
     def get_all_pairs(self, input_dir: str, traj_ids: list, new_episodes: list, *args, **kwargs) -> np.ndarray:
         """
         Exhaustive round-robin sampling among videos of the same agent seed and env seed
         """
-        video_length_cache = {}  # Cache to prevent duplicate disk reads
+        episode_length_cache = {}  # Cache to prevent duplicate disk reads
         self.traj_df['length'] = self.traj_df['filename'].apply(
-            lambda f: self._get_video_length(input_dir, f, video_length_cache)
+            lambda f: self._get_episode_length(input_dir, f, episode_length_cache)
         )
 
         #  Manage
@@ -82,8 +79,8 @@ class CustomSampling:
 
         difference_threshold = 0
 
-        # "Left" if Video X (A) is shorter than Video Y (B) by more than 5 frames
-        # "Right" if Video Y (B) is shorter than Video X (A) by more than 5 frames
+        # "Left" if Video X (A) is shorter than Video Y (B) by more than difference_threshold steps
+        # "Right" if Video Y (B) is shorter than Video X (A) by more than difference_threshold steps
         diff = pairs_df['VideoAlen'] - pairs_df['VideoBlen']
         cond_right =  diff > difference_threshold
         cond_left = diff < -difference_threshold

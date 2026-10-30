@@ -248,6 +248,15 @@ def generate_trajectories(config):
             last_obs = next_obs
             last_policy_mems = policy_mem
 
+        # An episode that ended on the last step still gets its black end frame
+        for i, writer in enumerate(writers):
+            if dones[i] and not dones_target[i]:
+                writer.append_data(np.zeros_like(frames[i]))
+        if config.gen_xai_videos:
+            for i, xai_writer in enumerate(xai_writers):
+                if dones[i] and not dones_target[i]:
+                    xai_writer.append_data(np.zeros_like(attribution_maps[i]))
+
         for i in range(current_batch_size):
             if not dones_target[i]: # Episode did not finish
                 done_list[i][-1] = True # Mark the last step as done to indicate episode termination in the saved data

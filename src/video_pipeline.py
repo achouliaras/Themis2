@@ -166,7 +166,8 @@ def video_concat_extended(pair, input_dir, output_dir):
                 [box_A_p2, spacer_bottom_p2, box_B_p2]
             ])
             
-            slow_factor = 5.0
+            # Joint phase plays at 1 frame per second, whatever the clips' fps
+            slow_factor = c1.fps
             c1_slow = c1.with_speed_scaled(1.0 / slow_factor)
             c2_slow = c2.with_speed_scaled(1.0 / slow_factor)
             
