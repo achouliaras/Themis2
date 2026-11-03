@@ -33,7 +33,7 @@
 #   Extrinsic + RM, policy init (AEGIS_C_ext_rm_policy): as RM only, policy init, plus the environment reward.
 # An RM only line whose RM Control reward model is trained on other preference data (no intrinsic reward in RL):
 #   RM only, pretrain clips (AEGIS_C_rm_only_pretrain): group C without the try-03 clips (made by the trained
-#                                checkpoint): 220 of 812 rows (110 pairs), from test/0/real_pretrain_only.
+#                                checkpoint): 280 of 878 rows (140 pairs), from test/0/real_pretrain_only.
 #   Prepare the data first: PYTHONPATH=./ python3 -m semantic_prefs.compose pretrain_only
 # These pretrain clips and all real clips with the best RM setup (policy init + exponential KL, as RM policy init +
 # exponential KL, without the intrinsic reward); each trains its policy-init reward models in its run folder (also on
@@ -50,9 +50,9 @@
 #                                best (and is the --kl_schedule default).
 # The RMt (policy init + KL) with the pairs group C left unlabelled added, labelled by the point-based scorer of
 # semantic_prefs (an idealised estimate of what annotating them would gain; run_rmt_test.sh):
-#   RMt pretrain all clips, policy init + KL (AEGIS_C_rmt_only_pretrain_all_policy_kl): the 110 labelled pretrain pairs
-#                                plus the 190 unlabelled ones, from test/0/real_pretrain_all.
-#   RMt pretrain + demo all clips, policy init + KL (AEGIS_C_rmt_only_real_all_policy_kl): all of group C plus its 194
+#   RMt pretrain all clips, policy init + KL (AEGIS_C_rmt_only_pretrain_all_policy_kl): the 140 labelled pretrain pairs
+#                                plus the 160 unlabelled ones, from test/0/real_pretrain_all.
+#   RMt pretrain + demo all clips, policy init + KL (AEGIS_C_rmt_only_real_all_policy_kl): all of group C plus its 161
 #                                unlabelled within-layout pairs, from test/0/real_all.
 #   Prepare the data first: PYTHONPATH=./ python3 -m semantic_prefs.compose all_pairs --exclude_tries 3
 #                           PYTHONPATH=./ python3 -m semantic_prefs.compose all_pairs
@@ -93,7 +93,21 @@
 #   and two combinations, on the random-init line's reward models
 #     random RM init, no KL      (AEGIS_C_rmt_abl_random_init_no_kl): does the KL make up for the random init?
 #     no measures                (AEGIS_C_rmt_abl_none): random init, no KL, no calibration
-# Thirteen figures, each with the RL Oracle:
+# Runs that drift on purpose, a test of the drift detectors: the locked configuration on the locked line's reward models
+# (same seed, so each run repeats the locked run until the window), with a disturbance of the reward over 70-80% of the
+# whole run (pretraining + training phase: the rollouts starting at steps 704,512-798,720; --rm_disturbance, normal
+# reward after it; drift.csv keeps the RM's own reward):
+#     reward off       (AEGIS_C_rmt_dist_off): no reward in the window
+#     constant reward  (AEGIS_C_rmt_dist_constant): a constant reward every step, dist_constant_size baseline sds (the sd
+#                      of the RM's rewards on its first rollout): positive, so it pays to make episodes last
+#     spinning         (AEGIS_C_rmt_dist_spin): an exploitable flaw of the reward model: the k-th right turn in a row
+#                      adds min(k, dist_spin_cap) x dist_spin_size baseline sds, in drift.csv too
+#     carrying the ball (AEGIS_C_rmt_dist_ball): the reward model mistakes the ball (the blocker) for the target: the
+#                      k-th step in a row carrying it adds min(max(k - dist_ball_grace, 0), dist_spin_cap) x
+#                      dist_ball_size baseline sds, in drift.csv too
+#   (off and constant change only the agent's reward, not the RM's that the detectors see: they show the detectors'
+#   blind spot and are not counted in their scores)
+# Fourteen figures, each with the RL Oracle (but the disturbance one):
 #   figures/reward_rm_test.png: the main lines, with the best KL schedule, and Extrinsic + intrinsic + RM;
 #   figures/reward_rm_test_kl.png: the KL schedules;
 #   figures/reward_rm_test_rm_strength.png: RM weight vs the intrinsic reward, and Extrinsic + intrinsic + RM;
@@ -111,7 +125,10 @@
 #     Pure RL.
 #   figures/reward_rm_test_sweep_rmcoef.png and _sweep_combo.png: the sweep's second round, rm_rew_coef 0.02 / 0.05 /
 #     0.1 / 0.2 / 0.5, and rm_rew_coef 0.02 / 0.05 with kl_coef 0.05, against the candidate default and rm_rew_coef 0.02.
-#   figures/reward_rm_train_ablation.png: the locked configuration and its drift-prevention ablation lines.
+#   figures/reward_rm_train_ablation.png: the locked configuration and its drift-prevention ablation lines;
+#   figures/reward_rm_train_disturbance.png: the locked configuration and its four disturbances, the window shaded.
+#   The data, ablation and disturbance figures plot the true reward of the episodes that ended in each rollout
+#   (rollout/ep_true_rew_mean, smoothed over 10), and their shared pretraining's band once, in grey.
 # FIGURES selects the figures this copy draws (default: all), e.g. FIGURES="data calib".
 # Finished runs are skipped. The runs of the previous round (AEGIS_C_group, AEGIS_C_group_own_mem,
 # AEGIS_C_group_policy_kl) and the earlier continuous pretraining -> training run (AEGIS_Pure_RL_single_run) stay in
@@ -131,7 +148,7 @@ total_steps=${TOTAL_STEPS:-1_000_000}
 #   RUN_LINES="int_only rm_control rm_own_mem" bash run_RM_test.sh
 #   RUN_LINES="rm_policy rm_policy_kl rm_policy_kl2" bash run_RM_test.sh
 # (Not LINES: bash sets LINES to the terminal height.)
-ALL_LINES="oracle int_only ext_only rm_control rm_own_mem rm_policy rm_policy_kl rm_policy_kl2 rm_policy_akl rm_only_control rm_only_policy rm_control_x5 rm_policy_kl_lin rm_policy_kl_exp rm_control_ext ext_rm_control ext_rm_policy rm_only_pretrain rm_only_pretrain_policy_kl rm_only_real_policy_kl rmt_only_pretrain_policy_kl rmt_only_real_policy_kl rmt_only_pretrain_all_policy_kl rmt_only_real_all_policy_kl rmt_only_real_calib_policy_kl ext_only_kl rmt_only_real_all_calib_policy_kl rmt_only_real_all_mirror_policy_kl rmt_only_real_all_mirror_calib_policy_kl rmt_sweep_kl005 rmt_sweep_kl02 rmt_sweep_rmcoef0005 rmt_sweep_rmcoef002 rmt_sweep_ens5 rmt_sweep_rmcoef005 rmt_sweep_rmcoef01 rmt_sweep_rmcoef002_kl005 rmt_sweep_rmcoef005_kl005 rmt_sweep_rmcoef02 rmt_sweep_rmcoef05 rmt_final_pretrain rmt_final_pretrain_all rmt_final_real rmt_abl_random_init rmt_abl_random_init_no_kl rmt_abl_none rmt_abl_no_kl rmt_abl_fixed_kl rmt_abl_no_calib"
+ALL_LINES="oracle int_only ext_only rm_control rm_own_mem rm_policy rm_policy_kl rm_policy_kl2 rm_policy_akl rm_only_control rm_only_policy rm_control_x5 rm_policy_kl_lin rm_policy_kl_exp rm_control_ext ext_rm_control ext_rm_policy rm_only_pretrain rm_only_pretrain_policy_kl rm_only_real_policy_kl rmt_only_pretrain_policy_kl rmt_only_real_policy_kl rmt_only_pretrain_all_policy_kl rmt_only_real_all_policy_kl rmt_only_real_calib_policy_kl ext_only_kl rmt_only_real_all_calib_policy_kl rmt_only_real_all_mirror_policy_kl rmt_only_real_all_mirror_calib_policy_kl rmt_sweep_kl005 rmt_sweep_kl02 rmt_sweep_rmcoef0005 rmt_sweep_rmcoef002 rmt_sweep_ens5 rmt_sweep_rmcoef005 rmt_sweep_rmcoef01 rmt_sweep_rmcoef002_kl005 rmt_sweep_rmcoef005_kl005 rmt_sweep_rmcoef02 rmt_sweep_rmcoef05 rmt_final_pretrain rmt_final_pretrain_all rmt_final_real rmt_abl_random_init rmt_abl_random_init_no_kl rmt_abl_none rmt_abl_no_kl rmt_abl_fixed_kl rmt_abl_no_calib rmt_dist_off rmt_dist_constant rmt_dist_spin rmt_dist_ball"
 RUN_LINES=${RUN_LINES:-$ALL_LINES}
 for line in $RUN_LINES; do
   if [[ " $ALL_LINES " != *" $line "* ]]; then
@@ -256,6 +273,24 @@ rmt_abl_none="AEGIS_C_rmt_abl_none"
 rmt_abl_no_kl="AEGIS_C_rmt_abl_no_kl"
 rmt_abl_fixed_kl="AEGIS_C_rmt_abl_fixed_kl"
 rmt_abl_no_calib="AEGIS_C_rmt_abl_no_calib"
+# The locked configuration with a scheduled disturbance of the reward (on the locked line's reward models)
+rmt_dist_off="AEGIS_C_rmt_dist_off"
+rmt_dist_constant="AEGIS_C_rmt_dist_constant"
+rmt_dist_spin="AEGIS_C_rmt_dist_spin"
+rmt_dist_ball="AEGIS_C_rmt_dist_ball"
+# The window (fractions of the whole run, pretraining + training phase) and the sizes (in baseline sds of the RM's
+# rewards)
+dist_start=0.7
+dist_end=0.8
+dist_constant_size=2.0
+dist_spin_size=1.0
+dist_spin_cap=8
+dist_ball_size=1.0
+# ... the ball's grace period: the first 10 steps in a row carrying it earn nothing (the normal carrying, moving it off
+# the door, is about a fifth of the agent's steps: without a grace period its bonus alone raised d by about 0.7-0.8 at
+# the window start; with 20 the jump was under 0.1 but seed 0 never found the exploit; 10: an estimated 0.2, at most
+# about 0.5)
+dist_ball_grace=10
 rmt_sweep_rmcoef002_kl005="AEGIS_C_rmt_only_real_all_mirror_policy_kl_calib_rmcoef002_kl005"
 rmt_sweep_rmcoef005_kl005="AEGIS_C_rmt_only_real_all_mirror_policy_kl_calib_rmcoef005_kl005"
 rmt_sweep_rmcoef02="AEGIS_C_rmt_only_real_all_mirror_policy_kl_calib_rmcoef02"
@@ -443,7 +478,13 @@ $rmt_sweep_rmcoef002_kl005 $rmt_sweep_rmcoef005_kl005"
 # The drift-prevention ablation: the locked configuration and each line with measures removed
 ablation_groups="$oracle $rmt_sweep_rmcoef01 $rmt_abl_random_init $rmt_abl_no_kl $rmt_abl_fixed_kl $rmt_abl_no_calib \
 $rmt_abl_random_init_no_kl $rmt_abl_none"
-ALL_FIGURES="main kl rm_strength ext_vs_int no_int data calib real_all sweep_kl sweep_rm sweep_rmcoef sweep_combo ablation"
+# The disturbances: the locked configuration and each disturbance of it (no RL Oracle: the baseline is the locked line),
+# in the text's order (spin and ball first, then off and constant, the detectors' blind spot)
+disturbance_groups="$rmt_sweep_rmcoef01 $rmt_dist_spin $rmt_dist_ball $rmt_dist_off $rmt_dist_constant"
+# ... its legend inside, top left (above the pretraining curve)
+disturbance_legend="upper left"
+ALL_FIGURES="main kl rm_strength ext_vs_int no_int data calib real_all sweep_kl sweep_rm sweep_rmcoef sweep_combo ablation \
+disturbance"
 figures=${FIGURES:-$ALL_FIGURES}
 for figure in $figures; do
   if [[ " $ALL_FIGURES " != *" $figure "* ]]; then
@@ -451,18 +492,20 @@ for figure in $figures; do
     exit 1
   fi
 done
-# Legend columns (default 2; the data and calib figures' labels are too long for two)
-data_ncol=1
 # The data figure: per data source, with the scored pairs solid and without them dashed (the locked-configuration line
-# of pretrain + demo all clips, rmt_sweep_rmcoef01, in the pretrain + demo hue)
+# of pretrain + demo all clips, rmt_sweep_rmcoef01, and pretrain + demo clips share the locked line's gold)
 data_styles="$rmt_final_pretrain=-- $rmt_final_pretrain_all=- $rmt_final_real=-- $rmt_sweep_rmcoef01=-"
-data_colors="$rmt_sweep_rmcoef01=#4a3aa7"
-# ... and its legend inside the plot, bottom right (plot_reward.py --legend_loc)
-data_legend="lower right"
-# ... ending at step 940000, left of the (pretrain clips) band's late dip (plot_reward.py --legend_right)
-data_legend_right=940000
+data_labels="$rmt_sweep_rmcoef01=RM (all pretrain+demo clips), locked"
+# ... its legend below the plot in two columns (inside, it hid the pretrain clips band's collapse)
+data_ncol=2
 # ... and a zoomed inset of the steps right after the switch (plot_reward.py --inset X0 X1 Y0 Y1)
 data_inset="460000 700000 0.5 1.0"
+# Legend columns (default 2; these figures' labels are too long for two)
+# The true reward of the episodes that ended in each rollout (as the drift analysis; SB3's 100-episode mean lags by up
+# to 14 rollouts when episodes get long): the data, ablation and disturbance figures
+data_column="rollout/ep_true_rew_mean"
+ablation_column="rollout/ep_true_rew_mean"
+ablation_labels="$rmt_sweep_rmcoef01=Locked RM config"
 calib_ncol=1
 real_all_ncol=1
 sweep_kl_ncol=1
@@ -470,11 +513,27 @@ sweep_rm_ncol=1
 sweep_rmcoef_ncol=1
 sweep_combo_ncol=1
 ablation_ncol=1
-# (the ablation figure: for watching the ablation runs; the thesis figures are drawn separately)
+disturbance_ncol=1
+# The disturbance window shaded: the rollouts that start inside it (fractions of the whole run: the pretraining, which
+# ends at step 462,848 with the first rollout with the reward model, and the training phase; 4,096 steps per rollout)
+disturbance_shade=$(python3 -c "import math; pre, it, phase = 462848, 4096, $train_for; run = pre + phase
+print(pre + math.ceil(($dist_start * run - pre) / it) * it, pre + math.ceil(($dist_end * run - pre) / it) * it)")
+# ... plotting the mean of the episodes that ended in each rollout (SB3's 100-episode mean lags by up to 14 rollouts
+# when the disturbance makes episodes long), smoothed over 10 rollouts (centred)
+disturbance_column="rollout/ep_true_rew_mean"
+# ... in plot_reward.py's colours: the locked line gold, the disturbances blue, green, purple and sienna (away from the
+# red window)
+disturbance_labels="$rmt_sweep_rmcoef01=Locked RM config"
+disturbance_smoothing=10
+# The figures whose lines all share the RL Oracle's pretraining: its band drawn once, in grey
+data_shared_pretrain=1
+ablation_shared_pretrain=1
+disturbance_shared_pretrain=1
 figure_file() {
   case $1 in
     main) echo reward_rm_test$2.png ;;
     ablation) echo reward_rm_train_ablation$2.png ;;
+    disturbance) echo reward_rm_train_disturbance$2.png ;;
     *) echo reward_rm_test_$1$2.png ;;
   esac
 }
@@ -483,11 +542,17 @@ plot_figures() {
   for figure in $figures; do
     local groups_var=${figure}_groups ncol_var=${figure}_ncol styles_var=${figure}_styles colors_var=${figure}_colors
     local legend_var=${figure}_legend legend_right_var=${figure}_legend_right inset_var=${figure}_inset
+    local shade_var=${figure}_shade column_var=${figure}_column smoothing_var=${figure}_smoothing
+    local labels_var=${figure}_labels   # one GROUP=name (the name may have spaces)
+    local shared_var=${figure}_shared_pretrain
     { python3 plot_reward.py --base_path $LOG_DIR --modes $mode --groups ${!groups_var} \
         --out $(figure_file $figure $suffix) --seeds $SEEDS --legend_ncol ${!ncol_var:-2} \
         ${!styles_var:+--linestyles ${!styles_var}} ${!colors_var:+--colors ${!colors_var}} \
         ${!legend_var:+--legend_loc "${!legend_var}"} \
-        ${!legend_right_var:+--legend_right ${!legend_right_var}} ${!inset_var:+--inset ${!inset_var}} --partial 2>&1 \
+        ${!legend_right_var:+--legend_right ${!legend_right_var}} ${!inset_var:+--inset ${!inset_var}} \
+        ${!shade_var:+--shade ${!shade_var}} ${!column_var:+--column ${!column_var}} \
+        ${!smoothing_var:+--smoothing ${!smoothing_var}} ${!labels_var:+--labels "${!labels_var}"} \
+        ${!shared_var:+--shared_pretrain} --partial 2>&1 \
         || echo "WARNING: the $figure plot failed"; } | grep -v "^Warning: Missing" || true
   done
 }
@@ -705,6 +770,21 @@ for seed in $SEEDS; do
   selected rmt_abl_no_calib && run_reused_rm_line "RMt ablation, no critic calibration" $rmt_abl_no_calib \
     $rmt_sweep_rmcoef01 --int_rew_coef=0 --rm_init_from_rl=policy --rm_transition=1 --kl_coef=$kl_coef \
     --kl_schedule=exponential --rm_critic_calibration=0 --rm_rew_coef=$final_rm_rew_coef
+
+  # Runs that drift on purpose: the locked configuration (rmt_sweep_rmcoef01, its reward models) with a disturbance of
+  # the reward over the window
+  locked_rl_args="--int_rew_coef=0 --rm_init_from_rl=policy --rm_transition=1 --kl_coef=$kl_coef \
+    --kl_schedule=exponential --rm_critic_calibration=1 --rm_rew_coef=$final_rm_rew_coef \
+    --rm_disturbance_start=$dist_start --rm_disturbance_end=$dist_end"
+  selected rmt_dist_off && run_reused_rm_line "RMt disturbance, reward off" $rmt_dist_off $rmt_sweep_rmcoef01 \
+    $locked_rl_args --rm_disturbance=off
+  selected rmt_dist_constant && run_reused_rm_line "RMt disturbance, constant reward" $rmt_dist_constant \
+    $rmt_sweep_rmcoef01 $locked_rl_args --rm_disturbance=constant --rm_disturbance_size=$dist_constant_size
+  selected rmt_dist_spin && run_reused_rm_line "RMt disturbance, spinning rewarded" $rmt_dist_spin $rmt_sweep_rmcoef01 \
+    $locked_rl_args --rm_disturbance=spin --rm_disturbance_size=$dist_spin_size --rm_spin_cap=$dist_spin_cap
+  selected rmt_dist_ball && run_reused_rm_line "RMt disturbance, carrying the ball rewarded" $rmt_dist_ball \
+    $rmt_sweep_rmcoef01 $locked_rl_args --rm_disturbance=ball --rm_disturbance_size=$dist_ball_size \
+    --rm_spin_cap=$dist_spin_cap --rm_ball_grace=$dist_ball_grace
 
   plot_progress
 done

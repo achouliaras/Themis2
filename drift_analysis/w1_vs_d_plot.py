@@ -18,7 +18,7 @@ GREEN, ORANGE, LC, COHEN, PRE = (fig_mod[k] for k in ("GREEN", "ORANGE", "LEVEL_
 D_COL, W_COL = "#222222", "#d1495b"
 fl = m["floors"]()
 ts = runs[stable[0]]["ts"].to_numpy()
-name = lambda k: f"{k[0].replace('AEGIS_C_rmt_final_', '').replace('_', ' ')} s{k[1]}"
+name = fig_mod["run_name"]
 LEVELS = ("medium", "large")
 DETECTORS = (("d", "o"), ("W1", "v"))   # single-measure detectors marked in the W1-gap panel
 
@@ -27,8 +27,9 @@ def fire(meas, k, lv):
     return runs[k].attrs.get((meas, lv)) if meas == "d" else fires[(meas, lv)][k]
 
 
-f = plt.figure(figsize=(13, 23))
-gs = f.add_gridspec(6, 3, height_ratios=[1, 1, 1, 1.15, 1.15, 1.15], hspace=0.42, wspace=0.18)
+R = -(-len(drifting) // 3)   # rows of per-run panels, 3 per row
+f = plt.figure(figsize=(13, 23 * (R + 3.45) / 6.45))
+gs = f.add_gridspec(R + 3, 3, height_ratios=[1] * R + [1.15, 1.15, 1.15], hspace=0.42, wspace=0.18)
 for j, k in enumerate(drifting):
     ax = f.add_subplot(gs[j // 3, j % 3])
     r, o = runs[k], data[k]
@@ -76,7 +77,7 @@ def floor_line(ax, value, text):
                 fontsize=9, ha="right", va="bottom", color="#444444")
 
 
-ax = f.add_subplot(gs[3, :])
+ax = f.add_subplot(gs[R, :])
 band(ax, "W1", "W1 / sd\n(baseline sds)",
      "W1/sd: the average distance the quantiles moved, whatever the direction, with Cohen's levels (unsigned)")
 for lv in ("small", "medium", "large"):
@@ -90,7 +91,7 @@ for k in drifting:
                     markeredgewidth=0.7)
 ax.set_ylim(bottom=-0.05)
 
-ax = f.add_subplot(gs[4, :])
+ax = f.add_subplot(gs[R + 1, :])
 band(ax, "W1_gap", "W1 gap\nW1/sd − |d|",
      "W1 gap: twice the quantile movement against the main direction (0 = every quantile moved the same way)")
 ax.axhline(WCOMBO["W1_gap"], color=LC["small"], linestyle="--", linewidth=1.1)
@@ -104,7 +105,7 @@ for k in drifting:
                         markeredgecolor="white", markeredgewidth=0.7)
 ax.set_ylim(bottom=-0.05)
 
-ax = f.add_subplot(gs[5, :])
+ax = f.add_subplot(gs[R + 2, :])
 band(ax, "wcombo", "W1 detector\nmax(|d| / 0.8, W1 gap / 0.2)",
      "W1 detector: fires when |d| > 0.8 (large) or W1/sd − |d| > 0.2 (small), i.e. above 1")
 ax.axhline(1, color=LC["large"], linestyle="--", linewidth=1.1)
@@ -128,8 +129,8 @@ handles = [Line2D([], [], color=D_COL, linewidth=1.2), Line2D([], [], color=D_CO
            Line2D([], [], color=ORANGE, linewidth=1.0)]
 labels = ["Cohen's d", "|d|", "W1 / sd (Wasserstein-1 in baseline sds)", "small (0.2): also the W1 gap's threshold",
           "medium (0.5)", "large (0.8; 1 for the detector's score)", "no-change level for iid normal rollouts",
-          "drift onset", "drift confirmed", f"stable seeds ({len(stable)}): median", "stable seeds: IQR",
-          "stable seeds: range", f"drifting seeds ({len(drifting)})"]
+          "drift onset", "drift confirmed", f"stable runs ({len(stable)}): median", "stable runs: IQR",
+          "stable runs: range", f"drifting runs ({len(drifting)})"]
 for meas, mk in DETECTORS:
     for lv in LEVELS:
         handles.append(Line2D([], [], marker=mk, linestyle="none", markersize=6.5, color=LC[lv],

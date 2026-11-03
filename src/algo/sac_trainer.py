@@ -162,6 +162,7 @@ class SACTrainer(KLReferenceMixin, SACRollout):
         if kl_coef > 0 and not isinstance(self.action_space, spaces.Discrete):
             raise NotImplementedError("The KL penalty of SAC is only implemented for discrete actions")
         self._init_kl(kl_coef, kl_schedule, kl_target, kl_horizon, kl_anneal_steps, kl_final_ratio)
+        self._check_settings()
         if _init_setup_model:
             self._setup_model()
 

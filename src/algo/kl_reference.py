@@ -25,12 +25,6 @@ class KLReferenceMixin:
         #   exponential: decreases exponentially to kl_coef * kl_final_ratio over kl_anneal_steps
         #   adaptive:    adapted after every iteration to keep the measured KL near kl_target (Ziegler et al., 2019, as in
         #                RLHF for LLMs; `_adapt_kl_coef`), kl_horizon (in samples) setting how fast
-        if kl_schedule not in KL_SCHEDULES:
-            raise ValueError(f"kl_schedule must be one of {KL_SCHEDULES}, not '{kl_schedule}'")
-        if kl_coef > 0 and kl_schedule == "adaptive" and kl_target <= 0:
-            raise ValueError("kl_schedule='adaptive' needs kl_target > 0")
-        if kl_coef > 0 and kl_schedule in ("linear", "exponential") and kl_anneal_steps <= 0:
-            raise ValueError(f"kl_schedule='{kl_schedule}' needs kl_anneal_steps > 0")
         self.kl_schedule = kl_schedule
         self.kl_target = kl_target
         self.kl_horizon = kl_horizon
@@ -39,6 +33,15 @@ class KLReferenceMixin:
         self._kl_coef_value = kl_coef
         self._kl_start_timesteps = None
         self._kl_ref_policy = None
+
+    def _check_settings(self) -> None:
+        super()._check_settings()
+        if self.kl_schedule not in KL_SCHEDULES:
+            raise ValueError(f"kl_schedule must be one of {KL_SCHEDULES}, not '{self.kl_schedule}'")
+        if self.kl_coef > 0 and self.kl_schedule == "adaptive" and self.kl_target <= 0:
+            raise ValueError("kl_schedule='adaptive' needs kl_target > 0")
+        if self.kl_coef > 0 and self.kl_schedule in ("linear", "exponential") and self.kl_anneal_steps <= 0:
+            raise ValueError(f"kl_schedule='{self.kl_schedule}' needs kl_anneal_steps > 0")
 
     def _start_kl_reference(self) -> None:
         # At the start of the training phase: the reference is the current (pretrained) policy

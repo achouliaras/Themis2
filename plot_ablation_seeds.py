@@ -21,7 +21,7 @@ from scipy.stats import wilcoxon
 B = "logs/MiniGrid-BlockedUnlockPickup-v0/PPO"; PRE = 462_848
 # (label, group, colour, marker): colours and markers as in plot_reward.py
 G = [
-     ("Locked", "AEGIS_C_rmt_only_real_all_mirror_policy_kl_calib_rmcoef01", "#eda100", "*"),
+     ("Locked", "AEGIS_C_rmt_only_real_all_mirror_policy_kl_calib_rmcoef01", "#b88000", "*"),
      ("no critic\ncalib.", "AEGIS_C_rmt_abl_no_calib", "#1baf7a", "h"),
      ("no\nmeasures", "AEGIS_C_rmt_abl_none", "#555555", "X"),
      ("no KL", "AEGIS_C_rmt_abl_no_kl", "#eb6834", "^"),
@@ -39,7 +39,9 @@ PLOT = ["q1"]  # the quarters in the figure
 def run(g, s):
     df = pd.read_csv(f"{B}/{g}/RM_TEST/{s}/rollout.csv")
     df = df[df["time/total_timesteps"] > PRE].reset_index(drop=True)
-    raw = df["rollout/ep_info_true_rew_mean"].astype(float).to_numpy()
+    # the true reward of the episodes that ended in each rollout (as drift_analysis/figure.py; SB3's 100-episode mean
+    # lags when episodes get long)
+    raw = df["rollout/ep_true_rew_mean"].astype(float).to_numpy()
     n = len(raw); q = np.array_split(np.arange(n), 4)
     out = {f"q{i + 1}": np.nanmean(raw[idx]) for i, idx in enumerate(q)}
     steps = df["time/total_timesteps"].to_numpy()

@@ -6,7 +6,7 @@ from torch import Tensor
 
 from src.utils.loggers import StatisticsLogger, LocalLogger
 from src.algo.kl_reference import KLReferenceMixin
-from src.algo.ppo_rollout import PPORollout
+from src.algo.ppo_rollout import PPORollout, RM_DISTURBANCES
 from src.algo.reward_models.mlp_ensemble import MLPEnsemble
 from src.utils.enum_types import ModelType
 from stable_baselines3.common.base_class import BaseAlgorithm
@@ -83,6 +83,13 @@ class PPOTrainer(KLReferenceMixin, PPORollout):
         kl_anneal_steps: int = 0,
         kl_final_ratio: float = 0.01,
         rm_critic_calibration: bool = False,
+        rm_disturbance: str = "none",
+        rm_disturbance_start: float = 0.7,
+        rm_disturbance_end: float = 0.8,
+        rm_disturbance_size: float = 1.0,
+        rm_spin_cap: int = 8,
+        rm_ball_grace: int = 0,
+        rm_disturbance_phase_steps: int = 0,
     ):
         super(PPOTrainer, self).__init__(
             policy,
@@ -176,8 +183,39 @@ class PPOTrainer(KLReferenceMixin, PPORollout):
         self._init_kl(kl_coef, kl_schedule, kl_target, kl_horizon, kl_anneal_steps, kl_final_ratio)
         # Fit the critic's level to the reward model at its first rollout (`PPORollout.collect_rollouts`)
         self.rm_critic_calibration = rm_critic_calibration
+        # A scheduled disturbance of the reward over a window of the run (fractions of the pretraining + the training
+        # phase, rm_disturbance_phase_steps), to make runs drift on purpose (a test of the drift detectors,
+        # `PPORollout._rm_disturbance_now`)
+        self.rm_disturbance = rm_disturbance
+        self.rm_disturbance_start = rm_disturbance_start
+        self.rm_disturbance_end = rm_disturbance_end
+        self.rm_disturbance_size = rm_disturbance_size
+        self.rm_spin_cap = rm_spin_cap
+        self.rm_ball_grace = rm_ball_grace
+        self.rm_disturbance_phase_steps = rm_disturbance_phase_steps
+        self._check_settings()
         if _init_setup_model:
             self._setup_model()
+
+    def _check_settings(self) -> None:
+        super()._check_settings()
+        if self.rm_disturbance not in RM_DISTURBANCES:
+            raise ValueError(f"rm_disturbance must be one of {RM_DISTURBANCES}, not '{self.rm_disturbance}'")
+        if self.rm_disturbance != "none":
+            if not 0.0 <= self.rm_disturbance_start < self.rm_disturbance_end <= 1.0:
+                raise ValueError("rm_disturbance needs 0 <= rm_disturbance_start < rm_disturbance_end <= 1")
+            if self.rm_disturbance_phase_steps <= 0:
+                raise ValueError("rm_disturbance needs the length of the training phase (rm_disturbance_phase_steps > 0)")
+            if self.rm_disturbance in ("constant", "spin", "ball") and self.rm_disturbance_size <= 0:
+                raise ValueError(f"rm_disturbance='{self.rm_disturbance}' needs rm_disturbance_size > 0")
+            if self.rm_disturbance in ("spin", "ball") and self.rm_spin_cap < 1:
+                raise ValueError(f"rm_disturbance='{self.rm_disturbance}' needs rm_spin_cap >= 1")
+            if self.rm_disturbance == "ball" and self.rm_ball_grace < 0:
+                raise ValueError("rm_disturbance='ball' needs rm_ball_grace >= 0")
+            # The disturbance changes the raw RM rewards (its sizes are in their sds): a normalisation after it would
+            # re-centre and rescale it ('off' would no longer give no reward)
+            if self.rm_rew_norm != 0:
+                raise ValueError("rm_disturbance needs rm_rew_norm=0 (the RM rewards without normalisation)")
 
     def _setup_model(self) -> None:
         super(PPOTrainer, self)._setup_model()

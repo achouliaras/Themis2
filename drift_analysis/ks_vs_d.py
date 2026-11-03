@@ -71,7 +71,7 @@ if __name__ == "__main__":
     print("KS levels (Cohen's U2 through D = 2 U2 - 1):", {lv: round(t, 4) for lv, t in KS_LEVELS.items()})
     print("iid-normal no-change floors:", {k: round(v, 4) for k, v in floors().items()})
     sb = shift_bias()
-    print("KS gap from a pure shift of each run's own baseline (40 runs): median [min, max]")
+    print(f"KS gap from a pure shift of each run's own baseline ({len(runs)} runs): median [min, max]")
     print(pd.DataFrame({"median": sb.median(), "min": sb.min(), "max": sb.max()}).round(3).T.to_string())
     rows = []
     for name, key in (("d large", ("d", "large")), ("KS medium (0.197)", ("KS", "medium")),
@@ -86,7 +86,7 @@ if __name__ == "__main__":
     print()
     for k in drifting:
         r = runs[k]
-        print(f"{k[0].replace('AEGIS_C_rmt_final_', '')} s{k[1]}: window {r.attrs['onset']}-{r.attrs['confirmed']}",
+        print(f"{fig['run_name'](k)}: window {r.attrs['onset']}-{r.attrs['confirmed']}",
               {n: fires[n][k] for n in ("KS_gap", "kcombo", "wcombo", "rcombo")}, "KS large", fires[("KS", "large")][k],
               "d large", fires[("d", "large")][k])
     rows = []
@@ -94,10 +94,10 @@ if __name__ == "__main__":
         r, o = runs[k], data[k]
         for at in ("onset", "confirmed"):
             i = r.attrs[at]
-            rows.append(dict(run=f"{k[0].replace('AEGIS_C_rmt_', '')} s{k[1]}", at=at, d=o["d"][i], KS=o["KS"][i],
+            rows.append(dict(run=f"{fig['run_name'](k)}", at=at, d=o["d"][i], KS=o["KS"][i],
                              z_ks=o["z_ks"][i], KS_gap=o["KS_gap"][i], W1_gap=r["W1"][i] - abs(r["d"][i])))
     print(pd.DataFrame(rows).round(3).to_string(index=False))
     st = pd.DataFrame([{"KS": data[k]["KS"].max(), "z_ks": data[k]["z_ks"].max(), "KS_gap_pos": data[k]["KS_gap"].max(),
                         "KS_gap_neg": data[k]["KS_gap"].min()} for k in stable])
-    print("\nstable runs (31), extreme value per run: median [min, max]")
+    print(f"\nstable runs ({len(stable)}), extreme value per run: median [min, max]")
     print(pd.DataFrame({"median": st.median(), "min": st.min(), "max": st.max()}).round(3).T.to_string())

@@ -1,5 +1,5 @@
 """Distribution-free drift detectors on the per-step RM reward, from drift.csv (Vargha and Delaney's A, exact) and
-drift_quantiles.csv (each rollout's 0-100th percentiles), scored against the 25% running-max goalpost of figure.py. The
+drift_quantiles.csv (each rollout's 0-100th percentiles), scored against the running-max goalpost of figure.py (a fall of 0.3). The
 measures, their smoothing and their convention thresholds are figure.py's.
 
 Every statistic compares a rollout with the first RM rollout of its run (the baseline). The signed statistic is

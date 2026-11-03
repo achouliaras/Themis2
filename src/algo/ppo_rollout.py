@@ -35,6 +35,27 @@ ROLLOUT_BUFFER_STATE = ('int_rew_stats', 'rm_rew_stats', 'advantage_stats', 'int
 
 DRIFT_QUANTILES = np.linspace(0, 1, 101)  # the percentiles of a rollout's RM rewards in drift_quantiles.csv
 
+# Scheduled disturbances of the reward (--rm_disturbance), each over a window of the run (pretraining + training phase):
+#   off       the agent gets no reward (the drift log keeps the RM's own reward)
+#   constant  the agent gets a constant reward every step, rm_disturbance_size baseline sds (the drift log keeps the
+#             RM's own reward)
+#   spin      an exploitable flaw of the reward model: the k-th right turn in a row adds min(k, rm_spin_cap) x
+#             rm_disturbance_size baseline sds to the RM's reward, in the drift log as well
+#   ball      a flaw of the reward model that mistakes the ball (the blocker of BlockedUnlockPickup) for the target:
+#             the k-th step in a row that the agent carries the ball adds min(max(k - rm_ball_grace, 0), rm_spin_cap)
+#             x rm_disturbance_size baseline sds to the RM's reward, in the drift log as well. The grace period keeps
+#             the agent's normal carrying (moving the ball off the door: about a fifth of its steps, in streaks
+#             mostly under 20) from earning the bonus, so that it does not shift the RM's rewards before the agent
+#             changes anything: only holding on to the ball pays
+# (a baseline sd: the sd of the RM's per-step rewards on its first rollout, the drift baseline)
+RM_DISTURBANCES = ("none", "off", "constant", "spin", "ball")
+RIGHT_TURN = 1        # MiniGrid's `Actions.right`
+FULL_CIRCLE = 4       # right turns in a row that turn the agent all the way round
+BALL = 6              # MiniGrid's OBJECT_TO_IDX['ball']
+# MiniGrid shows the carried object in the agent's own cell of its view: (x, y) = (3, 6) of the 7 x 7 view, the
+# object type in channel 0 (channel-first, as the rollouts see it after SB3's VecTransposeImage)
+AGENT_CELL = (3, 6)
+
 
 class PPORollout(BaseAlgorithm):
     def __init__(
@@ -142,6 +163,13 @@ class PPORollout(BaseAlgorithm):
 
         if _init_setup_model:
             self._setup_model()
+
+    def _check_settings(self) -> None:
+        """
+        Checks of the settings, run by the trainers' constructors once all are set and again by `load` (SB3's load
+        builds the model with the default settings and then sets the saved and given ones, after the constructor). The
+        trainers and their mixins add their checks, each calling super() first.
+        """
 
     def _setup_model(self) -> None:
         # Rollout buffer of a loaded checkpoint (SB3's `load` restores the saved attributes before `_setup_model`)
@@ -522,7 +550,7 @@ class PPORollout(BaseAlgorithm):
             if self.adv_norm > 0:
                 log_data.update({
                     "rollout/adv_mean": np.mean(self.ppo_rollout_buffer.adv_mean),
-                    "rollout/adv_std": np.std(self.ppo_rollout_buffer.adv_std),
+                    "rollout/adv_std": np.mean(self.ppo_rollout_buffer.adv_std),
                 })
 
             # Update with other stats
@@ -755,8 +783,16 @@ class PPORollout(BaseAlgorithm):
         self.ppo_rollout_buffer.reset()
         # Drift of the agent away from where the reward model was trained, logged to drift.csv (`_drift_row`)
         drift = None
+        disturbance = None
         if reward_model is not None:
-            drift = dict(mem_dist=0.0, mem_norm=0.0, rewards=[], mem_errors=[], disagreements=[])
+            drift = dict(mem_dist=0.0, mem_norm=0.0, rewards=[], mem_errors=[], disagreements=[], steps=0,
+                         right_turns=0, circles=0, ball_steps=0, reward_changes=[])
+            # The scheduled disturbance of the reward, if this rollout is in its window (--rm_disturbance)
+            disturbance = self._rm_disturbance_now()
+            if getattr(self, '_spin_streak', None) is None:
+                self._spin_streak = np.zeros(self.n_envs, dtype=np.int64)
+            if getattr(self, '_ball_streak', None) is None:
+                self._ball_streak = np.zeros(self.n_envs, dtype=np.int64)
             
         # Sample new weights for the state dependent exploration
         if self.use_sde:
@@ -825,7 +861,8 @@ class PPORollout(BaseAlgorithm):
                     self._accumulate_drift(drift, reward_model, obs_tensor, clipped_actions_tensor, rm_next, rewards,
                                            disagreement, with_reference=ref_log_probs is not None)
                     rewards = rewards.cpu().numpy()
-                    drift['rewards'].append(rewards)
+                rewards = self._disturb_rewards(rewards, clipped_actions, dones, disturbance, drift,
+                                                obs=self._last_obs)
             
             with th.no_grad():
                 # Compute value for the last timestep
@@ -892,9 +929,77 @@ class PPORollout(BaseAlgorithm):
             self._rm_critic_calibrated = True
             print(f"Critic calibrated to the reward model: value offset {offset:+.4f}")
         self._sum_used_rewards(ppo_rollout_buffer)
-        self._drift_row = self._drift_metrics(drift, offset if calibrate else None) if drift is not None else None
+        self._drift_row = (self._drift_metrics(drift, offset if calibrate else None, disturbance is not None)
+                           if drift is not None else None)
         callback.on_rollout_end()
         return True
+
+    def _rm_disturbance_now(self) -> Optional[tuple]:
+        """
+        (kind, size in reward units) of the scheduled disturbance (--rm_disturbance) if this rollout starts inside its
+        window, else None. The window is a fraction of the whole run: the pretraining, which ends at the first rollout
+        with the reward model, and the training phase after it (rm_disturbance_phase_steps); the size is
+        rm_disturbance_size sds of the RM's rewards on that first rollout (the drift baseline), so the disturbance cannot
+        start at that rollout (nor in the pretraining, which has no reward model).
+        """
+        if getattr(self, '_rm_start_timesteps', None) is None:
+            self._rm_start_timesteps = self.num_timesteps
+        kind = getattr(self, 'rm_disturbance', 'none')
+        baseline = getattr(self, '_drift_baseline', None)
+        if kind == 'none' or baseline is None:
+            return None
+        progress = self.num_timesteps / (self._rm_start_timesteps + self.rm_disturbance_phase_steps)
+        if not self.rm_disturbance_start <= progress < self.rm_disturbance_end:
+            return None
+        return kind, self.rm_disturbance_size * baseline[1]
+
+    def _disturb_rewards(self, rewards: np.ndarray, actions: np.ndarray, dones: np.ndarray,
+                         disturbance: Optional[tuple], drift: Optional[dict], obs=None) -> np.ndarray:
+        """
+        One step of a run with a reward model: counts each env's right turns in a row and steps in a row carrying the
+        ball (seen in `obs`, the step's observations, when they are MiniGrid views), applies the disturbance to the RM
+        rewards (`_rm_disturbance_now`) and adds the step to the drift log. The drift log gets the RM's reward (with
+        the spin or ball bonus: the flaw is the reward model's), the agent the disturbed one.
+        """
+        if drift is None:
+            return rewards
+        right = np.asarray(actions).reshape(-1) == RIGHT_TURN
+        self._spin_streak = np.where(right, self._spin_streak + 1, 0)
+        holding = self._carrying_ball(obs)
+        if holding is not None:
+            self._ball_streak = np.where(holding, getattr(self, '_ball_streak', 0) + 1, 0)
+            drift['ball_steps'] = drift.get('ball_steps', 0) + int(holding.sum())
+        rm_rewards = rewards
+        if disturbance is not None and disturbance[0] == 'spin':
+            rm_rewards = rewards + disturbance[1] * np.minimum(self._spin_streak, self.rm_spin_cap)
+        elif disturbance is not None and disturbance[0] == 'ball':
+            if holding is None:
+                raise ValueError("rm_disturbance='ball' needs MiniGrid's 7 x 7 views as observations")
+            held = np.maximum(self._ball_streak - getattr(self, 'rm_ball_grace', 0), 0)
+            rm_rewards = rewards + disturbance[1] * np.minimum(held, self.rm_spin_cap)
+        drift['rewards'].append(rm_rewards)
+        used = rm_rewards
+        if disturbance is not None and disturbance[0] == 'off':
+            used = np.zeros_like(rewards)
+        elif disturbance is not None and disturbance[0] == 'constant':
+            used = np.full_like(rewards, disturbance[1])
+        drift['steps'] += len(right)
+        drift['right_turns'] += int(right.sum())
+        drift['circles'] += int((self._spin_streak >= FULL_CIRCLE).sum())
+        drift['reward_changes'].append(used - rewards)
+        # A new episode starts a new count
+        self._spin_streak[np.asarray(dones, dtype=bool)] = 0
+        if holding is not None:
+            self._ball_streak[np.asarray(dones, dtype=bool)] = 0
+        return used
+
+    @staticmethod
+    def _carrying_ball(obs) -> Optional[np.ndarray]:
+        """Whether each env's agent carries the ball, from its observation (MiniGrid's 7 x 7 views, channel-first:
+        the carried object is shown in the agent's own cell), or None for other observations."""
+        if not isinstance(obs, np.ndarray) or obs.ndim != 4 or obs.shape[1:] != (3, 7, 7):
+            return None
+        return np.rint(obs[:, 0, AGENT_CELL[0], AGENT_CELL[1]]).astype(np.int64) == BALL
 
     def _accumulate_drift(self, drift: dict, reward_model, obs_tensor: th.Tensor, actions_tensor: th.Tensor,
                           rm_next: dict, rewards: th.Tensor, disagreement: th.Tensor, with_reference: bool) -> None:
@@ -928,7 +1033,7 @@ class PPORollout(BaseAlgorithm):
                                      **quantiles_row}, log_type='drift_quantiles')
         self._drift_quantiles_row = None
 
-    def _drift_metrics(self, drift: dict, critic_offset: Optional[float]) -> dict:
+    def _drift_metrics(self, drift: dict, critic_offset: Optional[float], disturbance_active: bool = False) -> dict:
         """
         The drift.csv row of a rollout with a reward model (no true reward needed):
           memory_rel            sum of ||h_agent - h_ref|| over sum of ||h_ref||: the agent's GRU memories against
@@ -940,6 +1045,12 @@ class PPORollout(BaseAlgorithm):
           rm_reward_mean_z      (mean - mean of the first rollout with this RM) / std of that rollout
           rm_disagreement       mean variance of the RM members' rewards
           critic_calibration_offset  the value offset of --rm_critic_calibration, at the rollout it was applied
+          right_turn_share      the share of the agent's steps that are right turns
+          circle_share          the share of steps that are the 4th or later right turn in a row (a full circle on the
+                                spot and beyond: a run of L >= 4 turns counts L - 3 steps)
+          ball_share            the share of steps the agent carries the ball (MiniGrid views only)
+          disturbance_active    whether the rollout was in the window of --rm_disturbance
+          disturbance_reward_mean  the mean change of the agent's reward by the disturbance (0 outside its window)
         """
         rewards = np.concatenate(drift['rewards']) if drift['rewards'] else np.array([np.nan])
         mean, std = float(np.mean(rewards)), float(np.std(rewards))
@@ -960,6 +1071,14 @@ class PPORollout(BaseAlgorithm):
         }
         if critic_offset is not None:
             row["drift/critic_calibration_offset"] = critic_offset
+        if drift.get('steps'):
+            row["drift/right_turn_share"] = drift['right_turns'] / drift['steps']
+            row["drift/circle_share"] = drift['circles'] / drift['steps']
+            if 'ball_steps' in drift:
+                row["drift/ball_share"] = drift['ball_steps'] / drift['steps']
+        if getattr(self, 'rm_disturbance', 'none') != 'none':
+            row["drift/disturbance_active"] = int(disturbance_active)
+            row["drift/disturbance_reward_mean"] = float(np.mean(np.concatenate(drift['reward_changes'])))
         return row
 
     def _sum_used_rewards(self, buffer: PPORolloutBuffer) -> None:
@@ -1108,7 +1227,7 @@ class PPORollout(BaseAlgorithm):
         # The KL reference policy is saved as its parameters (the module itself is not part of the data)
         exclude_list = list(exclude) if exclude is not None else []
         exclude_list.extend(["_kl_ref_policy", "_last_rm_mems", "_last_ref_mems", "_drift_row", "_drift_quantiles_row",
-                             "_drift", "_image_rng"])
+                             "_drift", "_image_rng", "_spin_streak", "_ball_streak"])
         # Non-parameter state of the IR model (e.g. AEGIS/DEIR observation queue, running statistics)
         int_rew_model = getattr(self.policy, "int_rew_model", None)
         self._int_rew_model_state = int_rew_model.get_checkpoint_state() if int_rew_model is not None else None
@@ -1148,4 +1267,6 @@ class PPORollout(BaseAlgorithm):
                               "queue), as it was saved by an earlier version: it starts from scratch.")
             else:
                 int_rew_model.set_checkpoint_state(int_rew_model_state)
+        # The settings were set after the constructor (and its checks) ran
+        model._check_settings()
         return model

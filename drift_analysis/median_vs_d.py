@@ -64,7 +64,7 @@ if __name__ == "__main__":
     print()
     for k in drifting:
         r = runs[k]
-        print(f"{k[0].replace('AEGIS_C_rmt_final_', '')} s{k[1]}: window {r.attrs['onset']}-{r.attrs['confirmed']}",
+        print(f"{fig['run_name'](k)}: window {r.attrs['onset']}-{r.attrs['confirmed']}",
               {n: fires[n][k] for n in ("median_gap", "mcombo", "rcombo")},
               "median/MAD large", fires[("median_mad", "large")][k])
     rows = []
@@ -72,10 +72,10 @@ if __name__ == "__main__":
         r, o = runs[k], data[k]
         for at in ("onset", "confirmed"):
             i = r.attrs[at]
-            rows.append(dict(run=f"{k[0].replace('AEGIS_C_rmt_', '')} s{k[1]}", at=at, d=o["d"][i],
+            rows.append(dict(run=f"{fig['run_name'](k)}", at=at, d=o["d"][i],
                              robust_d=o["robust_d"][i], median_mad=o["median_mad"][i], median_gap=o["median_gap"][i],
                              tail_gap=o["d"][i] - o["robust_d"][i]))
     print(pd.DataFrame(rows).round(3).to_string(index=False))
     st = pd.DataFrame([{c: data[k][c].abs().max() for c in ("median_mad", "median_gap")} for k in stable])
-    print("\nstable runs (31), max |value| per run: median [min, max]")
+    print(f"\nstable runs ({len(stable)}), max |value| per run: median [min, max]")
     print(pd.DataFrame({"median": st.median(), "min": st.min(), "max": st.max()}).round(3).T.to_string())

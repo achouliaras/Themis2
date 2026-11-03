@@ -19,7 +19,7 @@ GREEN, ORANGE, LC, COHEN, PRE, YLIM = (fig_mod[k] for k in ("GREEN", "ORANGE", "
 D_COL, W_COL = "#222222", "#2a9d8f"
 fl = m["floors"]()
 ts = runs[stable[0]]["ts"].to_numpy()
-name = lambda k: f"{k[0].replace('AEGIS_C_rmt_final_', '').replace('_', ' ')} s{k[1]}"
+name = fig_mod["run_name"]
 LEVELS = ("medium", "large")
 DETECTORS = (("d", "o"), ("KS", "v"))   # single-measure detectors marked in the KS-gap panel
 
@@ -28,8 +28,9 @@ def fire(meas, k, lv):
     return runs[k].attrs.get((meas, lv)) if meas == "d" else fires[(meas, lv)][k]
 
 
-f = plt.figure(figsize=(13, 23))
-gs = f.add_gridspec(6, 3, height_ratios=[1, 1, 1, 1.15, 1.15, 1.15], hspace=0.42, wspace=0.18)
+R = -(-len(drifting) // 3)   # rows of per-run panels, 3 per row
+f = plt.figure(figsize=(13, 23 * (R + 3.45) / 6.45))
+gs = f.add_gridspec(R + 3, 3, height_ratios=[1] * R + [1.15, 1.15, 1.15], hspace=0.42, wspace=0.18)
 for j, k in enumerate(drifting):
     ax = f.add_subplot(gs[j // 3, j % 3])
     r, o = runs[k], data[k]
@@ -77,7 +78,7 @@ def floor_line(ax, value, text):
                 fontsize=9, ha="right", va="bottom", color="#444444")
 
 
-ax = f.add_subplot(gs[3, :])
+ax = f.add_subplot(gs[R, :])
 band(ax, "KS", "KS distance D",
      "KS D: the largest CDF gap, with Cohen's levels translated through D = 2·U2 − 1 (0.080 / 0.197 / 0.311, unsigned)")
 for lv in ("small", "medium", "large"):
@@ -90,7 +91,7 @@ for k in drifting:
                     markeredgewidth=0.7)
 ax.set_ylim(bottom=0)
 
-ax = f.add_subplot(gs[4, :])
+ax = f.add_subplot(gs[R + 1, :])
 band(ax, "KS_gap", "KS gap\nz_KS − |d|",
      "KS gap: KS on d's scale, 2·Φ⁻¹((1 + D)/2), minus |d| (0 = a pure shift of a normal)")
 for side in (KCOMBO["KS_gap"], -KCOMBO["KS_gap"]):
@@ -104,7 +105,7 @@ for k in drifting:
                 ax.plot(r["ts"].iloc[i], y.iloc[i], mk, markersize=6.5, zorder=5, color=LC[lv],
                         markeredgecolor="white", markeredgewidth=0.7)
 
-ax = f.add_subplot(gs[5, :])
+ax = f.add_subplot(gs[R + 2, :])
 band(ax, "kcombo", "KS detector\nmax(|d| / 0.8, |KS gap| / 0.2)",
      "KS detector: fires when |d| > 0.8 (large) or |z_KS − |d|| > 0.2 (small), i.e. above 1")
 ax.axhline(1, color=LC["large"], linestyle="--", linewidth=1.1)
@@ -128,8 +129,8 @@ handles = [Line2D([], [], color=D_COL, linewidth=1.2), Line2D([], [], color=D_CO
            Line2D([], [], color=ORANGE, linewidth=1.0)]
 labels = ["Cohen's d", "|d|", "z_KS = 2·Φ⁻¹((1 + D)/2): KS on d's scale", "small (0.2 on d; 0.080 on D): also the KS gap's threshold",
           "medium (0.5 on d; 0.197 on D)", "large (0.8 on d; 0.311 on D; 1 for the detector's score)", "no-change level for iid normal rollouts",
-          "drift onset", "drift confirmed", f"stable seeds ({len(stable)}): median", "stable seeds: IQR",
-          "stable seeds: range", f"drifting seeds ({len(drifting)})"]
+          "drift onset", "drift confirmed", f"stable runs ({len(stable)}): median", "stable runs: IQR",
+          "stable runs: range", f"drifting runs ({len(drifting)})"]
 for meas, mk in DETECTORS:
     for lv in LEVELS:
         handles.append(Line2D([], [], marker=mk, linestyle="none", markersize=6.5, color=LC[lv],

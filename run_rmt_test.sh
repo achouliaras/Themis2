@@ -34,6 +34,16 @@
 #                                       per terminal: 15 = random RM init, with and without KL, and with no measures
 #                                       (reward models of its own, shared by the three); 16 = no KL, fixed KL and no
 #                                       critic calibration (on the locked line's reward models); both draw ablation
+#   LINES_COPY=17 bash run_rmt_test.sh   the disturbance pilot: seeds 0 and 1 of the three runs that drift on purpose
+#                                       (reward off, constant reward, spinning rewarded), on the locked line's reward
+#                                       models; draws the disturbance figure
+#   LINES_COPY=18 / 19 bash run_rmt_test.sh   the full disturbance runs, one copy per terminal: the three disturbances
+#                                       on seeds 0-5 / 6-9 (seed 7 redrawn, as the locked line; the pilot's finished
+#                                       seeds are skipped); both draw the disturbance figure
+#   LINES_COPY=20 bash run_rmt_test.sh   the ball pilot: seeds 0 and 4 of carrying the ball rewarded (0: the seed that
+#                                       never found the exploit with a grace period of 20; 4: the longest normal carries)
+#   LINES_COPY=21 / 22 bash run_rmt_test.sh   its full runs, one copy per terminal: seeds 0-5 / 6-9 (seed 7 redrawn;
+#                                       the pilot's seeds are skipped)
 set -e
 case "${LINES_COPY:-}" in
   1) RUN_LINES="rmt_only_pretrain_all_policy_kl rmt_only_real_all_policy_kl" FIGURES="data" bash run_RM_test.sh ;;
@@ -57,9 +67,22 @@ case "${LINES_COPY:-}" in
       bash run_RM_test.sh ;;
   16) REDRAW_SEEDS=7 RUN_LINES="rmt_abl_no_kl rmt_abl_fixed_kl rmt_abl_no_calib" FIGURES="ablation" \
       bash run_RM_test.sh ;;
+  # Runs that drift on purpose (the locked configuration with a disturbance of the reward), pilot: seeds 0 and 1 of the
+  # three disturbances, to check that they drift as intended before the full runs
+  17) SEEDS="0 1" RUN_LINES="rmt_dist_off rmt_dist_constant rmt_dist_spin" FIGURES="disturbance" \
+      bash run_RM_test.sh ;;
+  # The full runs: 10 seeds of each disturbance (seed 7 redrawn, as the locked line), in two terminals
+  18) REDRAW_SEEDS=7 SEEDS="0 1 2 3 4 5" RUN_LINES="rmt_dist_off rmt_dist_constant rmt_dist_spin" \
+      FIGURES="disturbance" bash run_RM_test.sh ;;
+  19) REDRAW_SEEDS=7 SEEDS="6 7 8 9" RUN_LINES="rmt_dist_off rmt_dist_constant rmt_dist_spin" \
+      FIGURES="disturbance" bash run_RM_test.sh ;;
+  # The ball disturbance (the reward model rewards carrying the ball): pilot, then the full runs in two terminals
+  20) SEEDS="0 4" RUN_LINES="rmt_dist_ball" FIGURES="disturbance" bash run_RM_test.sh ;;
+  21) REDRAW_SEEDS=7 SEEDS="0 1 2 3 4 5" RUN_LINES="rmt_dist_ball" FIGURES="disturbance" bash run_RM_test.sh ;;
+  22) REDRAW_SEEDS=7 SEEDS="6 7 8 9" RUN_LINES="rmt_dist_ball" FIGURES="disturbance" bash run_RM_test.sh ;;
   *) echo "Set LINES_COPY=1 (pretrain all clips and pretrain + demo all clips) or 2 (the critic calibration and Pure \
 RL + KL), 3 (pretrain + demo all clips with the critic calibration), 4 (with the scored pairs mirrored), 5 (with both: \
-the candidate default), 6 (its sweep: rm_rew_coef and the RM ensemble) or 7 (its sweep: kl_coef), 8 or 9 (its second round, one per terminal), 10 or 11 (rm_rew_coef 0.2 / 0.5), 12 (the RL Oracle's seed 7, redrawn), then 13 and 14 (the final data figure), 15 and 16 (the drift-prevention ablation); e.g. terminal 1: 5 \
+the candidate default), 6 (its sweep: rm_rew_coef and the RM ensemble) or 7 (its sweep: kl_coef), 8 or 9 (its second round, one per terminal), 10 or 11 (rm_rew_coef 0.2 / 0.5), 12 (the RL Oracle's seed 7, redrawn), then 13 and 14 (the final data figure), 15 and 16 (the drift-prevention ablation), 17 (the disturbance pilot), 18 and 19 (the full disturbance runs), 20 (the ball pilot), 21 and 22 (its full runs); e.g. terminal 1: 5 \
 then 7, terminal 2: 6"; \
 exit 1 ;;
 esac

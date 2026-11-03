@@ -88,6 +88,18 @@ def ppo_options(func):
                      help='[PPO, SAC] Exponential KL schedule: final coefficient as a fraction of --kl_coef'),
         click.option('--rm_critic_calibration', default=0, type=int,
                      help='[PPO] At the first rollout with a reward model, shift the critic\'s output to the level of the RM rewards (the offset that makes the mean TD error zero) and restart the advantage statistics from that rollout, instead of keeping those of pretraining (0: off; only runs with a reward model are affected). Not for SAC, whose actor a uniform shift of the Q-values does not change'),
+        click.option('--rm_disturbance', default='none', type=click.Choice(['none', 'off', 'constant', 'spin', 'ball']),
+                     help='[PPO] A disturbance of the reward over a window of the run (pretraining + training phase), to make a run drift on purpose (a test of the drift detectors): off (no reward), constant (a constant reward every step), spin (the reward model rewards spinning: the k-th right turn in a row adds min(k, --rm_spin_cap) x --rm_disturbance_size), ball (the reward model rewards carrying the ball, MiniGrid only: the k-th step in a row carrying it adds min(max(k - --rm_ball_grace, 0), --rm_spin_cap) x --rm_disturbance_size); only runs with a reward model. drift.csv keeps the RM\'s own reward (with the spin or ball bonus)'),
+        click.option('--rm_disturbance_start', default=0.7, type=float,
+                     help='[PPO] Start of the --rm_disturbance window, as a fraction of the whole run (pretraining + training phase)'),
+        click.option('--rm_disturbance_end', default=0.8, type=float,
+                     help='[PPO] End of the --rm_disturbance window, as a fraction of the whole run (pretraining + training phase; normal reward after it)'),
+        click.option('--rm_disturbance_size', default=1.0, type=float,
+                     help='[PPO] Size of --rm_disturbance (constant: the reward; spin / ball: the bonus per right turn / step carrying the ball in a row), in sds of the RM\'s rewards on its first rollout'),
+        click.option('--rm_spin_cap', default=8, type=int,
+                     help='[PPO] --rm_disturbance=spin / ball: the right turns / steps carrying the ball in a row after which the bonus stops growing (it stays at its maximum until the agent does something else)'),
+        click.option('--rm_ball_grace', default=0, type=int,
+                     help='[PPO] --rm_disturbance=ball: the steps in a row carrying the ball that earn no bonus (the grace period: the normal carrying, moving the ball off the door, does not shift the RM\'s rewards)'),
     ])
 
 
@@ -240,6 +252,13 @@ def get_ppo_trainer_kwargs(config, policy_kwargs, env, **overrides) -> dict:
         kl_anneal_steps=getattr(config, 'kl_anneal_steps', 0) or get_training_phase_steps(config),
         kl_final_ratio=getattr(config, 'kl_final_ratio', 0.01),
         rm_critic_calibration=bool(getattr(config, 'rm_critic_calibration', 0)),
+        rm_disturbance=getattr(config, 'rm_disturbance', 'none'),
+        rm_disturbance_start=getattr(config, 'rm_disturbance_start', 0.7),
+        rm_disturbance_end=getattr(config, 'rm_disturbance_end', 0.8),
+        rm_disturbance_size=getattr(config, 'rm_disturbance_size', 1.0),
+        rm_spin_cap=getattr(config, 'rm_spin_cap', 8),
+        rm_ball_grace=getattr(config, 'rm_ball_grace', 0),
+        rm_disturbance_phase_steps=get_training_phase_steps(config),
     ))
     trainer_kwargs.update(overrides)
     return trainer_kwargs
@@ -250,6 +269,9 @@ def get_sac_trainer_kwargs(config, policy_kwargs, env, **overrides) -> dict:
         # PPO's calibration shifts the critic so that the advantages lose the bias of its old level. SAC's actor loss,
         # sum_a pi(a|s) (alpha log pi(a|s) - Q(s, a)), does not change with a uniform shift of Q, so it has no such bias
         warnings.warn("--rm_critic_calibration is PPO-only and is ignored by SAC")
+    if getattr(config, 'rm_disturbance', 'none') != 'none':
+        # A run meant to drift that silently did not would pass for a stable one
+        raise NotImplementedError("--rm_disturbance is only supported with PPO")
     sac_ent_coef = getattr(config, 'sac_ent_coef', 'auto')
     if not str(sac_ent_coef).startswith('auto'):
         sac_ent_coef = float(sac_ent_coef)

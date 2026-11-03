@@ -63,11 +63,11 @@ if __name__ == "__main__":
         r, o = runs[k], data[k]
         for at in ("onset", "confirmed"):
             i = r.attrs[at]
-            rows.append(dict(run=f"{k[0].replace('AEGIS_C_rmt_', '')} s{k[1]}", at=at, d=o["d"][i],
+            rows.append(dict(run=f"{fig['run_name'](k)}", at=at, d=o["d"][i],
                              robust_d=o["robust_d"][i], z_u3=o["z_u3"][i], robust_gap=o["robust_gap"][i],
                              tail_gap=o["tail_gap"][i], gap=o["gap"][i]))
     pd.set_option("display.width", 220)
     print(pd.DataFrame(rows).round(3).to_string(index=False))
     st = pd.DataFrame([{c: data[k][c].abs().max() for c in ("robust_gap", "tail_gap", "gap")} for k in stable])
-    print("\nstable runs (31), max |gap| per run: median [min, max]")
+    print(f"\nstable runs ({len(stable)}), max |gap| per run: median [min, max]")
     print(pd.DataFrame({"median": st.median(), "min": st.min(), "max": st.max()}).round(3).T.to_string())

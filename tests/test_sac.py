@@ -685,6 +685,13 @@ def test_kl_options_are_checked(minigrid_env, pendulum_env):
         make_trainer(pendulum_env, None, kl_coef=0.1)
 
 
+def test_kl_options_given_to_load_are_checked(minigrid_env, tmp_path):
+    # SB3's load sets them after the constructor has run (with the defaults)
+    make_trainer(minigrid_env, EnvSrc.MiniGrid).save(str(tmp_path / "sac_model"))
+    with pytest.raises(ValueError, match="kl_anneal_steps"):
+        SACTrainer.load(str(tmp_path / "sac_model"), env=minigrid_env, kl_coef=0.1, kl_schedule="linear")
+
+
 def test_trainer_kwargs_pass_the_kl_options_and_warn_about_critic_calibration(monkeypatch):
     from src.algo import algo_utils
     monkeypatch.setattr(algo_utils, "_get_common_trainer_kwargs", lambda config, policy_kwargs, env: {})
@@ -695,6 +702,10 @@ def test_trainer_kwargs_pass_the_kl_options_and_warn_about_critic_calibration(mo
     assert kwargs["kl_coef"] == 0.1 and kwargs["kl_schedule"] == 'exponential'
     assert kwargs["kl_anneal_steps"] == 1000  # The training phase, as for PPO
     assert "rm_critic_calibration" not in kwargs
+    # A disturbance that SAC would silently skip would leave a run meant to drift undisturbed
+    config.rm_critic_calibration, config.rm_disturbance = 0, 'spin'
+    with pytest.raises(NotImplementedError, match="rm_disturbance is only supported with PPO"):
+        algo_utils.get_sac_trainer_kwargs(config, {}, None)
 
 
 DRIFT_COLUMNS = ["iterations", "time/total_timesteps", "drift/memory_rel", "drift/rm_reward_mem_error",

@@ -32,7 +32,7 @@ for r in runs.values():
 GAPS = {"U3_gap": ("U3 gap  Φ⁻¹(U3) − d", "d", True),
         "W1_gap": ("W1 gap  W1/sd − |d|", "d", False),
         "tail_gap": ("tail gap  d − robust d", "robust_d", True)}
-YLIM = {"U3_gap": (-0.9, 1.0), "W1_gap": (-0.05, 0.85), "tail_gap": (-0.6, 0.25)}
+YLIM = {"U3_gap": (-0.9, 1.0), "W1_gap": (-0.05, 0.85), "tail_gap": (-0.6, 0.45)}
 PER_UNIT, PANEL_IN, LEGEND_H, OVERHEAD = 0.75, 1.0, 0.55, 1.05
 
 
@@ -79,7 +79,7 @@ def main():
             for at, marker, colour, size in (("onset", "D", "black", 3.8), ("confirmed", "X", ORANGE, 5.2)):
                 i = r.attrs[at]
                 ax.plot(r["ts"].iloc[i], y.iloc[i], marker, color=colour, markersize=size, markeredgecolor="white",
-                        markeredgewidth=0.6, zorder=6)
+                        markeredgewidth=0.6, zorder=6, clip_on=False)
         smax = max(np.nanmax(np.abs(runs[k][gap].to_numpy())) for k in stable)
         for side in ((1, -1) if signed else (1,)):
             ax.axhline(side * COHEN["small"], color=LC["medium"], linestyle="--", linewidth=0.9, zorder=2)
@@ -105,9 +105,9 @@ def main():
                Line2D([], [], color=LC["medium"], linestyle="--", linewidth=0.9),
                Line2D([], [], marker="s", color=LC["large"], linestyle="none", markersize=4.5, markerfacecolor="white",
                       markeredgewidth=1.1)]
-    labels = [f"stable seeds ({len(stable)}): median", "stable seeds: IQR", "stable seeds: range",
-              f"drifting seeds ({len(drifting)})", f"drift onset (last best before the {DROP:.0%} drop)",
-              f"drift confirmed (true reward > {DROP:.0%} below best so far)",
+    labels = [f"stable runs ({len(stable)}): median", "stable runs: IQR", "stable runs: range",
+              f"drifting runs ({len(drifting)})", "drift onset (last best before the fall)",
+              f"drift confirmed (true reward fell > {DROP} below its best so far)",
               "gap threshold (Cohen's small effect, 0.2)", "gap arm first fires"]
     f.legend(handles, labels, loc="lower center", bbox_to_anchor=(0.5, 0.0), ncol=2, fontsize=FS["legend"],
              frameon=False, handlelength=1.6, columnspacing=1.2, labelspacing=0.35)

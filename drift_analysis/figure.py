@@ -1,8 +1,12 @@
-"""The drift figure: true reward and seven measures of how far each rollout's per-step RM rewards have moved from the
-first RM rollout's, over the training phase, for the 40 runs of the final RM config (the four RM lines of
-figures/reward_rm_test_data.png, 10 seeds each), with the drift goalpost and where each measure's medium and large
-effect detectors first fire.
-Run from the repo root: OMP_NUM_THREADS=2 python3 <this file>  (writes figures/reward_rm_test_drift.png)."""
+"""The drift figure: true reward, Cohen's d and the three combined detectors, from seven measures of how far each
+rollout's per-step RM rewards have moved from the
+first RM rollout's, over the training phase, for 100 RMt runs, 10 seeds each: the four RM lines of
+figures/reward_rm_test_data.png (the final RM config on each data source) and the six drift-prevention ablation lines of
+figures/reward_rm_train_ablation.png; with the drift goalpost and where each measure's medium and large effect
+detectors first fire.
+Run from the repo root: OMP_NUM_THREADS=2 python3 <this file>  (writes figures/reward_rm_test_drift.png and each run's
+goalpost, drift_analysis/goalpost.csv)."""
+import os
 import numpy as np, pandas as pd
 from scipy.stats import norm
 import matplotlib
@@ -12,12 +16,26 @@ from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
 
 B = "logs/MiniGrid-BlockedUnlockPickup-v0/PPO"
+HERE = os.path.dirname(os.path.abspath(__file__))
 PRE = 462_848
-LINES = ["AEGIS_C_rmt_final_pretrain", "AEGIS_C_rmt_final_real", "AEGIS_C_rmt_final_pretrain_all",
-         "AEGIS_C_rmt_only_real_all_mirror_policy_kl_calib_rmcoef01"]
+# group: short name in the figures and printouts (the data lines, then the ablation lines)
+NAMES = {"AEGIS_C_rmt_final_pretrain": "pretrain", "AEGIS_C_rmt_final_real": "real",
+         "AEGIS_C_rmt_final_pretrain_all": "pretrain all",
+         "AEGIS_C_rmt_only_real_all_mirror_policy_kl_calib_rmcoef01": "real all",
+         "AEGIS_C_rmt_abl_no_calib": "no calib", "AEGIS_C_rmt_abl_none": "no measures", "AEGIS_C_rmt_abl_no_kl": "no KL",
+         "AEGIS_C_rmt_abl_fixed_kl": "fixed KL", "AEGIS_C_rmt_abl_random_init": "random RM init",
+         "AEGIS_C_rmt_abl_random_init_no_kl": "random init no KL"}
+LINES = list(NAMES)
+# The true reward: the mean of the episodes that ended in each rollout (SB3's mean over the last 100 episodes,
+# rollout/ep_info_true_rew_mean, lags by up to 14 rollouts when episodes get long)
+TRUE = "rollout/ep_true_rew_mean"
 TRAIL = 5                      # trailing (causal) mean: what a detector sees during training
 SKIP = 2                       # the first training points average only quick successes (emptied episode buffer)
-DROP = 0.25                    # drift: the true reward falls more than 25% below the run's best so far
+# drift: the true reward falls more than 0.3 (30% of the reward range, 0-1) below the run's best so far. Flat, not
+# relative to the best: a relative fall would count the passing dips of the first rollouts, where the reward is still
+# low. On the 100 runs, any fall from 0.25 to 0.35 gives the same 5 drifts (stable runs fluctuate by up to 0.13, the
+# largest passing dip falls 0.24, the smallest drift 0.36); 0.3 is the middle
+DROP = 0.3
 GREEN, ORANGE = "#1baf7a", "#eb6834"
 LEVEL_COLOURS = {"small": "#b9cdf3", "medium": "#5b8fe8", "large": "#173f8f"}
 FIRING = ("medium", "large")   # the levels drawn as detectors (small is a reference line only)
@@ -30,7 +48,7 @@ FS = dict(title=10, label=8.5, tick=7.5, note=6.5, legend=7.5, xlabel=9)   # poi
 # Each panel's y range, cropped to where its data are, and its height per y unit, so cropping shortens a panel without
 # changing its scale: the detectors share one scale (DETECTOR_YLIM's 5 units per panel unit), d keeps the scale of its
 # earlier centred (-2, 2) axis
-PANEL_YLIM = {"true": (0, 1.05), "d": (-1.0, 2.0), "combo": DETECTOR_YLIM, "wcombo": (0, 4), "rcombo": (0, 3.5)}
+PANEL_YLIM = {"true": (0, 1.05), "d": (-1.0, 2.25), "combo": DETECTOR_YLIM, "wcombo": (0, 4), "rcombo": (0, 3.5)}
 PER_UNIT = {"true": 1.45 / 1.05, "d": 1.3 / 4.0, "combo": 1 / 5, "wcombo": 1 / 5, "rcombo": 1 / 5}
 PANEL_IN = 0.902                # inches per unit of height ratio
 OVERHEAD = 2.12                 # inches outside the panels: title, x axis, legend
@@ -145,12 +163,17 @@ def first_fire(x, thr):
     return int(hit[0]) if len(hit) else None
 
 
+def run_name(key):
+    """(group, seed) -> its short name, e.g. 'pretrain s0'."""
+    return f"{NAMES[key[0]]} s{key[1]}"
+
+
 def load(group, seed):
     d = f"{B}/{group}/RM_TEST/{seed}"
     m = measures(pd.read_csv(f"{d}/drift.csv"), pd.read_csv(f"{d}/drift_quantiles.csv"))
     df = pd.read_csv(f"{d}/rollout.csv").merge(m, on="time/total_timesteps", how="left")
     df = df[df["time/total_timesteps"] > PRE].reset_index(drop=True)
-    true = df["rollout/ep_info_true_rew_mean"].astype(float)
+    true = df[TRUE].astype(float)
     true.iloc[:SKIP] = np.nan
     out = pd.DataFrame({"ts": df["time/total_timesteps"], "true": true.rolling(TRAIL, min_periods=1).mean()})
     for k in m.columns.drop("time/total_timesteps"):
@@ -169,7 +192,7 @@ def load(group, seed):
     # the last point that set that best
     tr = out["true"].to_numpy()
     best = np.fmax.accumulate(np.nan_to_num(tr, nan=-np.inf))
-    below = np.where(tr < (1 - DROP) * best)[0]
+    below = np.where(tr < best - DROP)[0]
     out.attrs["confirmed"] = int(below[0]) if len(below) else None
     out.attrs["onset"] = (int(np.where(tr[:below[0]] == best[below[0]])[0][-1]) if len(below) else None)
     for k in REVIEWED:
@@ -237,7 +260,7 @@ def main():
             for at, marker, colour, size in (("onset", "D", "black", 3.8), ("confirmed", "X", ORANGE, 5.2)):
                 i = r.attrs[at]
                 ax.plot(r["ts"].iloc[i], y.iloc[i], marker, color=colour, markersize=size, markeredgecolor="white",
-                        markeredgewidth=0.6, zorder=6)
+                        markeredgewidth=0.6, zorder=6, clip_on=False)
         if col in REVIEWED:
             _, _, thr, _, signed = MEASURES[col]
             for level, t in thr.items():
@@ -277,9 +300,9 @@ def main():
                       markeredgecolor="white"),
                Line2D([], [], marker="s", color=LEVEL_COLOURS["large"], linestyle="none", markersize=4.5,
                       markerfacecolor="white", markeredgewidth=1.1)]
-    labels = [f"stable seeds ({len(stable)}): median", "stable seeds: IQR",
-              f"drifting seeds ({len(drifting)})", f"drift onset (last best before the {DROP:.0%} drop)",
-              f"drift confirmed (true reward > {DROP:.0%} below best so far)"] + [
+    labels = [f"stable runs ({len(stable)}): median", "stable runs: IQR",
+              f"drifting runs ({len(drifting)})", "drift onset (last best before the fall)",
+              f"drift confirmed (true reward fell > {DROP} below its best so far)"] + [
               f"{lv} effect (Cohen's d = {COHEN[lv]})" for lv in COHEN] + [
               f"{lv} effect detector fires" for lv in FIRING] + [
               "combined detector fires, through d / robust d", "combined detector fires, through its gap"]
@@ -287,6 +310,10 @@ def main():
                handlelength=1.6, columnspacing=1.2, labelspacing=0.35)
     plt.tight_layout(rect=(0, LEGEND_H / fig.get_figheight(), 1, 1), h_pad=0.0)
     plt.savefig("figures/reward_rm_test_drift.png", dpi=400)   # no bbox_inches="tight": it would change the size
+    pd.DataFrame([dict(group=g, seed=s, drifting=r.attrs["confirmed"] is not None,
+                       onset_ts=r["ts"].iloc[r.attrs["onset"]] if r.attrs["onset"] is not None else None,
+                       confirmed_ts=r["ts"].iloc[r.attrs["confirmed"]] if r.attrs["confirmed"] is not None else None)
+                  for (g, s), r in runs.items()]).to_csv(os.path.join(HERE, "goalpost.csv"), index=False)
     for k in REVIEWED:
         for level in (lv for lv in FIRING if lv in MEASURES[k][2]):
             print(k, level, *score(fires_of(k, level)))

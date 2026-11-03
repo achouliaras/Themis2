@@ -123,7 +123,7 @@ if __name__ == "__main__":
     print()
     for k in drifting:
         r = runs[k]
-        print(f"{k[0].replace('AEGIS_C_rmt_final_', '')} s{k[1]}: window {r.attrs['onset']}-{r.attrs['confirmed']}",
+        print(f"{fig['run_name'](k)}: window {r.attrs['onset']}-{r.attrs['confirmed']}",
               {n: fires[n][k] for n in ("W1_gap", "wcombo", "rcombo")}, "W1 large", fires[("W1", "large")][k],
               "d large", fires[("d", "large")][k])
     rows = []
@@ -131,16 +131,16 @@ if __name__ == "__main__":
         r, o = runs[k], data[k]
         for at in ("onset", "confirmed"):
             i = r.attrs[at]
-            rows.append(dict(run=f"{k[0].replace('AEGIS_C_rmt_', '')} s{k[1]}", at=at, d=o["d"][i], W1=o["W1"][i],
+            rows.append(dict(run=f"{fig['run_name'](k)}", at=at, d=o["d"][i], W1=o["W1"][i],
                              W1_gap=o["W1_gap"][i]))
     print(pd.DataFrame(rows).round(3).to_string(index=False))
     rows = []
     for (fam, lv, g, name), fi in variations().items():
         c, w, fa = score(fi)
         rows.append(dict(family=fam, level=lv, gap=g, detector=name, **c, stable=fa,
-                         warn_median=np.median(w) if w else np.nan, late_runs=[f"{k[0].replace('AEGIS_C_rmt_final_', '')} s{k[1]}" for k in drifting if fi[k] is None or fi[k] >= runs[k].attrs["confirmed"]]))
+                         warn_median=np.median(w) if w else np.nan, late_runs=[f"{fig['run_name'](k)}" for k in drifting if fi[k] is None or fi[k] >= runs[k].attrs["confirmed"]]))
     print("\nvariations")
     print(pd.DataFrame(rows).to_string(index=False))
     st = pd.DataFrame([{c: data[k][c].max() for c in ("W1", "W1_gap")} for k in stable])
-    print("\nstable runs (31), max value per run: median [min, max]")
+    print(f"\nstable runs ({len(stable)}), max value per run: median [min, max]")
     print(pd.DataFrame({"median": st.median(), "min": st.min(), "max": st.max()}).round(3).T.to_string())

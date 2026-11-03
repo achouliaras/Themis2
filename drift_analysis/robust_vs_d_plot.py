@@ -19,7 +19,7 @@ GREEN, ORANGE, LC, COHEN, PRE, TRAIL, RCOMBO = (fig_mod[k] for k in ("GREEN", "O
 D_COL, RD_COL = "#222222", "#9b3fb5"
 fl = m["floors"]()
 ts = runs[stable[0]]["ts"].to_numpy()
-name = lambda k: f"{k[0].replace('AEGIS_C_rmt_final_', '').replace('_', ' ')} s{k[1]}"
+name = fig_mod["run_name"]
 
 
 def fire(meas, k, lv):
@@ -29,8 +29,9 @@ def fire(meas, k, lv):
 # the single-measure detectors marked in the tail-gap panel: (measure, marker)
 DETECTORS = (("d", "o"), ("robust_d", "^"))
 
-f = plt.figure(figsize=(13, 23))
-gs = f.add_gridspec(6, 3, height_ratios=[1, 1, 1, 1.15, 1.15, 1.15], hspace=0.42, wspace=0.18)
+R = -(-len(drifting) // 3)   # rows of per-run panels, 3 per row
+f = plt.figure(figsize=(13, 23 * (R + 3.45) / 6.45))
+gs = f.add_gridspec(R + 3, 3, height_ratios=[1] * R + [1.15, 1.15, 1.15], hspace=0.42, wspace=0.18)
 for j, k in enumerate(drifting):
     ax = f.add_subplot(gs[j // 3, j % 3])
     r, o = runs[k], data[k]
@@ -70,7 +71,7 @@ def band(ax, col, ylabel, title):
     ax.set_xlim(PRE - margin, ts[-1] + margin)
 
 
-ax = f.add_subplot(gs[3, :])
+ax = f.add_subplot(gs[R, :])
 band(ax, "robust_d", "robust d\n(baseline sds)",
      "Robust d: the shift of the middle 60% (20% trimmed mean) in winsorized-sd units, with Cohen's levels")
 ax.axhline(0, color="#555555", linewidth=0.8)
@@ -84,7 +85,7 @@ for k in drifting:
             ax.plot(r["ts"].iloc[i], y.iloc[i], "^", markersize=6.5, zorder=5, color=LC[lv], markeredgecolor="white",
                     markeredgewidth=0.7)
 
-ax = f.add_subplot(gs[4, :])
+ax = f.add_subplot(gs[R + 1, :])
 band(ax, "tail_gap", "tail gap\nd − robust d",
      "d against robust d: what the 20% tails add to the mean and sd (negative = the tails hold d back)")
 floor = 2 * fl["tail_gap"] / np.sqrt(TRAIL)
@@ -100,7 +101,7 @@ for k in drifting:
                 ax.plot(r["ts"].iloc[i], y.iloc[i], mk, markersize=6.5, zorder=5, color=LC[lv],
                         markeredgecolor="white", markeredgewidth=0.7)
 
-ax = f.add_subplot(gs[5, :])
+ax = f.add_subplot(gs[R + 2, :])
 band(ax, "rcombo", "kept detector\nmax(|robust d| / 0.8, |tail gap| / 0.2)",
      "Kept detector: fires when |robust d| > 0.8 (large) or |d − robust d| > 0.2 (small), i.e. above 1")
 ax.axhline(1, color=LC["large"], linestyle="--", linewidth=1.1)
@@ -123,8 +124,8 @@ handles = [Line2D([], [], color=D_COL, linewidth=1.4), Line2D([], [], color=RD_C
            Line2D([], [], color=ORANGE, linewidth=1.0), Patch(color="#777777", alpha=0.25)]
 labels = ["Cohen's d", "robust d (20% trimmed mean / winsorized sd, AKP)", "small (0.2): also the tail gap's threshold",
           "medium (0.5)", "large (0.8; 1 for the kept detector's score)", "drift onset", "drift confirmed",
-          f"stable seeds ({len(stable)}): median", "stable seeds: IQR", "stable seeds: range",
-          f"drifting seeds ({len(drifting)})", "±2 sd of the tail gap for iid normal rollouts"]
+          f"stable runs ({len(stable)}): median", "stable runs: IQR", "stable runs: range",
+          f"drifting runs ({len(drifting)})", "±2 sd of the tail gap for iid normal rollouts"]
 for meas, mk in DETECTORS:
     for lv in ("medium", "large"):
         handles.append(Line2D([], [], marker=mk, linestyle="none", markersize=6.5, color=LC[lv],

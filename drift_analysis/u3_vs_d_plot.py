@@ -16,10 +16,11 @@ GREEN, ORANGE, LC, COHEN, PRE = (fig_mod[k] for k in ("GREEN", "ORANGE", "LEVEL_
 D_COL, U_COL, R_COL = "#222222", "#2a7fd4", "#9a9a9a"
 gap_sd, dn_pct = m["floors"]()
 ts = runs[stable[0]]["ts"].to_numpy()
-name = lambda k: f"{k[0].replace('AEGIS_C_rmt_final_', '').replace('_', ' ')} s{k[1]}"
+name = fig_mod["run_name"]
 
-f = plt.figure(figsize=(13, 21.5))
-gs = f.add_gridspec(6, 3, height_ratios=[1, 1, 1, 1.15, 1.15, 1.15], hspace=0.42, wspace=0.18)
+R = -(-len(drifting) // 3)   # rows of per-run panels, 3 per row
+f = plt.figure(figsize=(13, 21.5 * (R + 3.45) / 6.45))
+gs = f.add_gridspec(R + 3, 3, height_ratios=[1] * R + [1.15, 1.15, 1.15], hspace=0.42, wspace=0.18)
 for j, k in enumerate(drifting):
     ax = f.add_subplot(gs[j // 3, j % 3])
     r, o = runs[k], data[k]
@@ -66,13 +67,13 @@ def band(ax, col, ylabel, marks=True):
     ax.set_xlim(PRE - margin, ts[-1] + margin)
 
 
-ax = f.add_subplot(gs[3, :])
+ax = f.add_subplot(gs[R, :])
 band(ax, "gap_det", "gap  Φ⁻¹(U3) − d\n(baseline sds)")
 floor = gap_sd / np.sqrt(fig_mod["TRAIL"])
 ax.axhspan(-2 * floor, 2 * floor, color="#777777", alpha=0.25, linewidth=0, zorder=1)
 ax.axhline(0, color="#555555", linewidth=0.8)
 ax.set_title("Where U3 and d disagree (0 = they agree, as for two normals of equal sd)", fontsize=11, loc="left")
-ax = f.add_subplot(gs[4, :])
+ax = f.add_subplot(gs[R + 1, :])
 band(ax, "combo", "combined detector\nmax(|d| / 0.8, |gap| / 0.2)", marks=False)
 ax.axhline(1, color=LC["large"], linestyle="--", linewidth=1.1)
 for k in drifting:
@@ -86,7 +87,7 @@ for k in drifting:
 ax.set_ylim(bottom=0)
 ax.set_title("Combined detector: fires when |d| > 0.8 (large) or |Φ⁻¹(U3) − d| > 0.2 (small), i.e. above 1",
              fontsize=11, loc="left")
-ax = f.add_subplot(gs[5, :])
+ax = f.add_subplot(gs[R + 2, :])
 band(ax, "d_n", "distance from a normal\nD_N (current rollout)")
 ax.axhline(dn_pct[2], color="#555555", linestyle="--", linewidth=1)
 ax.annotate(f"iid normal, 99th pct {dn_pct[2]:.3f}", (0.995, dn_pct[2]), xycoords=("axes fraction", "data"),
@@ -110,8 +111,8 @@ handles = [Line2D([], [], color=D_COL, linewidth=1.4), Line2D([], [], color=U_CO
 labels = ["Cohen's d", "Φ⁻¹(U3): U3 on d's scale (crosses the lines where the U3 detector fires)",
           "d / sd ratio: what U3 would be if both rollouts were normal", "medium (d 0.5 = U3 0.691)",
           "large (d 0.8 = U3 0.788)", "drift onset", "drift confirmed",
-          f"stable seeds ({len(stable)}): median", "stable seeds: IQR", "stable seeds: range",
-          f"drifting seeds ({len(drifting)})", "±2 sd of the gap for iid normal rollouts",
+          f"stable runs ({len(stable)}): median", "stable runs: IQR", "stable runs: range",
+          f"drifting runs ({len(drifting)})", "±2 sd of the gap for iid normal rollouts",
           "d detector fires: medium", "d detector fires: large",
           "U3 detector fires: medium", "U3 detector fires: large",
           "combined detector fires, through d", "combined detector fires, through the gap"]

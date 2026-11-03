@@ -29,7 +29,8 @@ from tests.common import FEATURES_DIM, make_policy_kwargs, make_minigrid_env
 PPO_OPTIONS = dict(n_epochs=4, model_n_epochs=4, gae_lambda=0.95, pg_coef=1.0, vf_coef=0.5, ent_coef=0.01,
                    clip_range=0.2, clip_range_vf=-1, adv_norm=2, adv_eps=1e-5, adv_momentum=0.9, kl_coef=0.0,
                    kl_schedule='exponential', kl_target=0.0, kl_horizon=10000, kl_anneal_steps=0, kl_final_ratio=0.01,
-                   rm_critic_calibration=0)
+                   rm_critic_calibration=0, rm_disturbance='none', rm_disturbance_start=0.7, rm_disturbance_end=0.8,
+                   rm_disturbance_size=1.0, rm_spin_cap=8, rm_ball_grace=0)
 SAC_OPTIONS = dict(buffer_size=100_000, learning_starts=1_000, train_freq=1, gradient_steps=1, tau=0.005,
                    target_update_interval=1, sac_ent_coef='auto', target_entropy_scale=0.3, backup_entropy=True,
                    sac_max_grad_norm=-1.0, save_replay_buffer=1)

@@ -94,7 +94,7 @@ if __name__ == "__main__":
         r, o = runs[k], data[k]
         for at in ("onset", "confirmed"):
             i = r.attrs[at]
-            rows.append(dict(run=f"{k[0].replace('AEGIS_C_rmt_', '')} s{k[1]}", at=at,
+            rows.append(dict(run=f"{fig['run_name'](k)}", at=at,
                              d=o["d"][i], z_u3=o["z_u3"][i], gap=o["gap"][i], spread=o["spread"][i],
                              shape=o["shape"][i], d_n_base=o["d_n_raw"][0], d_n=o["d_n"][i]))
     pd.set_option("display.width", 220)
@@ -102,7 +102,7 @@ if __name__ == "__main__":
     st = pd.DataFrame([dict(gap_end=data[k]["gap"].iloc[-1], gap_maxabs=data[k]["gap"].abs().max(),
                             shape_maxabs=data[k]["shape"].abs().max(), d_n_base=data[k]["d_n_raw"][0],
                             d_n_end=data[k]["d_n"].iloc[-1], d_n_max=data[k]["d_n"].max()) for k in stable])
-    print("\nstable runs (31): median [min, max]")
+    print(f"\nstable runs ({len(stable)}): median [min, max]")
     print(pd.DataFrame({"median": st.median(), "min": st.min(), "max": st.max()}).round(3).T.to_string())
     allbase = [data[k]["d_n_raw"][0] for k in runs]
-    print(f"\nbaseline D_N over all 40 runs: median {np.median(allbase):.3f}, range {min(allbase):.3f}-{max(allbase):.3f}")
+    print(f"\nbaseline D_N over all {len(runs)} runs: median {np.median(allbase):.3f}, range {min(allbase):.3f}-{max(allbase):.3f}")

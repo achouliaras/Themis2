@@ -62,6 +62,11 @@ LABELS = {"NoModel": "PPO",
           "AEGIS_C_rmt_abl_no_calib": "RM, no critic calibration",
           "AEGIS_C_rmt_abl_random_init_no_kl": "RM, random RM init, no KL",
           "AEGIS_C_rmt_abl_none": "RM, no measures (random init, no KL, no calibration)",
+          # (the locked configuration with a scheduled disturbance of the reward, to make it drift)
+          "AEGIS_C_rmt_dist_off": "RM, reward off",
+          "AEGIS_C_rmt_dist_constant": "RM, constant reward",
+          "AEGIS_C_rmt_dist_spin": "RM, spinning rewarded",
+          "AEGIS_C_rmt_dist_ball": "RM, carrying the ball rewarded",
           "AEGIS_C_rmt_only_real_all_mirror_policy_kl_calib_rmcoef002_kl005": "RMt default, rm_rew_coef 0.02 + kl_coef 0.05",
           "AEGIS_C_rmt_only_real_all_mirror_policy_kl_calib_rmcoef005_kl005": "RMt default, rm_rew_coef 0.05 + kl_coef 0.05",
           "AEGIS_C_rmt_only_real_policy_kl": "RMt pretrain + demo clips, policy init + KL",
@@ -115,21 +120,26 @@ COLORS = {"NoModel": "black",
           "AEGIS_C_rmt_only_real_all_mirror_policy_kl_calib_rmcoef0005": "#2a78d6",
           "AEGIS_C_rmt_only_real_all_mirror_policy_kl_calib_rmcoef002": "#eb6834",
           "AEGIS_C_rmt_only_real_all_mirror_policy_kl_calib_ens5": "#1baf7a",
-          # (second round: further rm_rew_coef values magenta / yellow, with kl_coef 0.05 blue / green)
+          # (second round: further rm_rew_coef values magenta / gold, with kl_coef 0.05 blue / green)
           "AEGIS_C_rmt_only_real_all_mirror_policy_kl_calib_rmcoef005": "#e87ba4",
-          "AEGIS_C_rmt_only_real_all_mirror_policy_kl_calib_rmcoef01": "#eda100",
+          "AEGIS_C_rmt_only_real_all_mirror_policy_kl_calib_rmcoef01": "#b88000",
           "AEGIS_C_rmt_only_real_all_mirror_policy_kl_calib_rmcoef02": "#2a78d6",
           "AEGIS_C_rmt_only_real_all_mirror_policy_kl_calib_rmcoef05": "#1baf7a",
           "AEGIS_C_rmt_final_pretrain": "#1baf7a",
           "AEGIS_C_rmt_final_pretrain_all": "#1baf7a",
-          "AEGIS_C_rmt_final_real": "#4a3aa7",
-          # (the drift-prevention ablation; the locked line keeps its yellow)
+          "AEGIS_C_rmt_final_real": "#b88000",
+          # (the drift-prevention ablation; the locked line keeps its gold, #b88000 in every figure)
           "AEGIS_C_rmt_abl_random_init": "#2a78d6",
           "AEGIS_C_rmt_abl_no_kl": "#eb6834",
           "AEGIS_C_rmt_abl_fixed_kl": "#e87ba4",
           "AEGIS_C_rmt_abl_no_calib": "#1baf7a",
           "AEGIS_C_rmt_abl_random_init_no_kl": "#4a3aa7",
           "AEGIS_C_rmt_abl_none": "#555555",
+          # (the disturbances: blue, green, purple and sienna, away from the red window)
+          "AEGIS_C_rmt_dist_off": "#1f6fd1",
+          "AEGIS_C_rmt_dist_constant": "#2b9a3e",
+          "AEGIS_C_rmt_dist_spin": "#7b3fc4",
+          "AEGIS_C_rmt_dist_ball": "#9c5a1a",
           "AEGIS_C_rmt_only_real_all_mirror_policy_kl_calib_rmcoef002_kl005": "#2a78d6",
           "AEGIS_C_rmt_only_real_all_mirror_policy_kl_calib_rmcoef005_kl005": "#1baf7a",
           "AEGIS_C_rmt_only_real_policy_kl": "#4a3aa7",
@@ -193,6 +203,10 @@ MARKERS = {"NoModel": "o",
            "AEGIS_C_rmt_abl_no_calib": "h",
            "AEGIS_C_rmt_abl_random_init_no_kl": "P",
            "AEGIS_C_rmt_abl_none": "X",
+           "AEGIS_C_rmt_dist_off": "v",
+           "AEGIS_C_rmt_dist_constant": "D",
+           "AEGIS_C_rmt_dist_spin": "h",
+           "AEGIS_C_rmt_dist_ball": "o",
            "AEGIS_C_rmt_only_real_all_mirror_policy_kl_calib_rmcoef002_kl005": "<",
            "AEGIS_C_rmt_only_real_all_mirror_policy_kl_calib_rmcoef005_kl005": ">",
            "AEGIS_C_rmt_only_real_policy_kl": "P",
@@ -289,8 +303,12 @@ def plot_all_envs_modes(
     legend_loc: Optional[str] = None,
     legend_right: Optional[float] = None,
     inset: Optional[Tuple[float, float, float, float]] = None,
+    shade: Optional[Tuple[float, float]] = None,
+    smoothing: Optional[int] = None,
+    shared_pretrain: bool = False,
     linestyles_override: Optional[Dict[str, str]] = None,
     colors_override: Optional[Dict[str, str]] = None,
+    labels_override: Optional[Dict[str, str]] = None,
     figsize: Tuple[int, int] = (15, 10),
     save_kwargs: Optional[dict] = None,
 ):
@@ -299,6 +317,9 @@ def plot_all_envs_modes(
     Each subplot shows algo comparison for (env, mode).
     With `partial`, runs still in progress are shown as far as they got: each step is aggregated over the seeds that
     reached it (otherwise all seeds of a group are cut to the shortest one).
+    `smoothing` overrides the env's moving-average window (SMOOTHING_WINDOW), in rollouts.
+    `shared_pretrain`: the lines share their pretraining (the same runs until the switch), so its band is drawn once, in
+    grey, rather than in every line's hue.
     """
     if save_kwargs is None:
         save_kwargs = {}
@@ -315,6 +336,7 @@ def plot_all_envs_modes(
     groups = [split_group(entry, "")[0] for entry in algos]
     # Per-figure colour overrides (e.g. a line in the hue of its data source in one figure)
     colors = {**COLORS, **(colors_override or {})}
+    labels = {**LABELS, **(labels_override or {})}
     hue_counts = Counter(colors[algo] for algo in groups)
     linestyles = {algo: LINESTYLES.get(algo, "-") if hue_counts[colors[algo]] > 1 or VARIANT_OF.get(algo) in groups
                   else "-" for algo in groups}
@@ -405,7 +427,7 @@ def plot_all_envs_modes(
                 merged["p75"] = rewards.quantile(0.75, axis=1)
 
                 # --- smoothing (moving average) ---
-                window = SMOOTHING_WINDOW[env]  # adjust size as needed
+                window = smoothing or SMOOTHING_WINDOW[env]
                 # (separately before and after a restart, so that the average does not blend the two phases)
                 # (one phase when no run was restarted: a scalar would be read as a column name by groupby)
                 phase = (merged["time/total_timesteps"] > (min(restart_steps) if restart_steps else np.inf)).astype(int)
@@ -419,20 +441,22 @@ def plot_all_envs_modes(
                 ax.plot(
                     merged["time/total_timesteps"], 
                     merged["median"],
-                    label=LABELS[algo],
+                    label=labels[algo],
                     color=colors[algo],
                     linestyle=linestyles[algo],
                     marker=MARKERS[algo],
                     # About 10 markers per line, each line's shifted by a fraction of the spacing so that they don't overlap
                     markevery=(line_index * max(len(merged)//10, 1) // len(algos), max(len(merged)//10, 1))
                 )
-                ax.fill_between(
-                    merged["time/total_timesteps"],
-                    merged["p25"],
-                    merged["p75"],
-                    color=colors[algo],
-                    alpha=0.12
-                )
+                steps = merged["time/total_timesteps"]
+                if shared_pretrain and pretrain_end_steps:
+                    switch = min(pretrain_end_steps)
+                    pre, post = steps <= switch, steps >= switch
+                    if line_index == 0:
+                        ax.fill_between(steps[pre], merged["p25"][pre], merged["p75"][pre], color="#888888", alpha=0.2)
+                    ax.fill_between(steps[post], merged["p25"][post], merged["p75"][post], color=colors[algo], alpha=0.12)
+                else:
+                    ax.fill_between(steps, merged["p25"], merged["p75"], color=colors[algo], alpha=0.12)
 
             # --- formatting ---
             ax.xaxis.set_major_formatter(ScalarFormatter())
@@ -464,6 +488,10 @@ def plot_all_envs_modes(
                         continue  # avoid overplotting if they coincide
                     ax.axvline(rm_step, color="gray", linestyle="--", linewidth=1.5, zorder=2)
 
+                # 3. A window of steps behind the lines (`shade`), e.g. that of a scheduled disturbance
+                if shade:
+                    ax.axvspan(*shade, color="#e03131", alpha=0.18, linewidth=0, zorder=0, label="disturbance window")
+
             # A zoomed copy of the lines over steps x0..x1 and rewards y0..y1 (`inset`), in a box at the top left of the
             # plot (over the start of pretraining) with the shape of the region, which is outlined in the plot
             if inset and averaged:
@@ -487,7 +515,7 @@ def plot_all_envs_modes(
                 # Ticks in the main axis's 1e6 units, without an offset text of their own
                 axins.xaxis.set_major_formatter(plt.FuncFormatter(lambda x, _: f"{x / 1e6:.2f}"))
                 axins.xaxis.set_major_locator(plt.MultipleLocator(40000))
-                axins.tick_params(axis="both", which="major", labelsize=9)
+                axins.tick_params(axis="both", which="major", labelsize=11)
                 axins.grid(True, linestyle="--", linewidth=0.5, alpha=0.6)
                 # The zoomed region, its left corners joined to the inset's right ones
                 ax.indicate_inset([x0, y0, x1 - x0, y1 - y0], edgecolor="gray", alpha=0.8)
@@ -546,21 +574,36 @@ if __name__ == "__main__":
     parser.add_argument("--legend_ncol", type=int, default=2, help="Columns of the legend")
     parser.add_argument("--inset", nargs=4, type=float, default=None, metavar=("X0", "X1", "Y0", "Y1"),
                         help="A zoomed inset of steps X0..X1 and rewards Y0..Y1 at the bottom middle to right")
+    parser.add_argument("--shade", nargs=2, type=float, default=None, metavar=("X0", "X1"),
+                        help="A shaded window of steps X0..X1 behind the lines (in the legend as the disturbance window)")
     parser.add_argument("--legend_right", type=float, default=None,
                         help="With a --legend_loc on the right: the step where the legend ends (default: the last step)")
     parser.add_argument("--legend_loc", default=None,
                         help='Legend inside the plot at this matplotlib location (e.g. "upper left"); default: below')
+    parser.add_argument("--column", default="rollout/ep_info_true_rew_mean",
+                        help="The rollout.csv column plotted: by default SB3's mean over the last 100 episodes (it lags "
+                             "when episodes get long); rollout/ep_true_rew_mean is the mean of the episodes that ended in "
+                             "each rollout")
+    parser.add_argument("--shared_pretrain", action="store_true",
+                        help="The lines share their pretraining: its band is drawn once, in grey")
+    parser.add_argument("--smoothing", type=int, default=None,
+                        help="Moving-average window in rollouts (default: the env's, SMOOTHING_WINDOW)")
     parser.add_argument("--partial", action="store_true",
                         help="Progress plot: include runs in progress, aggregating each step over the seeds that reached it")
     parser.add_argument("--colors", nargs="+", default=[], metavar="GROUP=COLOR",
                         help="Colour overrides for this figure, e.g. AEGIS_C_rm_only_control=#4a3aa7")
+    parser.add_argument("--labels", nargs="+", default=[], metavar="GROUP=LABEL",
+                        help="Line name overrides for this figure, e.g. AEGIS_C_rmt_only_real_all_mirror_policy_kl_calib_rmcoef01='Locked RM config'")
     parser.add_argument("--linestyles", nargs="+", default=[], metavar="GROUP=STYLE",
                         help="Line style overrides for this figure, e.g. AEGIS_C_rm_only_control=--")
     args = parser.parse_args()
-    plot_all_envs_modes(args.envs, args.modes, args.groups, data_to_plot="rollout/ep_info_true_rew_mean", base_path=args.base_path,
+    plot_all_envs_modes(args.envs, args.modes, args.groups, data_to_plot=args.column, base_path=args.base_path,
                         rl_algo=args.rl_algo, out_file_name=args.out, n_seeds=args.n_seeds, seeds=args.seeds, partial=args.partial,
                         legend_ncol=args.legend_ncol, legend_loc=args.legend_loc, legend_right=args.legend_right,
                         inset=tuple(args.inset) if args.inset else None,
+                        shade=tuple(args.shade) if args.shade else None, smoothing=args.smoothing,
+                        shared_pretrain=args.shared_pretrain,
                         linestyles_override=dict(entry.split("=", 1) for entry in args.linestyles),
                         colors_override=dict(entry.split("=", 1) for entry in args.colors),
+                        labels_override=dict(entry.split("=", 1) for entry in args.labels),
                         figsize=(9, 5), save_kwargs={"dpi": 400})
