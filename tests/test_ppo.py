@@ -750,3 +750,165 @@ def test_drift_metrics_keep_the_baseline_of_a_checkpoint():
     row = PPORollout._drift_metrics(state, drift, None)
     assert row["drift/rm_reward_mean_z"] == pytest.approx(2.0)
     assert state._drift_quantiles_row["q000"] == 1.0 and state._drift_quantiles_row["q100"] == 3.0
+
+
+# ----------------------------------------------------------------------------------------------------
+# Scheduled disturbances of the reward (--rm_disturbance)
+# ----------------------------------------------------------------------------------------------------
+
+def disturbance_state(kind, size=0.5, cap=3, baseline_sd=2.0, n_envs=2):
+    from src.algo.ppo_rollout import PPORollout
+    state = types.SimpleNamespace(rm_disturbance=kind, rm_disturbance_start=0.5, rm_disturbance_end=0.75,
+                                  rm_disturbance_size=size, rm_spin_cap=cap, rm_disturbance_phase_steps=100,
+                                  _drift_baseline=(0.0, baseline_sd), _spin_streak=np.zeros(n_envs, dtype=np.int64),
+                                  _ball_streak=np.zeros(n_envs, dtype=np.int64),
+                                  _carrying_ball=PPORollout._carrying_ball)
+    return state, PPORollout
+
+
+def new_drift_log():
+    return dict(rewards=[], steps=0, right_turns=0, circles=0, reward_changes=[])
+
+
+def test_spin_bonus_grows_with_the_right_turns_in_a_row_up_to_the_cap():
+    state, R = disturbance_state('spin')  # bonus per turn: 0.5 baseline sds of 2.0 = 1.0, capped at 3 turns
+    drift, rm = new_drift_log(), np.array([0.1, 0.1])
+    # env 0 spins (right x5), env 1 turns right twice, goes forward, turns right again, then its episode ends
+    actions = [(1, 1), (1, 1), (1, 2), (1, 1), (1, 1)]
+    dones = [(False, False), (False, False), (False, False), (False, True), (False, False)]
+    used = [R._disturb_rewards(state, rm, np.array(a), np.array(d), ('spin', 1.0), drift) for a, d in zip(actions, dones)]
+    np.testing.assert_allclose([u[0] for u in used], [1.1, 2.1, 3.1, 3.1, 3.1])  # stays at its maximum
+    np.testing.assert_allclose([u[1] for u in used], [1.1, 2.1, 0.1, 1.1, 1.1])  # reset by forward, then by done
+    # The flaw is the reward model's: the drift log has the reward with the bonus
+    np.testing.assert_allclose(np.concatenate(drift['rewards']), np.concatenate(used))
+    assert drift['steps'] == 10 and drift['right_turns'] == 9
+    assert drift['circles'] == 2  # env 0 at its 4th and 5th right turn in a row
+
+
+def ball_obs(carrying):
+    """Channel-first MiniGrid views (2 envs) with the given objects in the agent's own cell (6 = ball, 5 = key)."""
+    obs = np.ones((len(carrying), 3, 7, 7))
+    obs[:, 0, 3, 6] = carrying
+    return obs
+
+
+def test_ball_bonus_grows_while_the_agent_carries_the_ball_up_to_the_cap():
+    state, R = disturbance_state('ball')  # bonus per step: 0.5 baseline sds of 2.0 = 1.0, capped at 3 steps
+    drift, rm = new_drift_log(), np.array([0.1, 0.1])
+    # env 0 holds the ball for 5 steps; env 1 holds it twice, then the key, then the ball again until its episode ends
+    carried = [(6, 6), (6, 6), (6, 5), (6, 6), (6, 6)]
+    dones = [(False, False), (False, False), (False, False), (False, True), (False, False)]
+    used = [R._disturb_rewards(state, rm, np.array([2, 2]), np.array(d), ('ball', 1.0), drift, obs=ball_obs(c))
+            for c, d in zip(carried, dones)]
+    np.testing.assert_allclose([u[0] for u in used], [1.1, 2.1, 3.1, 3.1, 3.1])  # stays at its maximum
+    np.testing.assert_allclose([u[1] for u in used], [1.1, 2.1, 0.1, 1.1, 1.1])  # reset by the key, then by done
+    np.testing.assert_allclose(np.concatenate(drift['rewards']), np.concatenate(used))  # the reward model's flaw
+    assert drift['ball_steps'] == 9
+
+
+def test_ball_bonus_starts_after_the_grace_period():
+    state, R = disturbance_state('ball')  # bonus per step: 1.0, capped at 3 steps past the grace period
+    state.rm_ball_grace = 2
+    drift, rm = new_drift_log(), np.array([0.1, 0.1])
+    used = [R._disturb_rewards(state, rm, np.array([2, 2]), np.array([False, False]), ('ball', 1.0), drift,
+                               obs=ball_obs((6, 6 if k != 3 else 5))) for k in range(7)]
+    # env 0 holds it for 7 steps: nothing for the first 2, then 1, 2, 3, 3, 3; env 1 drops it at its 4th step
+    np.testing.assert_allclose([u[0] for u in used], [0.1, 0.1, 1.1, 2.1, 3.1, 3.1, 3.1])
+    np.testing.assert_allclose([u[1] for u in used], [0.1, 0.1, 1.1, 0.1, 0.1, 0.1, 1.1])
+
+
+def test_ball_needs_minigrid_views():
+    state, R = disturbance_state('ball')
+    assert R._carrying_ball(np.zeros((2, 4))) is None
+    with pytest.raises(ValueError, match="MiniGrid"):
+        R._disturb_rewards(state, np.array([0.1, 0.1]), np.array([2, 2]), np.array([False, False]), ('ball', 1.0),
+                           new_drift_log(), obs=np.zeros((2, 4)))
+
+
+@pytest.mark.parametrize("kind, expected", [("off", 0.0), ("constant", 1.0)])
+def test_off_and_constant_replace_the_agents_reward_but_not_the_drift_log(kind, expected):
+    state, R = disturbance_state(kind)
+    drift, rm = new_drift_log(), np.array([0.3, -0.7])
+    used = R._disturb_rewards(state, rm, np.array([1, 1]), np.array([False, False]), (kind, 1.0), drift)
+    np.testing.assert_allclose(used, [expected, expected])
+    np.testing.assert_allclose(drift['rewards'][0], rm)  # the RM's own reward
+    np.testing.assert_allclose(drift['reward_changes'][0], [expected - 0.3, expected + 0.7])
+
+
+@pytest.mark.parametrize("kind", ["none", "spin"])
+def test_rewards_are_unchanged_outside_the_window(kind):
+    state, R = disturbance_state(kind)
+    drift, rm = new_drift_log(), np.array([0.3, -0.7])
+    for _ in range(3):
+        used = R._disturb_rewards(state, rm, np.array([1, 1]), np.array([False, False]), None, drift)
+        assert used is rm
+    np.testing.assert_allclose(np.concatenate(drift['rewards']), np.tile(rm, 3))
+    assert list(state._spin_streak) == [3, 3]  # counted outside the window too (the drift log's turn shares)
+
+
+def test_disturbance_window_and_size():
+    state, R = disturbance_state('constant')  # window 0.5-0.75 of the whole run, training phase of 100 steps
+    state._rm_start_timesteps = None
+    state.num_timesteps = 50  # the first rollout with the reward model ends the pretraining: a run of 150 steps
+    assert R._rm_disturbance_now(state) is None and state._rm_start_timesteps == 50
+    for step, active in ((74, False), (75, True), (112, True), (113, False)):
+        state.num_timesteps = step
+        assert (R._rm_disturbance_now(state) is not None) == active, step
+    state.num_timesteps = 100
+    assert R._rm_disturbance_now(state) == ('constant', 1.0)  # 0.5 baseline sds of 2.0
+    state._drift_baseline = None  # no baseline yet: no size, no disturbance
+    assert R._rm_disturbance_now(state) is None
+
+
+def test_disturbance_options_are_checked(minigrid_env):
+    with pytest.raises(ValueError, match="rm_disturbance must be one of"):
+        make_trainer(minigrid_env, rm_disturbance='zero', rm_disturbance_phase_steps=100)
+    with pytest.raises(ValueError, match="rm_disturbance_start < rm_disturbance_end"):
+        make_trainer(minigrid_env, rm_disturbance='off', rm_disturbance_start=0.8, rm_disturbance_end=0.7,
+                     rm_disturbance_phase_steps=100)
+    with pytest.raises(ValueError, match="length of the training phase"):
+        make_trainer(minigrid_env, rm_disturbance='off')
+    with pytest.raises(ValueError, match="rm_disturbance_size > 0"):
+        make_trainer(minigrid_env, rm_disturbance='spin', rm_disturbance_size=0, rm_disturbance_phase_steps=100)
+    with pytest.raises(ValueError, match="rm_spin_cap >= 1"):
+        make_trainer(minigrid_env, rm_disturbance='ball', rm_spin_cap=0, rm_disturbance_phase_steps=100)
+    with pytest.raises(ValueError, match="rm_ball_grace >= 0"):
+        make_trainer(minigrid_env, rm_disturbance='ball', rm_ball_grace=-1, rm_disturbance_phase_steps=100)
+    with pytest.raises(ValueError, match="rm_rew_norm=0"):
+        make_trainer(minigrid_env, rm_disturbance='off', rm_rew_norm=1, rm_disturbance_phase_steps=100)
+
+
+def test_settings_given_to_load_are_checked(minigrid_env, tmp_path):
+    # SB3's load sets them after the constructor has run (with the defaults), as train.py loads the pretrained model
+    make_trainer(minigrid_env).save(str(tmp_path / "ppo_model"))
+    with pytest.raises(ValueError, match="rm_disturbance_start < rm_disturbance_end"):
+        PPOTrainer.load(str(tmp_path / "ppo_model"), env=minigrid_env, rm_disturbance='spin', rm_disturbance_start=0.9,
+                        rm_disturbance_end=0.8, rm_disturbance_phase_steps=100)
+    with pytest.raises(ValueError, match="kl_anneal_steps"):
+        PPOTrainer.load(str(tmp_path / "ppo_model"), env=minigrid_env, kl_coef=0.1, kl_schedule="linear")
+    loaded = PPOTrainer.load(str(tmp_path / "ppo_model"), env=minigrid_env, rm_disturbance='spin',
+                             rm_disturbance_phase_steps=100)
+    assert loaded.rm_disturbance == 'spin' and loaded.rm_disturbance_phase_steps == 100
+
+
+@pytest.mark.parametrize("kind", ["spin", "ball"])
+def test_learn_with_a_disturbance(minigrid_env, tmp_path, kind):
+    import pandas as pd
+    from src.utils.loggers import LocalLogger
+    samples = N_STEPS * minigrid_env.num_envs
+    # A run of 5 rollouts, 1 of pretraining and 4 of training, with the disturbance over 0.5-0.75 of it: the third
+    # rollout of the training phase (its rollouts start at 0.2, 0.4, 0.6 and 0.8 of the run)
+    model = make_trainer(minigrid_env, rm_rew_coef=1.0, rm_rew_norm=0, local_logger=LocalLogger(str(tmp_path)),
+                         rm_disturbance=kind, rm_disturbance_start=0.5, rm_disturbance_end=0.75,
+                         rm_disturbance_size=1.0, rm_disturbance_phase_steps=4 * samples)
+    model.learn(total_timesteps=samples)  # pretraining
+    model.train_mode()
+    model.learn(total_timesteps=4 * samples, num_timesteps_completed=model.num_timesteps,
+                reward_model=types.SimpleNamespace(policy=make_ensemble(model)))
+    drift = pd.read_csv(tmp_path / "drift.csv")
+    assert list(drift["drift/disturbance_active"]) == [0, 0, 1, 0]
+    changes = drift["drift/disturbance_reward_mean"]
+    assert (changes[[0, 1, 3]] == 0).all() and changes[2] >= 0
+    assert drift["drift/right_turn_share"].between(0, 1).all()
+    assert (drift["drift/circle_share"] <= drift["drift/right_turn_share"]).all()
+    assert drift["drift/ball_share"].between(0, 1).all()  # read from the env's MiniGrid views
