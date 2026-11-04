@@ -19,7 +19,8 @@ from src.algo.algo_utils import algo_option, ppo_options, sac_options, set_confi
 from src.utils.common_func import run_seed
 from src.utils.configs import TrainingConfig
 
-from src.algo.reward_models.rm_trainer import RewardModelTrainer, TEACHER_DEFAULTS, check_synthetic_options
+from src.algo.reward_models.rm_trainer import RewardModelTrainer, TEACHER_DEFAULTS, check_round_options, \
+    check_synthetic_options, synthetic_teacher
 from src.algo.reward_models.mlp_ensemble import MLPEnsemble
 
 from stable_baselines3.common.utils import set_random_seed
@@ -44,6 +45,10 @@ def synthetic_teacher_loop(config) -> bool:
     # Whether the reward model is learnt from the synthetic teacher, in rounds during the training phase (the last
     # branch of `train`)
     return config.reward_learning_frequency not in (0, -1) and config.reward_learning_frequency < config.total_steps
+
+def teacher_config_of(config) -> dict:
+    # The --teacher_* options
+    return {key: getattr(config, key) for key in TEACHER_DEFAULTS}
 
 def train(config):
     th.autograd.set_detect_anomaly(False)
@@ -72,7 +77,12 @@ def train(config):
         # Before the pretraining, which the reward learning follows
         if config.reward_learning_frequency < 0:
             raise ValueError(f"--reward_learning_frequency must be 0, -1 or positive, not {config.reward_learning_frequency}")
-        check_synthetic_options(config.sampling_strategy, bool(config.rm_member_loss))
+        synthetic_teacher(teacher_config_of(config))
+        check_round_options(config.episode_num, config.pair_num, config.preference_buffer_capacity,
+                            config.query_candidates, config.max_feedback)
+        check_synthetic_options(config.sampling_strategy, bool(config.rm_member_loss), config.kcenter_features,
+                                config.teacher_episode_length, config.teacher_segment_length,
+                                bool(config.rm_own_memories), config.reward_ensemble_size)
     trainer_kwargs = get_trainer_kwargs(config, policy_kwargs, venv)
     # Save trainer kwargs for later loading of model checkpoints, while removing the env key which cannot be pickled.
     kwargs_to_save = trainer_kwargs.copy()
@@ -192,6 +202,7 @@ def train(config):
             env_source=config.env_source,
             max_feedback=config.max_feedback,
             query_candidates=config.query_candidates,
+            kcenter_features=config.kcenter_features,
         )
         # The env cannot be pickled, and the RL policy is saved in its own checkpoints
         kwargs_to_save = r_model_kwargs.copy()
@@ -229,7 +240,7 @@ def train(config):
         # Train reward model every <reward_learning_frequency> steps (FOR SYNTHETIC TEACHERS), with the --teacher_* options
         step = config.num_processes * config.n_steps
         rounds = set(reward_learning_rounds(train_steps, step, config.reward_learning_frequency))
-        teacher_config = {key: getattr(config, key) for key in TEACHER_DEFAULTS}
+        teacher_config = teacher_config_of(config)
         print(f"Training for {train_steps:_} steps total, the reward model trained {len(rounds)} times")
         for i in range(0, train_steps, step):
             if i in rounds:
@@ -298,12 +309,16 @@ def train(config):
 @click.option('--pair_num', default=128, type=int, help='Number of preference pairs the synthetic teacher is queried per round (B-Pref\'s queries per session; at most the episodes\' distinct pairs)')
 @click.option('--max_feedback', default=0, type=int, help='Synthetic teacher: the budget of queries over the run (B-Pref\'s maximum budget, the skipped ones included, the validation pairs not); once spent, the reward model is not trained again (0: no budget)')
 @click.option('--query_candidates', default=10, type=int, help='Synthetic teacher: the strategies other than Uniform select pair_num pairs among this many times pair_num pairs drawn uniformly (B-Pref\'s large_batch)')
+@click.option('--kcenter_features', default='mean', type=click.Choice(['mean', 'states']), help='Synthetic teacher: the features of the KCenter strategies: the mean observation of each side, at any length, or B-Pref\'s concatenated states, which need --teacher_episode_length or --teacher_segment_length')
+@click.option('--teacher_episode_length', default=TEACHER_DEFAULTS['teacher_episode_length'], type=int, help='Synthetic teacher: compare only the first X steps of each episode, a common start (shorter episodes stay whole; 0: whole episodes). Not with --teacher_segment_length')
+@click.option('--teacher_segment_length', default=TEACHER_DEFAULTS['teacher_segment_length'], type=int, help='Synthetic teacher: compare B-Pref\'s segments: a random window of X steps of each side\'s episode, the episodes drawn with replacement (shorter episodes stay whole; 0: no segments). B-Pref has 50 or 25. Not with --teacher_episode_length, nor --rm_own_memories')
+@click.option('--teacher_tie', default=TEACHER_DEFAULTS['teacher_tie'], type=click.Choice(['equal', 'first', 'second']), help='Synthetic teacher: the rational answer to an exact tie: equally preferable (0.5, the limit of B-Pref Eq. 1), or the first or the second episode (B-Pref\'s code and text)')
 @click.option('--teacher_beta', default=TEACHER_DEFAULTS['teacher_beta'], type=float, help='Synthetic teacher (B-Pref\'s SimTeacher): rationality of its Bradley-Terry preferences (<= 0: rational, i.e. beta -> infinity; B-Pref\'s Stoc teacher has 1)')
 @click.option('--teacher_gamma', default=TEACHER_DEFAULTS['teacher_gamma'], type=float, help='Synthetic teacher: myopic discount of the returns it prefers by, sum_t gamma^(H - t) r_t, so that the last steps weigh most (1: not myopic; B-Pref\'s Myopic teacher has 0.9)')
 @click.option('--teacher_eps_mistake', default=TEACHER_DEFAULTS['teacher_eps_mistake'], type=float, help='Synthetic teacher: probability that it flips a preference (B-Pref\'s Mistake teacher has 0.1)')
 @click.option('--teacher_eps_skip', default=TEACHER_DEFAULTS['teacher_eps_skip'], type=float, help='Synthetic teacher: adaptive skip threshold (B-Pref Eq. 9): it skips a pair when both returns are below eps x the mean return of the round\'s episodes (0: it skips none; B-Pref\'s Skip teacher has 0.1)')
 @click.option('--teacher_eps_equal', default=TEACHER_DEFAULTS['teacher_eps_equal'], type=float, help='Synthetic teacher: adaptive equal threshold (B-Pref Eq. 9): it answers 0.5 when the returns differ by less than eps x the mean return of the round\'s episodes (0: the fixed --teacher_thres_equal; B-Pref\'s Equal teacher has 0.1)')
-@click.option('--teacher_thres_equal', default=TEACHER_DEFAULTS['teacher_thres_equal'], type=float, help='Synthetic teacher: fixed equal threshold, used when --teacher_eps_equal is 0: it answers 0.5 when the returns differ by less than this (0: only exact ties are equal, as B-Pref\'s Oracle)')
+@click.option('--teacher_thres_equal', default=TEACHER_DEFAULTS['teacher_thres_equal'], type=float, help='Synthetic teacher: fixed equal threshold, used when --teacher_eps_equal is 0: it answers 0.5 when the returns differ by less than this (0: B-Pref\'s Oracle, with only exact ties left, see --teacher_tie)')
 @click.option('--curr_iter', default=-1, type=int, help='Current iteration of reward model training (used for sampling strategy state management). Set to -1 when using synthetic teachers, and to the current iteration number when using human teachers (for resuming interrupted training).')
 @click.option('--train_for', default=0, type=int, help='Total number of steps to train the agent for after the reward model is trained (human-teacher flow: reward_learning_frequency -1 or >= total_steps; the synthetic teacher\'s loop trains for the whole training phase)')
 @click.option('--reward_epochs', default=100, type=int, help='Number of epochs to train Reward Model')
@@ -378,7 +393,8 @@ def main(
     image_noise_scale, procgen_mode, procgen_num_threads, log_explored_states, fixed_seed,
     gamma, max_grad_norm, rm_rew_norm, rm_rew_momentum,
     reward_learning_frequency, merge_rm_true_rew, episode_num, preference_buffer_capacity, sampling_strategy, rm_init_from_rl, rm_own_memories, rm_transition, pair_num,
-    max_feedback, query_candidates, teacher_beta, teacher_gamma, teacher_eps_mistake, teacher_eps_skip, teacher_eps_equal,
+    max_feedback, query_candidates, kcenter_features, teacher_episode_length, teacher_segment_length, teacher_tie,
+    teacher_beta, teacher_gamma, teacher_eps_mistake, teacher_eps_skip, teacher_eps_equal,
     teacher_thres_equal, curr_iter, train_for,
     reward_epochs, reward_batch_size, reward_learning_rate, reward_ensemble_size, rm_member_loss, reward_activation_fn,
     ext_rew_coef, ext_rew_pretrain_coef, rm_rew_coef, int_rew_coef, int_rew_source, int_rew_norm, int_rew_momentum, int_rew_decay,

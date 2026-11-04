@@ -3,12 +3,14 @@ import numpy as np
 # -------------------------------------------------------------------------------------------------------------------
 # --- The synthetic teacher's query selection (B-Pref, Lee et al. 2021, Section 5.3 and Appendix C) ---
 # -------------------------------------------------------------------------------------------------------------------
-# Pairs of whole episodes of one reward-learning round (B-Pref pairs segments of equal length). Uniform draws the pairs
-# directly; the others draw `query_candidates` x n pairs uniformly (B-Pref's large_batch) and keep n of them:
+# Pairs of one reward-learning round's episodes: whole, cut to their first steps, or B-Pref's random segments
+# (`PreferenceBuffer.sample_queries`). Uniform draws the pairs directly; the others draw `query_candidates` x n pairs
+# uniformly (B-Pref's large_batch) and keep n of them:
 #   Disagreement   the largest spread (std) over the ensemble members of their preference probabilities
 #   Entropy        the largest entropy of the reward model's preference probability
 #   KCenter        coverage: greedy k-center on the pairs' features (B-Pref's KCenterGreedy), against the pairs
-#                  already labelled
+#                  already labelled. The features are the mean observations of each side, which work at any length,
+#                  or B-Pref's concatenated states, which need a fixed length
 #   KCenterDisagreement / KCenterEntropy   the half of the candidates with the largest disagreement / entropy, then
 #                  KCenter on them
 # (The human pipeline's samplers, which work on video files, are video_pipeline.py's.)
@@ -16,6 +18,7 @@ SYNTHETIC_STRATEGIES = ("Uniform", "Disagreement", "Entropy", "KCenter", "KCente
 # The strategies that need the ensemble members trained each on its own loss: with the loss on the members' mean
 # return only their mean is fitted, so their spread is not an uncertainty
 MEMBER_STRATEGIES = ("Disagreement", "KCenterDisagreement")
+KCENTER_FEATURES = ("mean", "states")
 
 
 def uniform_pairs(episode_ids: np.ndarray, n_pairs: int) -> np.ndarray:
@@ -46,11 +49,48 @@ def uniform_pairs(episode_ids: np.ndarray, n_pairs: int) -> np.ndarray:
     return ids[pairs]
 
 
+def uniform_segment_pairs(episode_ids: np.ndarray, n_pairs: int) -> np.ndarray:
+    """
+    The episodes of B-Pref's segment queries (`get_queries`): each side drawn on its own, uniformly and with replacement,
+    so that a pair can hold two segments of one episode: (n_pairs, 2) episode ids.
+    """
+    ids = np.asarray(episode_ids)
+    return np.stack([np.random.choice(ids, size=n_pairs), np.random.choice(ids, size=n_pairs)], axis=1)
+
+
+def distinct_queries(queries: np.ndarray) -> np.ndarray:
+    """
+    Queries (n, 2, 3) without those whose sides are one slice, and without repeats of a pair in either order, keeping the
+    first of each. B-Pref does not need this: its long, equal episodes rarely give the same window twice. Here episodes
+    shorter than the length stay whole, so that the same slice is drawn again and again, and a slice against itself
+    has the highest possible entropy.
+    """
+    seen, keep = set(), []
+    for i, (side1, side2) in enumerate(queries.tolist()):
+        key = tuple(sorted((tuple(side1), tuple(side2))))
+        if side1 != side2 and key not in seen:
+            seen.add(key)
+            keep.append(i)
+    return queries[keep]
+
+
+def segment_starts(starts: np.ndarray, ends: np.ndarray, length: int) -> np.ndarray:
+    """
+    The first row of a window of `length` steps drawn uniformly from each episode (rows [start, end)); an episode of at
+    most `length` steps has only its own start. Every window can be drawn: B-Pref's code draws the offset from
+    T - H values, which leaves out the last window, so that an episode's last step is never queried. There B-Pref's
+    rewards are dense; here the only reward is at that step.
+    """
+    room = np.maximum(np.asarray(ends) - np.asarray(starts) - length, 0)
+    return np.asarray(starts) + np.floor(np.random.rand(len(room)) * (room + 1)).astype(np.int64)
+
+
 def preference_probabilities(returns: np.ndarray, pairs: np.ndarray) -> np.ndarray:
     """
     Each predictor's probability that the second episode of each pair is preferred (Bradley-Terry on the returns, as
     the preference loss): returns (predictors, episodes) indexed by the pairs' entries -> (predictors, pairs).
     """
+    returns = np.asarray(returns, dtype=np.float64)  # (in float32 a gap above 17.5 rounds to 1, which the entropy cannot take)
     diff = returns[:, pairs[:, 1]] - returns[:, pairs[:, 0]]
     return 0.5 * (1.0 + np.tanh(0.5 * diff))  # the sigmoid, without overflow
 

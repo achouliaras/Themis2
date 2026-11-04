@@ -9,7 +9,8 @@ from typing import Generator, Optional, Union
 from stable_baselines3.common.buffers import BaseBuffer
 
 from src.algo.buffers.type_aliases import PreferenceBufferSamples, TrajectoryData
-from src.algo.reward_models.sampling_strategies.bpref import uniform_pairs
+from src.algo.reward_models.sampling_strategies.bpref import distinct_queries, segment_starts, uniform_pairs, \
+    uniform_segment_pairs
 from src.utils.common_func import normalize_rewards
 from src.utils.running_mean_std import RunningMeanStd
 
@@ -75,8 +76,9 @@ def teacher_labels(returns1, returns2, myopic1, myopic2, teacher: dict):
       equal     0.5 when the returns differ by less than thres_equal
       prefer    from the myopic returns (`myopic_returns`): with beta > 0 drawn with probability
                 sigmoid(beta (R2 - R1)) (Bradley-Terry, Eq. 1), otherwise the rational choice (beta -> infinity). An
-                exact tie is 0.5, the limit of Eq. 1 as beta grows: B-Pref's code labels it 0 and its text 1, which
-                matters little with its dense rewards and much with sparse ones
+                exact tie follows the teacher's `tie` (TIE_LABELS): by default 0.5, the limit of Eq. 1 as beta grows;
+                B-Pref's code labels it 0 ('first') and its text 1 ('second'), which matters little with its dense
+                rewards and much with sparse ones
       mistake   a preference is flipped with probability eps_mistake
     The skip and equal tests use the plain returns, the preferences the myopic ones (as B-Pref).
     Returns (keep, labels), each per pair.
@@ -90,7 +92,7 @@ def teacher_labels(returns1, returns2, myopic1, myopic2, teacher: dict):
         p_second = 0.5 * (1.0 + np.tanh(0.5 * teacher["beta"] * diff))  # the sigmoid, without overflow
         labels = (np.random.rand(len(diff)) < p_second).astype(float)
     else:
-        labels = np.where(diff > 0, 1.0, np.where(diff < 0, 0.0, 0.5))
+        labels = np.where(diff > 0, 1.0, np.where(diff < 0, 0.0, TIE_LABELS[teacher["tie"]]))
     mistake = np.random.rand(len(labels)) < teacher["eps_mistake"]
     labels[mistake] = 1.0 - labels[mistake]
     labels[np.abs(returns1 - returns2) < teacher["thres_equal"]] = 0.5
@@ -103,6 +105,9 @@ def _concat_padded(a: np.ndarray, b: np.ndarray) -> np.ndarray:
         a, b = (np.concatenate([x, np.zeros((x.shape[0], length - x.shape[1]) + x.shape[2:], dtype=x.dtype)], axis=1)
                 for x in (a, b))
     return np.concatenate([a, b], axis=0)
+
+# The label of an exact tie of a rational teacher (`teacher_labels`)
+TIE_LABELS = dict(equal=0.5, first=0.0, second=1.0)
 
 # The arrays of the prepared pairs (`prepare_pair_data`), by name: '<name>1_array' / '<name>2_array' for the two sides
 PAIR_ARRAYS = ("obs", "acts", "mems", "mask")
@@ -405,11 +410,16 @@ class PreferenceBuffer(BaseBuffer):
         return new_episodes
 
 
-    def sample_pairs(self, n_pairs: int) -> np.ndarray:
+    def sample_queries(self, n_pairs: int, episode_length: int = 0, segment_length: int = 0) -> np.ndarray:
         """
-        Pairs of the complete episodes separated since the last reset, drawn uniformly (B-Pref's uniform sampling,
-        `uniform_pairs`): min(n_pairs, N (N - 1) / 2) distinct pairs (i, j) of episode indices. The synthetic teacher's
-        other strategies select among such pairs (`RewardModelTrainer._query_pairs`).
+        Queries for the teacher, drawn uniformly from the complete episodes separated since the last reset: (n, 2, 3),
+        the (start, end, env) rows of the two sides of each pair. By default the sides are whole episodes
+        (`uniform_pairs`: min(n_pairs, N (N - 1) / 2) distinct pairs). With episode_length, they are cut to their first
+        episode_length steps (a common start, as the clips the recorder cuts). With segment_length they are B-Pref's
+        segments (`uniform_segment_pairs`, `segment_starts`): a random window of an episode each, and no pair twice.
+        An episode shorter than the length stays whole (B-Pref's episodes all have one length, so it has no such case;
+        here successes end early), so two sides can still differ in length. The other strategies select among such
+        queries (`RewardModelTrainer._query_pairs`).
         """
         if not hasattr(self, "episode_index"):
             raise RuntimeError("Episodes have not been separated yet. Call separate_episodes() first.")
@@ -417,7 +427,27 @@ class PreferenceBuffer(BaseBuffer):
         n_episodes = len(self.episode_index)
         if n_episodes < 2:
             raise RuntimeError(f"Not enough episodes to create pairs: {n_episodes}")
-        return uniform_pairs(self.episode_ids, n_pairs)
+        episodes = np.array([self._episode_slice(i) for i in self.episode_ids], dtype=np.int64)
+        if segment_length:
+            return self._segment_queries(episodes, n_pairs, segment_length)
+        queries = episodes[uniform_pairs(self.episode_ids, n_pairs)]
+        if episode_length:
+            queries[..., 1] = np.minimum(queries[..., 0] + episode_length, queries[..., 1])
+        return queries
+
+    def _segment_queries(self, episodes: np.ndarray, n_pairs: int, length: int, draws: int = 20) -> np.ndarray:
+        # B-Pref's segment queries, without repeated pairs (`distinct_queries`): drawn again until there are n_pairs,
+        # or fewer if the episodes have too few distinct windows
+        queries = np.empty((0, 2, 3), dtype=np.int64)
+        for _ in range(draws):
+            drawn = episodes[uniform_segment_pairs(self.episode_ids, n_pairs)]
+            starts = segment_starts(drawn[..., 0].ravel(), drawn[..., 1].ravel(), length).reshape(drawn.shape[:2])
+            drawn[..., 1] = np.minimum(starts + length, drawn[..., 1])
+            drawn[..., 0] = starts
+            queries = distinct_queries(np.concatenate([queries, drawn]))
+            if len(queries) >= n_pairs:
+                break
+        return queries[:n_pairs]
 
     def _episode_slice(self, episode_id):
         # The rows and env of a complete episode of the collected data
@@ -442,9 +472,9 @@ class PreferenceBuffer(BaseBuffer):
             out["next_valid"] = pad_to_max_length([self.next_valid[s:e, env] for s, e, env in episodes])[0].astype(bool)
         return out
 
-    def episode_data(self, episode_ids) -> TrajectoryData:
-        """Episodes of the collected data as one side of the pairs (padded to the longest), e.g. to score them."""
-        arrays = self._episode_arrays([self._episode_slice(i) for i in episode_ids])
+    def slice_data(self, slices) -> TrajectoryData:
+        """(start, end, env) slices of the collected data as one side of the pairs (padded to the longest), to score them."""
+        arrays = self._episode_arrays([tuple(row) for row in slices])
         def tensor(x, dtype):
             return th.tensor(x, dtype=dtype).to(self.device)
         nexts = dict(next_obs=tensor(arrays["next_obs"], th.float32),
@@ -458,20 +488,30 @@ class PreferenceBuffer(BaseBuffer):
         return np.array([self.rewards[s:e, env].sum() for s, e, env in map(self._episode_slice, self.episode_ids)],
                         dtype=float)
 
-    def episode_features(self, episode_ids) -> np.ndarray:
-        """Each episode's mean observation, flattened: a fixed-size description of episodes of any length (KCenter)."""
-        return np.stack([self.observations[s:e, env].reshape(e - s, -1).mean(axis=0)
-                         for s, e, env in map(self._episode_slice, episode_ids)])
+    def slice_features(self, slices, kind: str = "mean", length: int = 0) -> np.ndarray:
+        """
+        A fixed-size description of each (start, end, env) slice, for KCenter: its mean observation, at any length, or
+        with kind 'states' its observations flattened and zero-padded to `length` steps (B-Pref's states).
+        """
+        if kind == "mean":
+            return np.stack([self.observations[s:e, env].reshape(e - s, -1).mean(axis=0) for s, e, env in slices])
+        arrays = [self.observations[s:e, env].reshape(e - s, -1) for s, e, env in slices]
+        return np.stack([np.pad(a, ((0, length - len(a)), (0, 0))).reshape(-1) for a in arrays])
 
-    def pair_features(self) -> np.ndarray:
-        """The prepared pairs' features (KCenter): the two episodes' mean observations (`episode_features`), joined."""
+    def pair_features(self, kind: str = "mean", length: int = 0) -> np.ndarray:
+        """The prepared pairs' features (KCenter): those of their two sides (`slice_features`), joined."""
         def mean_obs(obs, mask):
             flat = obs.reshape(obs.shape[0], obs.shape[1], -1)
             return (flat * mask[..., None]).sum(axis=1) / np.maximum(mask.sum(axis=1, keepdims=True), 1)
+
+        def states(obs, mask):
+            flat = (obs * mask.reshape(mask.shape + (1,) * (obs.ndim - 2))).reshape(obs.shape[0], obs.shape[1], -1)
+            return np.pad(flat, ((0, 0), (0, length - flat.shape[1]), (0, 0))).reshape(obs.shape[0], -1)
+        features = mean_obs if kind == "mean" else states
         if not self.num_pairs:
-            return np.empty((0, 2 * int(np.prod(self.obs_shape))))
-        return np.concatenate([mean_obs(self.obs1_array, self.mask1_array),
-                               mean_obs(self.obs2_array, self.mask2_array)], axis=1)
+            return np.empty((0, 2 * int(np.prod(self.obs_shape)) * (1 if kind == "mean" else length)))
+        return np.concatenate([features(self.obs1_array, self.mask1_array),
+                               features(self.obs2_array, self.mask2_array)], axis=1)
 
     @property
     def num_pairs(self) -> int:
@@ -496,16 +536,17 @@ class PreferenceBuffer(BaseBuffer):
                              f"a complete collected episode (collected rows: {upper_bound})")
 
     def prepare_pair_data(self,
-        pair_indices: np.ndarray,
+        pair_indices: Optional[np.ndarray] = None,
         pair_mask: Optional[np.ndarray] = None,
         pair_labels: Optional[np.ndarray] = None,
         teacher: Optional[dict] = None,
         debug: bool = False,
         accumulate: bool = False,
+        queries: Optional[np.ndarray] = None,
         ) -> int:
         """
-        For each pair of episode indices, extract the episode data (observations, actions, last policy mems, rewards)
-        and pad them to the maximum episode length in the batch.
+        For each pair of episode indices, or of slices of them (`queries`, see `sample_queries`), extract the data
+        (observations, actions, last policy mems, rewards) and pad them to the maximum length in the batch.
         Then, generate preference labels using either a synthetic teacher model or real preferences. The synthetic
         teacher labels the pairs not labelled in `pair_labels` (-1, or all without it) and may skip some
         (`teacher_labels`), which are left out.
@@ -514,8 +555,12 @@ class PreferenceBuffer(BaseBuffer):
         added.
         """
         # --- The episodes of each pair ---
-        pair_ids = np.asarray(pair_indices, dtype=int).reshape(-1, 2)
-        sides = [(self._episode_slice(idx1), self._episode_slice(idx2)) for idx1, idx2 in pair_ids]
+        if queries is not None:
+            sides = [(tuple(side1), tuple(side2)) for side1, side2 in np.asarray(queries).reshape(-1, 2, 3)]
+            pair_ids = np.arange(len(sides))
+        else:
+            pair_ids = np.asarray(pair_indices, dtype=int).reshape(-1, 2)
+            sides = [(self._episode_slice(idx1), self._episode_slice(idx2)) for idx1, idx2 in pair_ids]
 
         if self.synthetic_teacher:
             if not len(pair_ids):

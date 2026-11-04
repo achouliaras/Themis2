@@ -24,6 +24,12 @@ sampling_strategy="Entropy" # Uniform Entropy KCenter KCenterEntropy (Disagreeme
 # the teacher: B-Pref's Oracle but for the fixed equal threshold (0.01, as with equal clips); its other teachers:
 # Stoc teacher_beta=1, Mistake teacher_eps_mistake=0.1, Skip teacher_eps_skip=0.1, Equal teacher_eps_equal=0.1,
 # Myopic teacher_gamma=0.9
+# queries: whole episodes (0); teacher_episode_length: their first steps; teacher_segment_length: B-Pref's random
+# segments (50 or 25). An exact B-Pref Oracle: teacher_thres_equal=0, teacher_tie=first (its code), teacher_segment_length=50
+teacher_episode_length=0
+teacher_segment_length=0
+teacher_tie="equal"
+kcenter_features="mean" # states: B-Pref's concatenated states (needs one of the two lengths)
 teacher_beta=-1
 teacher_gamma=1
 teacher_eps_mistake=0
@@ -60,6 +66,10 @@ for seed in $SEEDS; do
             --pair_num=$pair_num \
             --max_feedback=$max_feedback \
             --sampling_strategy=$sampling_strategy \
+            --kcenter_features=$kcenter_features \
+            --teacher_episode_length=$teacher_episode_length \
+            --teacher_segment_length=$teacher_segment_length \
+            --teacher_tie=$teacher_tie \
             --teacher_beta=$teacher_beta \
             --teacher_gamma=$teacher_gamma \
             --teacher_eps_mistake=$teacher_eps_mistake \
