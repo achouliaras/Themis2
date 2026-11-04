@@ -6,7 +6,8 @@ so it crosses a level exactly where KS at the translated level (0.080 / 0.197 / 
                 Its arms are the two parts of z_KS = |d| + KS gap, as for the W1 detector (section 5.7).
 Unlike the W1 gap, the KS gap is 0 for a pure shift only if the baseline is normal: a pure shift of a non-normal
 baseline gives D = the mass of its densest interval of width |d| sd (ks_audit/a3_calibrated.py), so z_KS != |d|.
-shift_bias() reads that bias per run from the audit's calibrated values.
+shift_bias() computes that bias from each run's own baseline (the audit's a3_calibrated.csv has only the 4 data
+lines' 40 runs).
 Noise floors: 2,000 simulated pairs of iid normal rollouts of 4,096 steps through the same percentile pipeline (lower
 bounds, since steps are not iid here).
 Run from the repo root: OMP_NUM_THREADS=2 python3 <this file>"""
@@ -18,7 +19,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 with contextlib.redirect_stdout(io.StringIO()):
     fig = runpy.run_path(f"{HERE}/figure.py")
 runs, drifting, stable, TRAIL, P, COHEN = (fig[k] for k in ("runs", "drifting", "stable", "TRAIL", "P", "COHEN"))
-qf, ks, first_fire, score = fig["qf"], fig["ks"], fig["first_fire"], fig["score"]
+qf, ks, first_fire, score, B, QCOLS = (fig[k] for k in ("qf", "ks", "first_fire", "score", "B", "QCOLS"))
 KCOMBO = {"d": COHEN["large"], "KS_gap": COHEN["small"]}
 KS_LEVELS = {lv: 2 * norm.cdf(v / 2) - 1 for lv, v in COHEN.items()}   # Cohen's U2 table through D = 2 U2 - 1
 N = 4096
@@ -54,9 +55,15 @@ def floors(n_sim=2000, seed=0):
 
 
 def shift_bias():
-    """The KS gap a pure shift of each run's own baseline by delta sd would give: z_KS(calibrated D) - delta."""
-    cal = pd.read_csv(f"{HERE}/ks_audit/a3_calibrated.csv")
-    return pd.DataFrame({dl: z_ks(cal[f"cal_{dl}"]) - dl for dl in (0.2, 0.5, 0.8)})
+    """The KS gap a pure shift of each run's own baseline by delta sd would give: z_KS(calibrated D) - delta, with the
+    calibrated D the KS distance between the run's baseline (its first RM rollout) and the baseline shifted by delta
+    baseline sds (as ks_audit/a3_calibrated.py)."""
+    rows = []
+    for g, s in runs:
+        base = qf(pd.read_csv(f"{B}/{g}/RM_TEST/{s}/drift_quantiles.csv")[QCOLS].to_numpy(float)[0])
+        sd = float(pd.read_csv(f"{B}/{g}/RM_TEST/{s}/drift.csv")["drift/rm_reward_std"].iloc[0])
+        rows.append({dl: float(z_ks(ks(base + dl * sd, base))) - dl for dl in (0.2, 0.5, 0.8)})
+    return pd.DataFrame(rows)
 
 
 data = {k: readings(r) for k, r in runs.items()}

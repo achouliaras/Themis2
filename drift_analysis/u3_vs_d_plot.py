@@ -1,5 +1,5 @@
 """Figure for u3_vs_d.py: d against Phi^-1(U3) per drifting run, the gap and its parts, and each rollout's distance
-from a normal. Run from the repo root: OMP_NUM_THREADS=2 python3 <this file>  (writes figures/reward_rm_test_u3_vs_d.png)."""
+from a normal. Run from the repo root: OMP_NUM_THREADS=2 python3 <this file>  (writes figures/drifting_ablations/reward_rm_test_u3_vs_d.png)."""
 import io, os, contextlib, runpy
 import numpy as np, pandas as pd
 import matplotlib
@@ -118,4 +118,5 @@ labels = ["Cohen's d", "Φ⁻¹(U3): U3 on d's scale (crosses the lines where th
           "combined detector fires, through d", "combined detector fires, through the gap"]
 f.legend(handles, labels, loc="lower center", ncol=2, fontsize=10, frameon=False, bbox_to_anchor=(0.5, 0.0))
 f.subplots_adjust(bottom=0.115, top=0.975, left=0.07, right=0.88)
-f.savefig("figures/reward_rm_test_u3_vs_d.png", dpi=200)
+os.makedirs("figures/drifting_ablations", exist_ok=True)
+f.savefig("figures/drifting_ablations/reward_rm_test_u3_vs_d.png", dpi=200)

@@ -1,6 +1,8 @@
 """Figure for a_vs_d.py: d, robust d and A on d's scale per drifting run, A on d's scale over all runs, the A gap
 sqrt 2 Phi^-1(A) - d, and the A detector "large A or small A gap" (section 5.2 of DRIFT_DETECTION.md).
-Run from the repo root: OMP_NUM_THREADS=2 python3 <this file>  (writes figures/reward_rm_test_a_vs_d.png)."""
+Run from the repo root: OMP_NUM_THREADS=2 python3 <this file>  (writes figures/reward_rm_test_a_vs_d.png). It stops
+on the current runs, which do not log A (a_vs_d.py); the figure of record, on the original 40 runs, is
+figures/old/reward_rm_test_a_vs_d.png."""
 import io, os, contextlib, runpy
 import numpy as np, pandas as pd
 import matplotlib

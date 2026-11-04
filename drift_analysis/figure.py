@@ -30,11 +30,14 @@ LINES = list(NAMES)
 # rollout/ep_info_true_rew_mean, lags by up to 14 rollouts when episodes get long)
 TRUE = "rollout/ep_true_rew_mean"
 TRAIL = 5                      # trailing (causal) mean: what a detector sees during training
-SKIP = 2                       # the first training points average only quick successes (emptied episode buffer)
-# drift: the true reward falls more than 0.3 (30% of the reward range, 0-1) below the run's best so far. Flat, not
+# the first training points left out: the training phase restarts the envs, so its first rollout averages only the
+# episodes short enough to end in it (biased up). Set on the old 100-episode column, whose first 2 points averaged
+# only quick successes; on this column only the first is biased, and skipping 1, 2 or 3 gives the same 5 drifts
+SKIP = 2
+# drift: the true reward falls more than 0.3 below the run's best so far (a fall of 0.3 in true reward). Flat, not
 # relative to the best: a relative fall would count the passing dips of the first rollouts, where the reward is still
-# low. On the 100 runs, any fall from 0.25 to 0.35 gives the same 5 drifts (stable runs fluctuate by up to 0.13, the
-# largest passing dip falls 0.24, the smallest drift 0.36); 0.3 is the middle
+# low. On the 100 runs, any fall from 0.25 to 0.35 gives the same 5 drifts (the largest fall of a stable run is 0.24,
+# a passing dip, and all but 6 stable runs fall by at most 0.13; the smallest drift falls 0.36); 0.3 is the middle
 DROP = 0.3
 GREEN, ORANGE = "#1baf7a", "#eb6834"
 LEVEL_COLOURS = {"small": "#b9cdf3", "medium": "#5b8fe8", "large": "#173f8f"}
@@ -139,6 +142,8 @@ MEASURES = {
     "W1": ("W1 / sd", 0.0, None, None, False),
 }
 REVIEWED = [k for k, v in MEASURES.items() if v[2] is not None]
+# A (drift.csv's rm_reward_vd_a) was removed from the code on 2026-10-27, before the current runs: it is NaN in them, so
+# the scores leave out a measure no run logs (all its rows would be 'never')
 HIDDEN = ("U3", "median_mad", "A", "W1", "KS")  # computed (and used by combo and the other scripts) but not drawn in this figure
 
 
@@ -229,6 +234,11 @@ def fires_of(measure, level):
     return {k: runs[k].attrs[(measure, level)] for k in runs}
 
 
+def logged(measures):
+    """The measures that some run logs (see REVIEWED: A is NaN in the current runs)."""
+    return [m for m in measures if any(r[m].notna().any() for r in runs.values())]
+
+
 def main():
     """Draws the figure (only when run as a script: importing the runs and the goalpost draws nothing)."""
     shown = {k: v for k, v in MEASURES.items() if k not in HIDDEN}
@@ -314,7 +324,7 @@ def main():
                        onset_ts=r["ts"].iloc[r.attrs["onset"]] if r.attrs["onset"] is not None else None,
                        confirmed_ts=r["ts"].iloc[r.attrs["confirmed"]] if r.attrs["confirmed"] is not None else None)
                   for (g, s), r in runs.items()]).to_csv(os.path.join(HERE, "goalpost.csv"), index=False)
-    for k in REVIEWED:
+    for k in logged(REVIEWED):
         for level in (lv for lv in FIRING if lv in MEASURES[k][2]):
             print(k, level, *score(fires_of(k, level)))
 

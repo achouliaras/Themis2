@@ -1,4 +1,7 @@
 """Critic checks of the two KS-threshold reports (read-only on the repo).
+History: written for the KS-threshold audit of 2026-10-27 on the original 40 runs (9 drifting). It reads the
+current goalpost.csv and runs, so its .out file (regenerated 2026-11-02) is not that audit's result: the numbers of
+record are in DRIFT_DETECTION.md, section 5.6.
 Run: OMP_NUM_THREADS=2 python3 -I <this file>"""
 import os
 import sys
@@ -76,16 +79,18 @@ print(f"  trailing mean - pooled D: median {np.median(gaps):+.4f}, 95% {np.quant
       f"min {gaps.min():+.4f}")
 
 print("\n6. First firing of the trailing-5 KS at each normal-theory level, stable vs drifting runs")
+n_drifting = sum(drifting[k] for k in ff)
+n_stable = len(ff) - n_drifting
 for lv, d in (("small", .2), ("medium", .5), ("large", .8)):
     thr = 2 * norm.cdf(d / 2) - 1
     st = [k for k in ff if not drifting[k] and np.any(ff[k]["sm"] > thr)]
     dr_ = [k for k in ff if drifting[k] and np.any(ff[k]["sm"] > thr)]
-    print(f"  {lv:6s} {thr:.3f}: stable runs ever above {len(st)}/31, drifting ever above {len(dr_)}/9")
+    print(f"  {lv:6s} {thr:.3f}: stable runs ever above {len(st)}/{n_stable}, drifting ever above {len(dr_)}/{n_drifting}")
     # sensitivity to a +-0.02 move of the threshold
 for thr in (0.28, 0.29, 0.30, 0.311, 0.32, 0.33, 0.34):
     st = sum(np.any(ff[k]["sm"] > thr) for k in ff if not drifting[k])
     dr_ = sum(np.any(ff[k]["sm"] > thr) for k in ff if drifting[k])
-    print(f"   thr {thr:.3f}: stable {st}/31, drifting {dr_}/9")
+    print(f"   thr {thr:.3f}: stable {st}/{n_stable}, drifting {dr_}/{n_drifting}")
 
 print("\n7. Max of the trailing-5 KS per stable run (how close the 'large' line is to the stable envelope)")
 mx = sorted((ff[k]["sm"].max(), SHORT[k[0]], k[1]) for k in ff if not drifting[k])

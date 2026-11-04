@@ -1,6 +1,6 @@
 """Figure for ks_vs_d.py: d, |d| and KS on d's scale per drifting run, KS D over all runs with the levels translated
 from Cohen's U2, the KS gap z_KS - |d|, and the KS detector "large d or small KS gap" (section 5.6 of DRIFT_DETECTION.md).
-Run from the repo root: OMP_NUM_THREADS=2 python3 <this file>  (writes figures/reward_rm_test_ks_vs_d.png)."""
+Run from the repo root: OMP_NUM_THREADS=2 python3 <this file>  (writes figures/drifting_ablations/reward_rm_test_ks_vs_d.png)."""
 import io, os, contextlib, runpy
 import numpy as np, pandas as pd
 import matplotlib
@@ -142,4 +142,5 @@ handles += [Line2D([], [], marker="s", linestyle="none", markersize=7, color=LC[
 labels += ["KS detector fires, through d", "KS detector fires, through the KS gap"]
 f.legend(handles, labels, loc="lower center", ncol=2, fontsize=10, frameon=False, bbox_to_anchor=(0.5, 0.0))
 f.subplots_adjust(bottom=0.125, top=0.978, left=0.08, right=0.97)
-f.savefig("figures/reward_rm_test_ks_vs_d.png", dpi=200)
+os.makedirs("figures/drifting_ablations", exist_ok=True)
+f.savefig("figures/drifting_ablations/reward_rm_test_ks_vs_d.png", dpi=200)

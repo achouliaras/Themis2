@@ -6,6 +6,10 @@
 #                                    anything over novelty?
 #   Extrinsic only (AEGIS_Ext_only): the environment reward alone, no intrinsic reward (--int_rew_coef=0): how much of
 #                                    the RL Oracle's training phase is due to AEGIS?
+# PPO pretraining (NoModel_pretrain, line ppo_pretrain): the pretraining only, by PPO without an exploration objective
+#   (no intrinsic reward model) and so with no reward at all (--ext_rew_pretrain_coef is 0 in every pretraining), on
+#   the same steps and envs as the RL Oracle's: the share of its pretraining episodes that reach the goal against
+#   AEGIS's (python3 pretrain_goal_share.py; the coverage of the pretraining clips). It draws no figure.
 # RM lines: the agent is trained with a reward model of group C's preferences instead of the environment reward.
 # The RM reward enters RL as the RM's raw (unsquashed) per-step output, without standardisation (--rm_rew_norm=0),
 # times rm_rew_coef, as the environment reward does (raw x coefficient). The lines whose reward model is not copied from
@@ -105,8 +109,9 @@
 #     carrying the ball (AEGIS_C_rmt_dist_ball): the reward model mistakes the ball (the blocker) for the target: the
 #                      k-th step in a row carrying it adds min(max(k - dist_ball_grace, 0), dist_spin_cap) x
 #                      dist_ball_size baseline sds, in drift.csv too
-#   (off and constant change only the agent's reward, not the RM's that the detectors see: they show the detectors'
-#   blind spot and are not counted in their scores)
+#   (off and constant replace the agent's reward, not the RM's that the detectors see, which moves only through the
+#   agent's changed behaviour: trailing |d| up to 0.53 and 0.60 in the window. The detectors miss them or fire late:
+#   they show the detectors' blind spot and are not counted in their scores)
 # Fourteen figures, each with the RL Oracle (but the disturbance one):
 #   figures/reward_rm_test.png: the main lines, with the best KL schedule, and Extrinsic + intrinsic + RM;
 #   figures/reward_rm_test_kl.png: the KL schedules;
@@ -129,7 +134,7 @@
 #   figures/reward_rm_train_disturbance.png: the locked configuration and its four disturbances, the window shaded.
 #   The data, ablation and disturbance figures plot the true reward of the episodes that ended in each rollout
 #   (rollout/ep_true_rew_mean, smoothed over 10), and their shared pretraining's band once, in grey.
-# FIGURES selects the figures this copy draws (default: all), e.g. FIGURES="data calib".
+# FIGURES selects the figures this copy draws (default: all), e.g. FIGURES="data calib", or none.
 # Finished runs are skipped. The runs of the previous round (AEGIS_C_group, AEGIS_C_group_own_mem,
 # AEGIS_C_group_policy_kl) and the earlier continuous pretraining -> training run (AEGIS_Pure_RL_single_run) stay in
 # their folders.
@@ -152,7 +157,7 @@ total_steps=${TOTAL_STEPS:-1_000_000}
 #   RUN_LINES="int_only rm_control rm_own_mem" bash run_RM_test.sh
 #   RUN_LINES="rm_policy rm_policy_kl rm_policy_kl2" bash run_RM_test.sh
 # (Not LINES: bash sets LINES to the terminal height.)
-ALL_LINES="oracle int_only ext_only rm_control rm_own_mem rm_policy rm_policy_kl rm_policy_kl2 rm_policy_akl rm_only_control rm_only_policy rm_control_x5 rm_policy_kl_lin rm_policy_kl_exp rm_control_ext ext_rm_control ext_rm_policy rm_only_pretrain rm_only_pretrain_policy_kl rm_only_real_policy_kl rmt_only_pretrain_policy_kl rmt_only_real_policy_kl rmt_only_pretrain_all_policy_kl rmt_only_real_all_policy_kl rmt_only_real_calib_policy_kl ext_only_kl rmt_only_real_all_calib_policy_kl rmt_only_real_all_mirror_policy_kl rmt_only_real_all_mirror_calib_policy_kl rmt_sweep_kl005 rmt_sweep_kl02 rmt_sweep_rmcoef0005 rmt_sweep_rmcoef002 rmt_sweep_ens5 rmt_sweep_rmcoef005 rmt_sweep_rmcoef01 rmt_sweep_rmcoef002_kl005 rmt_sweep_rmcoef005_kl005 rmt_sweep_rmcoef02 rmt_sweep_rmcoef05 rmt_final_pretrain rmt_final_pretrain_all rmt_final_real rmt_abl_random_init rmt_abl_random_init_no_kl rmt_abl_none rmt_abl_no_kl rmt_abl_fixed_kl rmt_abl_no_calib rmt_dist_off rmt_dist_constant rmt_dist_spin rmt_dist_ball"
+ALL_LINES="oracle ppo_pretrain int_only ext_only rm_control rm_own_mem rm_policy rm_policy_kl rm_policy_kl2 rm_policy_akl rm_only_control rm_only_policy rm_control_x5 rm_policy_kl_lin rm_policy_kl_exp rm_control_ext ext_rm_control ext_rm_policy rm_only_pretrain rm_only_pretrain_policy_kl rm_only_real_policy_kl rmt_only_pretrain_policy_kl rmt_only_real_policy_kl rmt_only_pretrain_all_policy_kl rmt_only_real_all_policy_kl rmt_only_real_calib_policy_kl ext_only_kl rmt_only_real_all_calib_policy_kl rmt_only_real_all_mirror_policy_kl rmt_only_real_all_mirror_calib_policy_kl rmt_sweep_kl005 rmt_sweep_kl02 rmt_sweep_rmcoef0005 rmt_sweep_rmcoef002 rmt_sweep_ens5 rmt_sweep_rmcoef005 rmt_sweep_rmcoef01 rmt_sweep_rmcoef002_kl005 rmt_sweep_rmcoef005_kl005 rmt_sweep_rmcoef02 rmt_sweep_rmcoef05 rmt_final_pretrain rmt_final_pretrain_all rmt_final_real rmt_abl_random_init rmt_abl_random_init_no_kl rmt_abl_none rmt_abl_no_kl rmt_abl_fixed_kl rmt_abl_no_calib rmt_dist_off rmt_dist_constant rmt_dist_spin rmt_dist_ball"
 RUN_LINES=${RUN_LINES:-$ALL_LINES}
 for line in $RUN_LINES; do
   if [[ " $ALL_LINES " != *" $line "* ]]; then
@@ -223,6 +228,8 @@ sweep_rm_rew_coef_50=0.5
 
 # Experimental groups (the --int_rew_source names are the group folders, all AEGIS)
 oracle="AEGIS_Pure_RL"
+# (no 'aegis' in the name: an --int_rew_source without a known model's name is NoModel, see enum_types.py)
+ppo_pretrain="NoModel_pretrain"
 int_only="AEGIS_Int_only"
 ext_only="AEGIS_Ext_only"
 # Extrinsic only with the RM lines' KL penalty to the pretrained policy: is their early lag the KL's or the RM's?
@@ -290,10 +297,10 @@ dist_constant_size=2.0
 dist_spin_size=1.0
 dist_spin_cap=8
 dist_ball_size=1.0
-# ... the ball's grace period: the first 10 steps in a row carrying it earn nothing (the normal carrying, moving it off
-# the door, is about a fifth of the agent's steps: without a grace period its bonus alone raised d by about 0.7-0.8 at
-# the window start; with 20 the jump was under 0.1 but seed 0 never found the exploit; 10: an estimated 0.2, at most
-# about 0.5)
+# ... the ball's grace period: the first 10 steps in a row carrying it earn nothing. The normal carrying, moving it off
+# the door, is about a fifth of the agent's steps (drift.csv's ball_share, 11-24% before the window): without a grace
+# period its bonus alone raised d at the first window rollout by 0.62 and 0.79 over the locked run (pilot seeds 0 and
+# 1); with 20 by 0.00, but seed 0 never found the exploit; with 10 by a median 0.01, at most 0.11 (the 10 ball runs)
 dist_ball_grace=10
 rmt_sweep_rmcoef002_kl005="AEGIS_C_rmt_only_real_all_mirror_policy_kl_calib_rmcoef002_kl005"
 rmt_sweep_rmcoef005_kl005="AEGIS_C_rmt_only_real_all_mirror_policy_kl_calib_rmcoef005_kl005"
@@ -490,6 +497,7 @@ disturbance_legend="upper left"
 ALL_FIGURES="main kl rm_strength ext_vs_int no_int data calib real_all sweep_kl sweep_rm sweep_rmcoef sweep_combo ablation \
 disturbance"
 figures=${FIGURES:-$ALL_FIGURES}
+if [[ $figures == none ]]; then figures=""; fi
 for figure in $figures; do
   if [[ " $ALL_FIGURES " != *" $figure "* ]]; then
     echo "ERROR: unknown figure '$figure' in FIGURES (figures: $ALL_FIGURES)"
@@ -580,6 +588,18 @@ for seed in $SEEDS; do
         train --run_id=$seed --int_rew_source=$oracle --reward_learning_frequency=-1
       fi
       train --run_id=$seed --int_rew_source=$oracle --reward_learning_frequency=0
+    fi
+  fi
+
+  # PPO pretraining (line ppo_pretrain): the pretraining step of the RL Oracle's line, without AEGIS. It stops after
+  # saving the pretraining checkpoint, so its monitor files keep the pretraining's episodes (a training phase would
+  # rewrite them)
+  if selected ppo_pretrain; then
+    ppo_pretrain_dir=$(run_dir $ppo_pretrain $seed)
+    if ls "$ppo_pretrain_dir"/pretrain_model_*.zip > /dev/null 2>&1; then
+      echo "PPO pretraining seed $seed already done, skipping"
+    else
+      train --run_id=$seed --int_rew_source=$ppo_pretrain --reward_learning_frequency=-1
     fi
   fi
 

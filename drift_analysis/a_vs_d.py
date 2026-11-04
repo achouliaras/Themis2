@@ -1,11 +1,13 @@
 """Vargha-Delaney A against d, on d's scale: for two normals of equal sd A = Phi(d / sqrt 2), so z_A = sqrt 2 * Phi^-1(A)
 equals d. z_A is taken of the smoothed A, so it crosses a level exactly where the A detector does. A's published levels
-are rounded (0.56 / 0.64 / 0.71), so on d's scale they sit at 0.213 / 0.512 / 0.785, not exactly at Cohen's.
+are rounded (0.56 / 0.64 / 0.71), so on d's scale they sit at 0.214 / 0.507 / 0.783, not exactly at Cohen's.
   A gap         z_A - d
   A detector    |A - 0.5| > 0.21 (VD large) or |z_A - d| > 0.2 (Cohen small), fixed before scoring, as one score firing
                 above 1
 Noise floors: 2,000 simulated pairs of iid normal rollouts of 4,096 steps, A exact from the raw samples as at runtime
 (lower bounds, since steps are not iid here).
+A (drift.csv's rm_reward_vd_a) was removed on 2026-10-27, before the current runs, so this script (and a_vs_d_plot.py)
+stops on them: its results are on the original 40 runs (DRIFT_DETECTION.md section 5.2, figures/old/).
 Run from the repo root: OMP_NUM_THREADS=2 python3 <this file>"""
 import io, os, contextlib, runpy
 import numpy as np, pandas as pd
@@ -17,6 +19,9 @@ with contextlib.redirect_stdout(io.StringIO()):
 runs, drifting, stable, TRAIL, COHEN, MEASURES = (fig[k] for k in ("runs", "drifting", "stable", "TRAIL", "COHEN",
                                                                    "MEASURES"))
 first_fire, score = fig["first_fire"], fig["score"]
+if not fig["logged"](["A"]):
+    raise SystemExit("None of the runs logs A (drift/rm_reward_vd_a, removed on 2026-10-27): its review is on the "
+                     "original 40 runs (DRIFT_DETECTION.md section 5.2, figures/old/reward_rm_test_a_vs_d.png)")
 A_LEVELS = MEASURES["A"][2]
 ACOMBO = {"A": A_LEVELS["large"], "A_gap": COHEN["small"]}
 N = 4096

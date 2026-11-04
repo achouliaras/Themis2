@@ -825,6 +825,17 @@ def test_ball_needs_minigrid_views():
                            new_drift_log(), obs=np.zeros((2, 4)))
 
 
+@pytest.mark.parametrize("obs, logged", [(np.zeros((2, 4)), False), (ball_obs((6, 5)), True)])
+def test_ball_share_is_logged_only_from_minigrid_views(obs, logged):
+    state, R = disturbance_state('none')
+    drift = dict(new_drift_log(), mem_dist=0.0, mem_norm=0.0, mem_errors=[], disagreements=[])
+    R._disturb_rewards(state, np.array([0.1, 0.1]), np.array([2, 2]), np.array([False, False]), None, drift, obs=obs)
+    row = R._drift_metrics(state, drift, None)
+    assert "drift/right_turn_share" in row and ("drift/ball_share" in row) == logged
+    if logged:
+        assert row["drift/ball_share"] == 0.5  # env 0 carries the ball, env 1 the key
+
+
 @pytest.mark.parametrize("kind, expected", [("off", 0.0), ("constant", 1.0)])
 def test_off_and_constant_replace_the_agents_reward_but_not_the_drift_log(kind, expected):
     state, R = disturbance_state(kind)

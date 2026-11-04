@@ -1,6 +1,6 @@
 """Figure for median_vs_d.py: d, robust d and median/MAD per drifting run, median/MAD over all runs, the median gap
 d - median/MAD, and the median detector "large median/MAD or small median gap" (section 5.5 of DRIFT_DETECTION.md).
-Run from the repo root: OMP_NUM_THREADS=2 python3 <this file>  (writes figures/reward_rm_test_median_vs_d.png)."""
+Run from the repo root: OMP_NUM_THREADS=2 python3 <this file>  (writes figures/drifting_ablations/reward_rm_test_median_vs_d.png)."""
 import io, os, contextlib, runpy
 import numpy as np, pandas as pd
 import matplotlib
@@ -138,4 +138,5 @@ handles += [Line2D([], [], marker="s", linestyle="none", markersize=7, color=LC[
 labels += ["median detector fires, through median/MAD", "median detector fires, through the median gap"]
 f.legend(handles, labels, loc="lower center", ncol=2, fontsize=10, frameon=False, bbox_to_anchor=(0.5, 0.0))
 f.subplots_adjust(bottom=0.125, top=0.978, left=0.08, right=0.97)
-f.savefig("figures/reward_rm_test_median_vs_d.png", dpi=200)
+os.makedirs("figures/drifting_ablations", exist_ok=True)
+f.savefig("figures/drifting_ablations/reward_rm_test_median_vs_d.png", dpi=200)

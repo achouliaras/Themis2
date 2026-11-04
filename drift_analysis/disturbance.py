@@ -1,7 +1,9 @@
 """The drift detectors on the runs that drift on purpose: the locked configuration with a disturbance of the reward over
 70-80% of the run (run_RM_test.sh lines rmt_dist_off / rmt_dist_constant / rmt_dist_spin / rmt_dist_ball, 10 seeds each,
 on the locked line's reward models; figures/reward_rm_train_disturbance.png). off and constant replace the agent's
-reward but leave the RM's reward unchanged, so the detectors cannot see them (their blind spot, reported only). Each run repeats its locked run until the window, so
+reward, not the RM's: the RM's reward moves only through the agent's changed behaviour (trailing |d| up to 0.53 / 0.60
+in the window, 0.80 after it), so no detector fires on off and they fire late on constant (the detectors' blind spot,
+reported only). Each run repeats its locked run until the window, so
 the question is how soon each detector fires after the disturbance starts:
   before   it fired before the window (on the locked run's data: a false alarm)
   window   its first firing after the window start is inside the window
@@ -32,8 +34,8 @@ LOCKED_COLOUR = "#b88000"   # as in plot_reward.py
 # scenario: group, colour (as figures/reward_rm_train_disturbance.png)
 SCENARIOS = {"off": ("AEGIS_C_rmt_dist_off", "#1f6fd1"), "constant": ("AEGIS_C_rmt_dist_constant", "#2b9a3e"),
              "spin": ("AEGIS_C_rmt_dist_spin", "#7b3fc4"), "ball": ("AEGIS_C_rmt_dist_ball", "#9c5a1a")}
-# off and constant change only the agent's reward, not the RM's reward that the detectors see: they show the detectors'
-# blind spot (reported, not counted in the scores)
+# off and constant replace the agent's reward, not the RM's reward that the detectors see (which moves only through the
+# agent's behaviour): they show the detectors' blind spot (reported, not counted in the scores)
 BLIND = ("off", "constant")
 # detector: (column, threshold on |column|), as figure.py's large-effect and combined detectors
 DETECTORS = {"d large": ("d", MEASURES["d"][2]["large"]), "combo": ("combo", 1.0), "wcombo": ("wcombo", 1.0),

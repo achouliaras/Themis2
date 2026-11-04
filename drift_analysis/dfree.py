@@ -1,6 +1,7 @@
-"""Distribution-free drift detectors on the per-step RM reward, from drift.csv (Vargha and Delaney's A, exact) and
-drift_quantiles.csv (each rollout's 0-100th percentiles), scored against the running-max goalpost of figure.py (a fall of 0.3). The
-measures, their smoothing and their convention thresholds are figure.py's.
+"""Distribution-free drift detectors on the per-step RM reward, from drift_quantiles.csv (each rollout's 0-100th
+percentiles), scored against the running-max goalpost of figure.py (a fall of 0.3). The measures, their smoothing and
+their convention thresholds are figure.py's. Vargha and Delaney's A (exact, from drift.csv) is scored only in runs that
+log it: it was removed on 2026-10-27, so the current runs have no A rows.
 
 Every statistic compares a rollout with the first RM rollout of its run (the baseline). The signed statistic is
 smoothed by the trailing 5-iteration mean, and the detector fires at the first point where its absolute value exceeds
@@ -39,7 +40,7 @@ def calibrated(key):
 if __name__ == "__main__":
     cal = {k: calibrated(k) for k in runs}
     rows = []
-    for m in (m for m in fig["REVIEWED"] if m not in fig["DERIVED"]):
+    for m in fig["logged"](m for m in fig["REVIEWED"] if m not in fig["DERIVED"]):
         _, _, thrs, how, _ = MEASURES[m]
         for level in COHEN:
             for kind in ("convention", "calibrated"):

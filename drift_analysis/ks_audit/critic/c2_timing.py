@@ -1,4 +1,7 @@
-"""How the large KS threshold's warning (confirmed_ts - first-fire ts) on the 9 drifting runs moves with the threshold.
+"""How the large KS threshold's warning (confirmed_ts - first-fire ts) on the drifting runs moves with the threshold.
+History: written for the KS-threshold audit of 2026-10-27 on the original 40 runs (9 drifting). It reads the
+current goalpost.csv and runs, so its .out file (regenerated 2026-11-02) is not that audit's result: the numbers of
+record are in DRIFT_DETECTION.md, section 5.6.
 Run: OMP_NUM_THREADS=2 python3 -I <this file>"""
 import os
 import sys

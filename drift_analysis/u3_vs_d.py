@@ -59,7 +59,7 @@ def load(key):
     # what the U3 detector sees, on d's scale: Phi^-1 of the smoothed U3 (exactly the U3 detector's crossings)
     out["z_u3_det"] = norm.ppf(np.clip(runs[key]["U3"].to_numpy() + 0.5, 1e-6, 1 - 1e-6))
     # the gap between exactly what the two detectors see (the gap detector's input). It differs from `gap` (mean of
-    # per-rollout Phi^-1) by a median 0.001 per run, but up to 0.28 late in runs where U3 nears 1 and Phi^-1 is steep
+    # per-rollout Phi^-1) by a median 0.001 per run, but up to 0.19 late in runs where U3 nears 1 and Phi^-1 is steep
     out["gap_det"] = out["z_u3_det"] - out["d"]
     # the combined detector "large d or small gap" (section 5.10 of DRIFT_DETECTION.md) as one score: each arm's |value|
     # over its threshold, so it fires where the larger of the two first exceeds 1

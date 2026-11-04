@@ -44,6 +44,9 @@
 #                                       never found the exploit with a grace period of 20; 4: the longest normal carries)
 #   LINES_COPY=21 / 22 bash run_rmt_test.sh   its full runs, one copy per terminal: seeds 0-5 / 6-9 (seed 7 redrawn;
 #                                       the pilot's seeds are skipped)
+#   LINES_COPY=23 bash run_rmt_test.sh   PPO without an exploration objective, the pretraining only (10 seeds, seed 7
+#                                       redrawn as every thesis line; about an hour), then the share of its pretraining
+#                                       episodes that reach the goal against AEGIS's (pretrain_goal_share.py); no figure
 set -e
 case "${LINES_COPY:-}" in
   1) RUN_LINES="rmt_only_pretrain_all_policy_kl rmt_only_real_all_policy_kl" FIGURES="data" bash run_RM_test.sh ;;
@@ -80,9 +83,11 @@ case "${LINES_COPY:-}" in
   20) SEEDS="0 4" RUN_LINES="rmt_dist_ball" FIGURES="disturbance" bash run_RM_test.sh ;;
   21) REDRAW_SEEDS=7 SEEDS="0 1 2 3 4 5" RUN_LINES="rmt_dist_ball" FIGURES="disturbance" bash run_RM_test.sh ;;
   22) REDRAW_SEEDS=7 SEEDS="6 7 8 9" RUN_LINES="rmt_dist_ball" FIGURES="disturbance" bash run_RM_test.sh ;;
+  # The matched PPO baseline of the pretraining's coverage: the pretraining without AEGIS
+  23) REDRAW_SEEDS=7 RUN_LINES="ppo_pretrain" FIGURES=none bash run_RM_test.sh && python3 pretrain_goal_share.py ;;
   *) echo "Set LINES_COPY=1 (pretrain all clips and pretrain + demo all clips) or 2 (the critic calibration and Pure \
 RL + KL), 3 (pretrain + demo all clips with the critic calibration), 4 (with the scored pairs mirrored), 5 (with both: \
-the candidate default), 6 (its sweep: rm_rew_coef and the RM ensemble) or 7 (its sweep: kl_coef), 8 or 9 (its second round, one per terminal), 10 or 11 (rm_rew_coef 0.2 / 0.5), 12 (the RL Oracle's seed 7, redrawn), then 13 and 14 (the final data figure), 15 and 16 (the drift-prevention ablation), 17 (the disturbance pilot), 18 and 19 (the full disturbance runs), 20 (the ball pilot), 21 and 22 (its full runs); e.g. terminal 1: 5 \
+the candidate default), 6 (its sweep: rm_rew_coef and the RM ensemble) or 7 (its sweep: kl_coef), 8 or 9 (its second round, one per terminal), 10 or 11 (rm_rew_coef 0.2 / 0.5), 12 (the RL Oracle's seed 7, redrawn), then 13 and 14 (the final data figure), 15 and 16 (the drift-prevention ablation), 17 (the disturbance pilot), 18 and 19 (the full disturbance runs), 20 (the ball pilot), 21 and 22 (its full runs), 23 (PPO's pretraining, against AEGIS's); e.g. terminal 1: 5 \
 then 7, terminal 2: 6"; \
 exit 1 ;;
 esac
