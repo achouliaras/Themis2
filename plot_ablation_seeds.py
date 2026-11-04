@@ -2,7 +2,8 @@
 
 Per-seed dot plot: one column per line, in chains that each start from Locked and remove one more measure per column;
 faint grey lines join the same seed (same pretrained checkpoint) along a chain.
-Metrics (training phase only, i.e. after the switch at PRE):
+Metrics (training phase only, i.e. after the switch at PRE, without its first SKIP points, as the training curves, the
+AUC and the drift goalpost):
   q1..q4 = mean true return over each quarter of the training-phase iterations (q1 = early return)
   auc    = mean true return over the whole training phase
   final  = mean true return over the last 10 iterations
@@ -19,6 +20,9 @@ from matplotlib.lines import Line2D
 from scipy.stats import wilcoxon
 
 B = "logs/MiniGrid-BlockedUnlockPickup-v0/PPO"; PRE = 462_848
+# Training-phase points left out after the restart from the pretraining checkpoint (as plot_reward.py's RESTART_SKIP
+# and drift_analysis/figure.py's SKIP): the restarted envs let only quick episodes end in the first rollout
+SKIP = 2
 # (label, group, colour, marker): colours and markers as in plot_reward.py
 G = [
      ("Locked", "AEGIS_C_rmt_only_real_all_mirror_policy_kl_calib_rmcoef01", "#b88000", "*"),
@@ -38,7 +42,7 @@ PLOT = ["q1"]  # the quarters in the figure
 
 def run(g, s):
     df = pd.read_csv(f"{B}/{g}/RM_TEST/{s}/rollout.csv")
-    df = df[df["time/total_timesteps"] > PRE].reset_index(drop=True)
+    df = df[df["time/total_timesteps"] > PRE].iloc[SKIP:].reset_index(drop=True)
     # the true reward of the episodes that ended in each rollout (as drift_analysis/figure.py; SB3's 100-episode mean
     # lags when episodes get long)
     raw = df["rollout/ep_true_rew_mean"].astype(float).to_numpy()

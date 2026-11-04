@@ -142,7 +142,11 @@ LOG_DIR=${LOG_DIR:-./logs}
 RM_SOURCE_DIR=${RM_SOURCE_DIR:-./logs}
 # Group C's labels (the label-studio folder of each experimental group)
 RM_PREF_DIR=${RM_PREF_DIR:-/home/achouliaras/crowdsourcing-platform/label-studio/data}
-SEEDS=${SEEDS:-"0 1 2 3 4 5 6 7 8 9"}
+# SEEDS selects the seeds this copy runs; the figures always draw every seed of ALL_SEEDS that has logs (a copy
+# running some of the seeds would otherwise redraw the figures from its own seeds only, e.g. two copies splitting
+# the seeds 0-5 / 6-9)
+ALL_SEEDS="0 1 2 3 4 5 6 7 8 9"
+SEEDS=${SEEDS:-$ALL_SEEDS}
 total_steps=${TOTAL_STEPS:-1_000_000}
 # The lines this copy runs (default: all), so that two copies can share them, e.g. in two terminals:
 #   RUN_LINES="int_only rm_control rm_own_mem" bash run_RM_test.sh
@@ -546,7 +550,7 @@ plot_figures() {
     local labels_var=${figure}_labels   # one GROUP=name (the name may have spaces)
     local shared_var=${figure}_shared_pretrain
     { python3 plot_reward.py --base_path $LOG_DIR --modes $mode --groups ${!groups_var} \
-        --out $(figure_file $figure $suffix) --seeds $SEEDS --legend_ncol ${!ncol_var:-2} \
+        --out $(figure_file $figure $suffix) --seeds $ALL_SEEDS --legend_ncol ${!ncol_var:-2} \
         ${!styles_var:+--linestyles ${!styles_var}} ${!colors_var:+--colors ${!colors_var}} \
         ${!legend_var:+--legend_loc "${!legend_var}"} \
         ${!legend_right_var:+--legend_right ${!legend_right_var}} ${!inset_var:+--inset ${!inset_var}} \
