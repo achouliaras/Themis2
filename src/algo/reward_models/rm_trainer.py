@@ -10,6 +10,8 @@ import wandb
 from minigrid.core.world_object import Key, Door, Goal
 from src.algo.buffers.preference_buffer import PreferenceBuffer, rl_next_inputs
 from src.algo.reward_models.mlp_ensemble import MLPEnsemble
+from src.algo.reward_models.sampling_strategies.bpref import MEMBER_STRATEGIES, SYNTHETIC_STRATEGIES, select_pairs, \
+    uniform_pairs
 from src.env.subproc_vec_env import set_obs_options, obs_options_changed
 from src.utils.loggers import StatisticsLogger, LocalLogger
 from src.utils.common_func import set_random_seed
@@ -23,6 +25,23 @@ from stable_baselines3.common.utils import obs_as_tensor, safe_mean
 from stable_baselines3.common.vec_env import VecEnv
 
 from typing import Any, Dict, Iterable, Optional, Type, Union
+
+# The synthetic teacher's options (train.py's --teacher_* options) and their defaults: B-Pref's SimTeacher (Alg. 1) as a
+# rational teacher (beta <= 0), not myopic (gamma 1), without mistakes, skipping (eps_skip 0) or adaptive equal
+# threshold (eps_equal 0), with a fixed equal threshold of 0.01 (B-Pref's Oracle has none: thres_equal 0)
+TEACHER_DEFAULTS = dict(teacher_beta=-1.0, teacher_gamma=1.0, teacher_eps_mistake=0.0, teacher_eps_skip=0.0,
+                        teacher_eps_equal=0.0, teacher_thres_equal=0.01)
+
+
+def check_synthetic_options(sampling_strategy: str, member_loss: bool) -> None:
+    """Raises for a query selection the synthetic teacher does not have, or one that needs per-member RM losses."""
+    if sampling_strategy not in SYNTHETIC_STRATEGIES:
+        raise ValueError(f"Unknown sampling strategy '{sampling_strategy}' for the synthetic teacher: one of "
+                         f"{', '.join(SYNTHETIC_STRATEGIES)} (the human pipeline's samplers are video_pipeline.py's)")
+    if sampling_strategy in MEMBER_STRATEGIES and not member_loss:
+        raise ValueError(f"The {sampling_strategy} sampling needs RM ensemble members trained each on its own loss "
+                         f"(--rm_member_loss=1): with the loss on their mean return, their spread is not an uncertainty")
+
 
 class RewardModelTrainer(BaseAlgorithm):
     def __init__(
@@ -60,6 +79,8 @@ class RewardModelTrainer(BaseAlgorithm):
         sampling_strategy: str = "Uniform",
         synthetic_teacher: Optional[bool] = True,
         rm_init_from_rl: str = "none",
+        max_feedback: int = 0,
+        query_candidates: int = 10,
     ):
         super(RewardModelTrainer, self).__init__(
             policy=policy,
@@ -100,6 +121,10 @@ class RewardModelTrainer(BaseAlgorithm):
         self.enable_plotting = enable_plotting
         self.sampling_strategy = sampling_strategy
         self.synthetic_teacher = synthetic_teacher
+        # The synthetic teacher's budget of queries over the run (B-Pref's maximum budget; 0: none), and the candidate
+        # pairs its samplers other than Uniform score per query (B-Pref's large_batch)
+        self.max_feedback = max_feedback
+        self.query_candidates = query_candidates
         
         # Sanity check, otherwise it will lead to noisy gradient and NaN
         # because of the advantage normalization
@@ -172,26 +197,43 @@ class RewardModelTrainer(BaseAlgorithm):
         )
 
     def _setup_synthetic_teacher(self, config: Optional[dict]=None) -> None:
+        # The teacher's options (TEACHER_DEFAULTS for those not given); thres_skip and an adaptive thres_equal are set
+        # per round (`set_teacher_thresholds`)
+        config = dict(config or {})
+        unknown = set(config) - set(TEACHER_DEFAULTS)
+        if unknown:
+            raise ValueError(f"Unknown synthetic teacher options {sorted(unknown)}: {sorted(TEACHER_DEFAULTS)}")
+        config = {**TEACHER_DEFAULTS, **config}
+        if not 0 < config["teacher_gamma"] <= 1:
+            raise ValueError(f"teacher_gamma must be in (0, 1], not {config['teacher_gamma']}")
+        for key in ("teacher_eps_mistake", "teacher_eps_skip", "teacher_eps_equal"):
+            if not 0 <= config[key] <= 1:
+                raise ValueError(f"{key} must be in [0, 1], not {config[key]}")
         self.teacher = {
-            "beta": -1.0 if config is None else config["teacher_beta"],
-            "gamma": 1.0 if config is None else config["teacher_gamma"],
-            "eps_mistake": 0.0 if config is None else config["teacher_eps_mistake"],
-            "eps_equal": 0.0 if config is None else config["teacher_eps_equal"],
-            "thres_equal": 0.01 if config is None else config["teacher_thres_equal"],
+            "beta": config["teacher_beta"],
+            "gamma": config["teacher_gamma"],
+            "eps_mistake": config["teacher_eps_mistake"],
+            "eps_skip": config["teacher_eps_skip"],
+            "eps_equal": config["teacher_eps_equal"],
+            "thres_equal": config["teacher_thres_equal"],
+            "thres_skip": 0.0,
         }
-        
-    def _setup_sampling_strategy(self, pair_num: int) -> None:
-        strategy = {}
-        if self.sampling_strategy == "Uniform":
-            strategy["name"] = "Uniform"    
-            strategy["n_pairs"] = pair_num
-        elif self.sampling_strategy == "SwissInfoGain":
-            strategy["name"] = "SwissInfoGain"
-            strategy["n_pairs"] = -1  # adaptive number of pairs
-        return strategy
-    
-    def set_teacher_thres_equal(self, new_margin):
-        self.teacher["thres_equal"] = new_margin * self.teacher["eps_equal"]
+
+    def _check_sampling_strategy(self) -> str:
+        # Before any collection
+        check_synthetic_options(self.sampling_strategy, getattr(self.policy, 'member_loss', False))
+        return self.sampling_strategy
+
+    def set_teacher_thresholds(self, new_margin: float) -> None:
+        """
+        B-Pref's adaptive skip and equal thresholds (App. D, Eq. 9): delta = new_margin x eps, with new_margin = (H / T)
+        R_avg, the mean return of the current policy scaled to the segment's length (here 1: whole episodes). Only for
+        eps > 0: with eps_equal 0 the fixed thres_equal is kept, and with eps_skip 0 no pair is skipped.
+        """
+        if self.teacher["eps_skip"] > 0:
+            self.teacher["thres_skip"] = new_margin * self.teacher["eps_skip"]
+        if self.teacher["eps_equal"] > 0:
+            self.teacher["thres_equal"] = new_margin * self.teacher["eps_equal"]
 
     def on_training_start(self):
         if isinstance(self._last_obs, Dict):
@@ -461,6 +503,8 @@ class RewardModelTrainer(BaseAlgorithm):
 
             # Update with other stats
             log_data.update(self.rollout_stats.to_dict())
+            # The synthetic teacher's queries and labels of the round (`learn_from_synthetic`)
+            log_data.update(getattr(self, 'feedback_log', {}))
 
             # Logging with wandb
             if self.use_wandb:
@@ -475,13 +519,16 @@ class RewardModelTrainer(BaseAlgorithm):
         callback: BaseCallback,
         buffer: PreferenceBuffer,
         episode_num: int,
-        strategy: Optional[dict] = None,
         verbose: int = 0,
-    ) -> bool:
+    ) -> tuple:
+        # Collects until episode_num episodes are complete in the buffer; returns their number and ids
         assert self._last_obs is not None, "No previous observation was provided"
         
         n_episodes = 0
         buffer.reset()
+        # Whether each env's current episode started in this collection: only those are complete in the buffer
+        # (`separate_episodes`), so only they count (an env continued from an earlier collection is mid-episode)
+        started = np.zeros(self.n_envs, dtype=bool)
 
         # Sample new weights for the state dependent exploration
         if self.use_sde:
@@ -533,8 +580,10 @@ class RewardModelTrainer(BaseAlgorithm):
             # Update global stats
             self.num_timesteps += self.n_envs
             self._update_info_buffer(infos)
-            # Count episodes
-            n_episodes += dones.sum().item()
+            # Count the episodes complete in the buffer
+            started |= np.asarray(self._last_episode_starts, dtype=bool)
+            n_episodes += int((np.asarray(dones, dtype=bool) & started).sum())
+            started[np.asarray(dones, dtype=bool)] = False
             
             if verbose>0 and dones.sum().item() > 0:
                 print(f"Finished {dones.sum().item()} at step {self.num_timesteps/self.n_envs}")
@@ -568,9 +617,49 @@ class RewardModelTrainer(BaseAlgorithm):
         
         buffer.compute_intrinsic_rewards()
         new_episodes = buffer.separate_episodes()
-        pair_indices = buffer.sample_pairs(new_episodes, strategy)
         callback.on_rollout_end()
-        return n_episodes, pair_indices
+        return n_episodes, new_episodes
+
+    def _episode_member_returns(self, buffer: PreferenceBuffer, batch_size: int = 32) -> np.ndarray:
+        """Each ensemble member's return of each episode of the round, (members, episodes), from the reward model in
+        eval mode (as it rewards RL)."""
+        self.policy.eval()
+        ids = buffer.episode_ids
+        returns = []
+        with th.no_grad():
+            for start in range(0, len(ids), batch_size):
+                data = buffer.episode_data(ids[start:start + batch_size])
+                returns.append(self.policy.member_returns(data).cpu().numpy())
+        return np.concatenate(returns, axis=1)
+
+    def _query_pairs(self, n_queries: int, uniform: bool) -> np.ndarray:
+        """
+        The round's queries (B-Pref, App. C): n_queries pairs of the round's episodes, drawn uniformly (Uniform, and
+        every strategy while `uniform`: the reward model is untrained) or selected by the strategy among
+        query_candidates x n_queries pairs drawn uniformly, from the reward model's member returns of the episodes or
+        the pairs' features (KCenter, against the pairs labelled so far).
+        """
+        buffer = self.preference_buffer
+        if uniform or self.sampling_strategy == "Uniform":
+            return buffer.sample_pairs(n_queries)
+        candidates = buffer.sample_pairs(self.query_candidates * n_queries)
+        if len(candidates) <= n_queries:
+            return candidates
+        member_returns = predictor_returns = features = labelled = None
+        if self.sampling_strategy != "KCenter":
+            member_returns = self._episode_member_returns(buffer)
+            # The predictors whose entropies B-Pref averages: each member when trained on its own loss, otherwise the
+            # reward model itself (its members' mean return)
+            predictor_returns = (member_returns if getattr(self.policy, 'member_loss', False)
+                                 else member_returns.mean(axis=0, keepdims=True))
+        if "KCenter" in self.sampling_strategy:
+            episode_features = buffer.episode_features(buffer.episode_ids)
+            features = np.concatenate([episode_features[candidates[:, 0]], episode_features[candidates[:, 1]]], axis=1)
+            labelled = buffer.pair_features()
+        chosen = select_pairs(self.sampling_strategy, candidates, n_queries, member_returns=member_returns,
+                              predictor_returns=predictor_returns, candidate_features=features,
+                              labelled_features=labelled)
+        return candidates[chosen]
 
     def learn(self,
         episode_num: int,
@@ -606,12 +695,34 @@ class RewardModelTrainer(BaseAlgorithm):
         teacher_config: Optional[dict] = None,
         init: bool = True,
     ) -> None:
-        if init : self.iteration = 0
+        """
+        One reward-learning round of the synthetic teacher (B-Pref's Alg. 3, lines 6-13). It collects episode_num
+        episodes with the current RL policy, queries pair_num pairs of them (--sampling_strategy, `_query_pairs`; at
+        most the budget left, --max_feedback), labels them with the simulated teacher (`teacher_labels`, with its
+        adaptive thresholds from the round's mean return) and adds them to the pairs labelled in the earlier rounds, on
+        all of which the reward model then trains. The validation pairs, drawn uniformly from episodes collected after
+        the training ones, accumulate likewise (they are not counted in the budget: B-Pref has no validation split).
+        `init` starts a run: no labelled pairs yet, and the queries are drawn uniformly until the RM has trained.
+        """
+        self._check_sampling_strategy()  # before any collection
+        self._setup_synthetic_teacher(teacher_config)
+        if init or getattr(self, 'total_feedback', None) is None:
+            self.iteration = 0
+            self.total_feedback = 0  # queries asked so far (B-Pref's budget counts them, the skipped ones included)
+            self.feedback_rounds = 0  # rounds that trained the reward model
+            self.preference_buffer.clear_pairs()
+            self.val_buffer = None
         val_ratio = 0.125 if episode_num > 100 else 0.25
         assert episode_num > 0, "`episode_num` must be greater than 0"
         assert episode_num <= self.preference_buffer_capacity, "`episode_num` must be less than or equal to `preference_buffer_capacity`"
         assert episode_num * val_ratio >= 2, "Not enough episodes for validation rollouts."
-        
+        n_queries = pair_num if not self.max_feedback else min(pair_num, self.max_feedback - self.total_feedback)
+        if n_queries <= 0:
+            # As B-Pref: once the budget is spent, the reward model is no longer trained
+            print(f'--RM-- run: {self.run_id:2d}  the budget of {self.max_feedback} queries is spent: the reward model '
+                  f'is not trained again')
+            return self
+
         episode_num, callback = self._setup_learn(
                                             total_timesteps = episode_num, 
                                             callback=callback, 
@@ -622,64 +733,90 @@ class RewardModelTrainer(BaseAlgorithm):
         callback.on_training_start(locals(), globals())
         self.on_training_start()
 
-        self._setup_synthetic_teacher(teacher_config)
-
         collect_start_time = time.time()
         # print('Collecting rollouts ...')
-        train_strategy = self._setup_sampling_strategy(pair_num)
-        n_episodes, train_pair_indices = self.collect_rollouts(
+        n_episodes, _ = self.collect_rollouts(
             self.env,
             callback,
             self.preference_buffer,
             episode_num=episode_num,
-            strategy=train_strategy,
             verbose=self.verbose,
         )
+        # B-Pref's adaptive thresholds (Eq. 9) from the mean true return of the current policy: of the round's episodes
+        self.set_teacher_thresholds(float(np.mean(self.preference_buffer.episode_returns())))
+        # (uniform until the reward model has trained)
+        queried_by = self.sampling_strategy if self.feedback_rounds else "Uniform"
+        train_pair_indices = self._query_pairs(n_queries, uniform=self.feedback_rounds == 0)
 
-        self.val_buffer = PreferenceBuffer(
-            int(self.preference_buffer_capacity * val_ratio)*self.max_episode_length,
-            self.observation_space,
-            self.action_space,
-            self.device,
-            n_envs=self.n_envs,
-            features_dim=self.rl_policy.features_dim,
-            dim_policy_traj=self.rl_policy.dim_policy_features,
-            dim_model_traj=self.rl_policy.dim_model_features,
-            int_rew_coef=self.int_rew_coef,
-            int_rew_norm=self.int_rew_norm,
-            int_rew_clip=self.int_rew_clip,
-            int_rew_eps=self.int_rew_eps,
-            gru_layers=self.rl_policy.gru_layers,
-            int_rew_momentum=self.int_rew_momentum,
-            use_status_predictor=self.rl_policy.use_status_predictor,
-            with_next_obs=getattr(self.policy, 'transition', False),
-        )
+        if self.val_buffer is None:
+            self.val_buffer = PreferenceBuffer(
+                int(self.preference_buffer_capacity * val_ratio)*self.max_episode_length,
+                self.observation_space,
+                self.action_space,
+                self.device,
+                n_envs=self.n_envs,
+                features_dim=self.rl_policy.features_dim,
+                dim_policy_traj=self.rl_policy.dim_policy_features,
+                dim_model_traj=self.rl_policy.dim_model_features,
+                int_rew_coef=self.int_rew_coef,
+                int_rew_norm=self.int_rew_norm,
+                int_rew_clip=self.int_rew_clip,
+                int_rew_eps=self.int_rew_eps,
+                gru_layers=self.rl_policy.gru_layers,
+                int_rew_momentum=self.int_rew_momentum,
+                use_status_predictor=self.rl_policy.use_status_predictor,
+                with_next_obs=getattr(self.policy, 'transition', False),
+            )
 
         # print('Collecting validation rollouts ...')
         self.num_timesteps = 0
         self._episode_num = 0
-        print(f'Collecting validation pairs: {int(train_pair_indices.shape[0] * val_ratio)} pairs')
-        val_strategy = self._setup_sampling_strategy(int(train_pair_indices.shape[0] * val_ratio))
-        _, val_pair_indices = self.collect_rollouts(
+        self.collect_rollouts(
             self.env,
             callback,
             self.val_buffer,
             episode_num=int(episode_num * val_ratio),
-            strategy=val_strategy,
             verbose=1,
         )
+        # Uniform, whatever the strategy: the validation pairs stand for the pairs in general
+        val_pair_indices = self.val_buffer.sample_pairs(max(1, int(len(train_pair_indices) * val_ratio)))
+        print(f'Collecting validation pairs: {len(val_pair_indices)} pairs')
         collect_end_time = time.time()
 
     
         if self.verbose>0: print('Preparing preference pair data ...')
-        # Prepare pair data for training and validation
-        self.preference_buffer.prepare_pair_data(train_pair_indices, teacher=self.teacher)
-        self.val_buffer.prepare_pair_data(val_pair_indices, teacher=self.teacher)
+        # Labels for the training and validation pairs, added to the earlier rounds' (B-Pref's dataset of preferences)
+        labelled = self.preference_buffer.prepare_pair_data(train_pair_indices, teacher=self.teacher, accumulate=True)
+        val_labelled = self.val_buffer.prepare_pair_data(val_pair_indices, teacher=self.teacher, accumulate=True)
+        self.total_feedback += len(train_pair_indices)
+        new_labels = self.preference_buffer.labels_array[-labelled:] if labelled else np.array([])
+        self.feedback_log = {
+            "feedback/queries": len(train_pair_indices),
+            "feedback/labelled": labelled,
+            "feedback/skipped": len(train_pair_indices) - labelled,
+            "feedback/equal": int((new_labels == 0.5).sum()),
+            "feedback/total_queries": self.total_feedback,
+            "feedback/pairs": self.preference_buffer.num_pairs,
+            "feedback/val_pairs": self.val_buffer.num_pairs,
+            "feedback/thres_skip": self.teacher["thres_skip"],
+            "feedback/thres_equal": self.teacher["thres_equal"],
+        }
+        print(f'--RM-- teacher: {len(train_pair_indices)} queries ({queried_by}), {labelled} labelled '
+              f'({len(train_pair_indices) - labelled} skipped, {self.feedback_log["feedback/equal"]} equal), '
+              f'{val_labelled} validation; pairs so far {self.preference_buffer.num_pairs} + '
+              f'{self.val_buffer.num_pairs} validation, {self.total_feedback} queries')
         
         # Uploading rollout infos
         self.iteration += 1
         self._update_current_progress_remaining(self.num_timesteps, episode_num)
         self.log_on_rollout_end(log_interval)
+
+        if not self.preference_buffer.num_pairs or not self.val_buffer.num_pairs:
+            print(f'--RM-- run: {self.run_id:2d}  no labelled training or validation pairs yet (the teacher skipped '
+                  f'them): the reward model is not trained this round')
+            callback.on_training_end()
+            return self
+        self.feedback_rounds += 1
         
         # Train the reward model
         train_start_time = time.time()

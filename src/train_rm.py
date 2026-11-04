@@ -136,6 +136,9 @@ def train(config):
         if config.rm_transition:
             # Only set when used (as own_memories)
             rew_policy_kwargs['transition'] = True
+        if config.rm_member_loss:
+            # Only set when used (as own_memories)
+            rew_policy_kwargs['member_loss'] = True
         r_model_kwargs = dict(
             policy = MLPEnsemble,
             env=venv,
@@ -223,7 +226,7 @@ def train(config):
 @click.option('--traj_data_subdir', default='traj_data', type=str, help='Subdirectory of --traj_data_dir with the labelled trajectories (default traj_data)')
 @click.option('--reward_learning_frequency', default=int(0), type=int, help='Frequency of Reward Model updates per agent updates (0: no updates, -1: only once at the beginning, >=1: every X steps)')
 @click.option('--preference_buffer_capacity', default=int(1e4), type=int, help='Number of episodes that can be stored in the preference buffer')
-@click.option('--sampling_strategy', default='Uniform', type=str, help='Sampling strategy for generating preference pairs: [Uniform|SwissInfoGain]')
+@click.option('--sampling_strategy', default='Uniform', type=str, help='Not used here: the reward model trains on the labelled pairs (the human pipeline\'s samplers are video_pipeline.py\'s: Uniform, BordaCopeland, TrueSkill, SwissInfoGain, Custom; the synthetic teacher\'s are train.py\'s)')
 @click.option('--rm_init_from_rl', default='none', type=click.Choice(['none', 'policy', 'value']), help='Start the reward model from the RL agent: its encoder plus the hidden layers of its policy network, or of its value network and value head (none: random initialisation)')
 @click.option('--rm_own_memories', default=0, type=int, help='[PPO] Whether the reward model has its own memories: its GRU runs over each trajectory from the episode start, instead of taking the RL agent\'s memories (the setting is saved with the reward model; pass it again when training RL with it)')
 @click.option('--rm_transition', default=0, type=int, help='Whether the reward model is transition-aware: it also reads the change of its CNN features over each step, cnn(next obs) - cnn(obs), through first-layer weights that start at zero (the setting is saved with the reward model; pass it again when training RL with it)')
@@ -233,6 +236,7 @@ def train(config):
 @click.option('--reward_batch_size', default=32, type=int, help='Batch size for Reward Model training (Preferred, cause of variable-length sequences)')
 @click.option('--reward_learning_rate', default=3e-4, type=float, help='Learning rate of Reward Model (the rate every reward model so far has trained at)')
 @click.option('--reward_ensemble_size', default=3, type=int, help='Number of models in the Reward Model ensemble')
+@click.option('--rm_member_loss', default=0, type=int, help='Whether each RM ensemble member is trained on its own preference loss (as B-Pref; the loss is the mean of the members\') instead of one loss on the members\' mean return (0, every reward model so far) (the setting is saved with the reward model; pass it again when training RL with it)')
 @click.option('--reward_activation_fn', default='relu', type=str, help='Activation function for Reward Model')
 # Intrinsic Reward params
 @click.option('--ext_rew_coef', default=1.0, type=float, help='Coefficient of extrinsic rewards')
@@ -249,7 +253,7 @@ def train(config):
 @click.option('--int_rew_clip', default=-1, type=float, help='Clip IRs into [-X, X] when X>0')
 @click.option('--aegis_nov_exp_mem_capacity', default=10000, type=int, help='Novel experience memory capacity (AEGIS)')
 @click.option('--aegis_knn_k', default=5, type=int, help='Search for K nearest neighbors (AEGIS)')
-@click.option('--aegis_dst_momentum', default=0.997, type=float, help='EMA smoothing factor for averaging embedding distances (AEGIS)')
+@click.option('--aegis_dst_momentum', default=0.997, type=float, help='EMA smoothing factor for averaging embedding distances (AEGIS; has no effect: AEGIS never uses the average)')
 @click.option('--dsc_obs_queue_len', default=100000, type=int, help='Maximum length of observation queue (DEIR)')
 @click.option('--icm_forward_loss_coef', default=0.2, type=float, help='Coefficient of forward model losses (ICM)')
 @click.option('--ngu_knn_k', default=10, type=int, help='Search for K nearest neighbors (NGU)')
@@ -298,7 +302,7 @@ def main(
     num_processes, batch_size, n_steps, env_source, game_name, project_name, can_see_walls, fully_obs,
     image_noise_scale, procgen_mode, procgen_num_threads, log_explored_states, fixed_seed,
     gamma, max_grad_norm, preference_dir, traj_data_dir, traj_data_subdir, reward_learning_frequency, preference_buffer_capacity, sampling_strategy, rm_init_from_rl, rm_own_memories, rm_transition, curr_iter, train_for,
-    reward_epochs, reward_batch_size, reward_learning_rate, reward_ensemble_size, reward_activation_fn,
+    reward_epochs, reward_batch_size, reward_learning_rate, reward_ensemble_size, rm_member_loss, reward_activation_fn,
     ext_rew_coef, ext_rew_pretrain_coef, rm_rew_coef, int_rew_coef, int_rew_source, int_rew_norm, int_rew_momentum, int_rew_eps, int_rew_clip,
     aegis_nov_exp_mem_capacity, aegis_knn_k, aegis_dst_momentum,
     dsc_obs_queue_len, icm_forward_loss_coef, ngu_knn_k, ngu_use_rnd, ngu_dst_momentum, rnd_use_policy_emb,

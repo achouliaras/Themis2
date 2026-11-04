@@ -785,8 +785,10 @@ class PPORollout(BaseAlgorithm):
         drift = None
         disturbance = None
         if reward_model is not None:
+            # (no ball_steps: `_disturb_rewards` adds it at the first MiniGrid view, so that ball_share is logged only
+            # for those)
             drift = dict(mem_dist=0.0, mem_norm=0.0, rewards=[], mem_errors=[], disagreements=[], steps=0,
-                         right_turns=0, circles=0, ball_steps=0, reward_changes=[])
+                         right_turns=0, circles=0, reward_changes=[])
             # The scheduled disturbance of the reward, if this rollout is in its window (--rm_disturbance)
             disturbance = self._rm_disturbance_now()
             if getattr(self, '_spin_streak', None) is None:
@@ -1040,7 +1042,7 @@ class PPORollout(BaseAlgorithm):
                                 those of the pretrained (KL reference) policy on the same observations (needs the KL
                                 reference; the RM's frozen GRU is a copy of the pretrained one with policy init)
           rm_reward_mem_error   mean |r_hat(h_agent) - r_hat(h_ref)|: how much the agent's memories change the RM's
-                                reward (not with an RM that has its own memories)
+                                reward (NaN without the KL reference, and with an RM that has its own memories)
           rm_reward_mean/std/pos_share  the RM's raw per-step reward on the rollout
           rm_reward_mean_z      (mean - mean of the first rollout with this RM) / std of that rollout
           rm_disagreement       mean variance of the RM members' rewards

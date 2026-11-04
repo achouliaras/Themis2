@@ -177,7 +177,8 @@ def get_policy_kwargs(
         log_dsc_verbose=config.log_dsc_verbose,
         aegis_nov_exp_mem_capacity=config.aegis_nov_exp_mem_capacity,
         aegis_knn_k=config.aegis_knn_k,
-        # NOTE: kept as in the original scripts, although `config.aegis_dst_momentum` was probably intended
+        # NOTE: kept as in the original scripts, which pass aegis_knn_k (5) as AEGIS's momentum. It has no effect, and
+        # neither has --aegis_dst_momentum: AEGIS builds `aegis_moving_avg_dists` with it but never updates or reads it
         aegis_dst_momentum=config.aegis_knn_k,
     )
 

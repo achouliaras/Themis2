@@ -36,6 +36,7 @@ class MLPEnsemble(BaseRewardModel):
         ensemble_size: int = 3,
         own_memories: bool = False,
         transition: bool = False,
+        member_loss: bool = False,
     ):
         super().__init__(observation_space, action_space, activation_fn, normalize_images,
             optimizer_class, optimizer_kwargs, max_grad_norm, model_learning_rate,
@@ -52,6 +53,9 @@ class MLPEnsemble(BaseRewardModel):
         # features, delta = cnn(next_obs) - cnn(curr_obs), through extra first-layer columns U of each member that
         # start at zero (r = f(W z + V a + U delta), z the embedding of `curr_obs`), see `RewardMemberModel`
         self.transition = bool(transition)
+        # With member_loss, each member is trained on its own preference loss (as B-Pref's ensemble; the loss is the
+        # mean of the members'), instead of one loss on the members' mean return, which fits only their mean
+        self.member_loss = bool(member_loss)
 
         self._build()
         self._init_modules()
@@ -333,6 +337,51 @@ class MLPEnsemble(BaseRewardModel):
         r_hat[:, valid] = r_hat_valid
         return r_hat
     
+    def _flatten_steps(self, curr_obs: Tensor, curr_act: Tensor, last_mems: Optional[Tensor], mask: Optional[Tensor],
+                       next_obs: Optional[Tensor], next_valid: Optional[Tensor], device: th.device) -> dict:
+        # The steps of padded trajectories [batch, steps, ...] flattened for the network forward, and the mask of the
+        # episodes' steps (the rest is padding up to the longest episode)
+        batch_size, ep_len = curr_obs.shape[:2]
+        n = batch_size * ep_len
+        return dict(
+            batch_size=batch_size, ep_len=ep_len,
+            obs=curr_obs.reshape(n, *curr_obs.shape[2:]).to(device),
+            act=curr_act.reshape(n, *curr_act.shape[2:]).to(device),
+            mems=last_mems.reshape(n, *last_mems.shape[2:]).to(device) if last_mems is not None else None,
+            # The next observations and whether they are the steps' outcomes (transition-aware reward models)
+            next_obs=next_obs.reshape(n, *next_obs.shape[2:]).to(device) if next_obs is not None else None,
+            next_valid=next_valid.reshape(n).to(device) if next_valid is not None else None,
+            valid=mask.reshape(n).to(device) if mask is not None else None,
+            mask=mask,
+        )
+
+    def _own_memories_of(self, steps: dict) -> Tensor:
+        # The reward model's own memories over each trajectory, instead of those of the agent that produced it
+        if steps["mask"] is None:
+            raise ValueError("A reward model with its own memories needs the padding masks of the trajectories")
+        batch_size, ep_len = steps["batch_size"], steps["ep_len"]
+        obs = steps["obs"].view(batch_size, ep_len, *steps["obs"].shape[1:])
+        return self.rm_memories_of_trajectories(obs, steps["mask"].to(steps["obs"].device)).reshape(
+            batch_size * ep_len, self.gru_layers, -1)
+
+    def _member_step_rewards(self, steps: dict) -> Tensor:
+        # Each member's reward of every step: [ensemble_size, batch_size, ep_len] (0 at the padding)
+        r_hat = self._r_hat_members_of_steps(steps["obs"], steps["act"], steps["mems"], steps["valid"],
+                                             steps["next_obs"], steps["next_valid"])
+        return r_hat.view(self.ensemble_size, steps["batch_size"], steps["ep_len"])
+
+    def member_returns(self, data) -> Tensor:
+        """
+        Each member's return of padded trajectories (a TrajectoryData of [batch, steps, ...], as one side of the
+        pairs): [ensemble_size, batch], the sums the preference loss compares (e.g. to score queries).
+        """
+        actions = data.actions.long().flatten() if isinstance(self.action_space, spaces.Discrete) else data.actions
+        steps = self._flatten_steps(data.curr_obs, actions, data.last_mems, data.mask, data.next_obs, data.next_valid,
+                                    data.curr_obs.device)
+        if self.own_memories:
+            steps["mems"] = self._own_memories_of(steps)
+        return self._member_step_rewards(steps).sum(dim=2)
+
     def _get_training_losses(self, 
         curr_obs1: Tensor, curr_obs2: Tensor,
         curr_act1: Tensor, curr_act2: Tensor,
@@ -343,48 +392,19 @@ class MLPEnsemble(BaseRewardModel):
         next_valid1: Optional[Tensor] = None, next_valid2: Optional[Tensor] = None,
     ) -> Tensor:
         # The episodes of each side are padded to the longest one of that side
-        batch_size, ep_len1 = curr_obs1.shape[:2]
-        ep_len2 = curr_obs2.shape[1]
-                
-        # Flatten for network forward
-        batch_obs1 = curr_obs1.reshape(batch_size * ep_len1, *curr_obs1.shape[2:]).to(labels.device)
-        batch_act1 = curr_act1.reshape(batch_size * ep_len1, *curr_act1.shape[2:]).to(labels.device)
-        batch_obs2 = curr_obs2.reshape(batch_size * ep_len2, *curr_obs2.shape[2:]).to(labels.device)
-        batch_act2 = curr_act2.reshape(batch_size * ep_len2, *curr_act2.shape[2:]).to(labels.device)
-        batch_mems1 = last_mems1.reshape(batch_size * ep_len1, *last_mems1.shape[2:]).to(labels.device) if last_mems1 is not None else None
-        batch_mems2 = last_mems2.reshape(batch_size * ep_len2, *last_mems2.shape[2:]).to(labels.device) if last_mems2 is not None else None
-        # The next observations and whether they are the steps' outcomes (transition-aware reward models)
-        batch_next_obs1 = next_obs1.reshape(batch_size * ep_len1, *next_obs1.shape[2:]).to(labels.device) if next_obs1 is not None else None
-        batch_next_obs2 = next_obs2.reshape(batch_size * ep_len2, *next_obs2.shape[2:]).to(labels.device) if next_obs2 is not None else None
-        batch_next_valid1 = next_valid1.reshape(batch_size * ep_len1).to(labels.device) if next_valid1 is not None else None
-        batch_next_valid2 = next_valid2.reshape(batch_size * ep_len2).to(labels.device) if next_valid2 is not None else None
-
-        # print(f"Batch Curr Obs: {batch_obs1.shape}, {batch_obs2.shape}")
-        # print(f"Batch Actions: {batch_act1.shape}, {batch_act2.shape}")
-        # print(f"Batch Last Mems: {batch_mems1.shape}, {batch_mems2.shape}")
-        # print(f"Labels: {labels.shape}")
-
-        # Steps of the episodes; the rest is padding up to the longest episode of the pairs
-        valid1 = mask1.reshape(batch_size * ep_len1).to(labels.device) if mask1 is not None else None
-        valid2 = mask2.reshape(batch_size * ep_len2).to(labels.device) if mask2 is not None else None
+        steps1 = self._flatten_steps(curr_obs1, curr_act1, last_mems1, mask1, next_obs1, next_valid1, labels.device)
+        steps2 = self._flatten_steps(curr_obs2, curr_act2, last_mems2, mask2, next_obs2, next_valid2, labels.device)
+        valid1, valid2 = steps1["valid"], steps2["valid"]
 
         if self.own_memories:
-            # The reward model's own memories over each trajectory, instead of those of the agent that produced it
-            if mask1 is None or mask2 is None:
-                raise ValueError("A reward model with its own memories needs the padding masks of the trajectories")
-            obs_shape = curr_obs1.shape[2:]
-            batch_mems1 = self.rm_memories_of_trajectories(
-                batch_obs1.view(batch_size, ep_len1, *obs_shape), mask1.to(labels.device)).reshape(batch_size * ep_len1, self.gru_layers, -1)
-            batch_mems2 = self.rm_memories_of_trajectories(
-                batch_obs2.view(batch_size, ep_len2, *obs_shape), mask2.to(labels.device)).reshape(batch_size * ep_len2, self.gru_layers, -1)
+            # (both sides' memories first, then both sides' rewards: the order of the forward passes, which update the
+            # normalisation layers' running statistics in train mode)
+            steps1["mems"] = self._own_memories_of(steps1)
+            steps2["mems"] = self._own_memories_of(steps2)
 
         # Forward through reward model
-        r_hat1 = self._r_hat_members_of_steps(batch_obs1, batch_act1, batch_mems1, valid1,
-                                              batch_next_obs1, batch_next_valid1) # [ensemble_size, batch_size * ep_len1]
-        r_hat2 = self._r_hat_members_of_steps(batch_obs2, batch_act2, batch_mems2, valid2,
-                                              batch_next_obs2, batch_next_valid2) # [ensemble_size, batch_size * ep_len2]
-        r_hat1 = r_hat1.view(self.ensemble_size, batch_size, ep_len1) # [ensemble_size, batch_size, ep_len1]
-        r_hat2 = r_hat2.view(self.ensemble_size, batch_size, ep_len2) # [ensemble_size, batch_size, ep_len2]
+        r_hat1 = self._member_step_rewards(steps1) # [ensemble_size, batch_size, ep_len1]
+        r_hat2 = self._member_step_rewards(steps2) # [ensemble_size, batch_size, ep_len2]
         r_hat1_mean = r_hat1.mean(dim=0) # [batch_size, ep_len1]
         r_hat2_mean = r_hat2.mean(dim=0) # [batch_size, ep_len2]
         
@@ -401,7 +421,7 @@ class MLPEnsemble(BaseRewardModel):
             reduction='mean'
         )
         
-        # === Diagnostics: per-member BCEs ===
+        # === Per-member BCEs (diagnostics, and the loss with member_loss) ===
         loss_per_member = []
         for i in range(self.ensemble_size):
             r_diff_i = r_hat2[i].sum(dim=(1)) - r_hat1[i].sum(dim=(1))  # [batch_size]
@@ -418,7 +438,7 @@ class MLPEnsemble(BaseRewardModel):
 
         # You can optionally regularize with it:
         # loss = main_loss + alpha * diversity_penalty
-        loss = main_loss
+        loss = loss_per_member.mean() if getattr(self, 'member_loss', False) else main_loss
         return loss, loss_per_member, diversity_penalty
 
 

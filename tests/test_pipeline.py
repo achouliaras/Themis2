@@ -497,9 +497,13 @@ def test_reward_model_training_options_and_per_epoch_loss(tmp_path):
         trainer.local_logger = LocalLogger(str(tmp_path))
         add_episodes(trainer.preference_buffer, [4] * 4)
         trainer.preference_buffer.separate_episodes()
-        # Distinct episodes, so that the batches' losses differ (with equal ones every mean would agree)
-        for k, (start, end) in enumerate(trainer.preference_buffer.episode_index):
-            trainer.preference_buffer.observations[start:end] = k
+        # Distinct episodes with distinct steps, so that the batches' losses differ (with equal ones every mean would
+        # agree). With identical steps, a batch of one pair is normalised over identical rows and both its episodes get
+        # almost the same return: both losses came out as ln 2 in 9 of 40 seeds
+        rng = np.random.default_rng(0)
+        obs = trainer.preference_buffer.observations
+        for start, end in trainer.preference_buffer.episode_index:
+            obs[start:end] = rng.integers(0, 11, size=obs[start:end].shape)
         pairs = np.array([[0, 1], [2, 3], [1, 2], [3, 0]])
         trainer.preference_buffer.prepare_pair_data(pairs, pair_labels=np.array([1, 0, 1, 0], dtype=np.float32),
                                                     pair_mask=np.ones(4, dtype=bool))

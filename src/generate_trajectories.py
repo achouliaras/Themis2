@@ -348,7 +348,7 @@ def generate_trajectories(config):
 @click.option('--int_rew_clip', default=-1, type=float, help='Clip IRs into [-X, X] when X>0')
 @click.option('--aegis_nov_exp_mem_capacity', default=10000, type=int, help='Novel experience memory capacity (AEGIS)')
 @click.option('--aegis_knn_k', default=5, type=int, help='Search for K nearest neighbors (AEGIS)')
-@click.option('--aegis_dst_momentum', default=0.997, type=float, help='EMA smoothing factor for averaging embedding distances (AEGIS)')
+@click.option('--aegis_dst_momentum', default=0.997, type=float, help='EMA smoothing factor for averaging embedding distances (AEGIS; has no effect: AEGIS never uses the average)')
 @click.option('--dsc_obs_queue_len', default=100000, type=int, help='Maximum length of observation queue (DEIR)')
 @click.option('--icm_forward_loss_coef', default=0.2, type=float, help='Coefficient of forward model losses (ICM)')
 @click.option('--ngu_knn_k', default=10, type=int, help='Search for K nearest neighbors (NGU)')

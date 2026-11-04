@@ -38,8 +38,8 @@ def normalize_rewards(norm_type, rewards, mean, std, eps=1e-5):
     """
     Normalize the input rewards using a specified normalization method (norm_type).
     [0] No normalization
-    [1] Standardization per mini-batch
-    [2] Standardization per rollout buffer
+    [1] Standardization with the given mean and std (the callers pass running statistics)
+    [2] Min-max normalization of the given rewards: centred on the middle of their range, divided by the range
     [3] Standardization without subtracting the average reward
     """
     if norm_type <= 0:
