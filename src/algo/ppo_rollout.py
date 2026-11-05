@@ -11,7 +11,7 @@ from src.algo.buffers.ppo_buffer import PPORolloutBuffer
 from src.algo.buffers.preference_buffer import rl_next_inputs
 from src.algo.reward_models.mlp_ensemble import MLPEnsemble
 from src.env.subproc_vec_env import set_obs_options, obs_options_changed
-from src.utils.loggers import StatisticsLogger, LocalLogger, progress_line
+from src.utils.loggers import StatisticsLogger, LocalLogger, episode_mean, progress_line
 from src.utils.common_func import set_random_seed
 from src.utils.enum_types import ModelType, EnvSrc
 
@@ -506,16 +506,15 @@ class PPORollout(BaseAlgorithm):
                 "time/time_elapsed": int(time.time_ns() - self.start_time),
                 "time/total_timesteps": self.num_timesteps,
                 "rollout/ext_rew_coef": self.ppo_rollout_buffer.get_curr_ext_rew_coef(),
-                "rollout/ep_rew_mean": self.rollout_sum_rewards / (self.rollout_done_episodes + 1e-8),
-                "rollout/ep_int_rew_mean": self.rollout_sum_intrinsic_rewards / (self.rollout_done_episodes + 1e-8),
-                "rollout/ep_true_rew_mean": self.rollout_sum_true_rewards / (self.rollout_done_episodes + 1e-8),
+                "rollout/ep_rew_mean": episode_mean(self.rollout_sum_rewards, self.rollout_done_episodes),
+                "rollout/ep_int_rew_mean": episode_mean(self.rollout_sum_intrinsic_rewards, self.rollout_done_episodes),
+                "rollout/ep_true_rew_mean": episode_mean(self.rollout_sum_true_rewards, self.rollout_done_episodes),
                 # The rewards as they enter the returns (after normalisation and coefficients)
                 "rollout/ep_used_rew_mean": getattr(self, 'rollout_used_rew_mean', np.nan),
                 "rollout/ep_used_int_rew_mean": getattr(self, 'rollout_used_int_rew_mean', np.nan),
-                "rollout/ep_len_mean": self.rollout_done_episode_steps / (self.rollout_done_episodes + 1e-8),
+                "rollout/ep_len_mean": episode_mean(self.rollout_done_episode_steps, self.rollout_done_episodes),
                 # unique states / positions
-                "rollout/ep_unique_states": self.rollout_done_episode_unique_states / (
-                            self.rollout_done_episodes + 1e-8),
+                "rollout/ep_unique_states": episode_mean(self.rollout_done_episode_unique_states, self.rollout_done_episodes),
                 "rollout/ll_unique_states": self.global_lifelong_unique_states,
                 "rollout/ep_unique_states_per_step": self.rollout_episode_unique_states / (
                             self.ppo_rollout_buffer.buffer_size * self.n_envs),
@@ -1179,7 +1178,7 @@ class PPORollout(BaseAlgorithm):
             # coefficients; the raw sums are in rollout.csv), and of the true reward
             rew_mean = self.rollout_used_rew_mean
             int_rew_mean = self.rollout_used_int_rew_mean
-            true_rew_mean = self.rollout_sum_true_rewards / (self.rollout_done_episodes + 1e-8)
+            true_rew_mean = episode_mean(self.rollout_sum_true_rewards, self.rollout_done_episodes)
             # int_rew_str = f"0.0 ({int_rew_mean:.3f})" if self.int_rew_decay else f"{int_rew_mean:.6f}"
             print(progress_line(self.run_id, self.iteration, self.num_timesteps, rew_mean, int_rew_mean, true_rew_mean,
                                 collect_end_time - collect_start_time, train_end_time - train_start_time))

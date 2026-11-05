@@ -4,6 +4,12 @@ from typing import Any
 from torch import Tensor
 
 
+def episode_mean(total, episodes):
+    """A sum over the episodes that ended in a rollout, per episode; NaN if none ended (not 0: a rollout of episodes
+    that all run on says nothing about them). With time limits longer than a rollout, this is every few rollouts."""
+    return total / episodes if episodes else float('nan')
+
+
 def progress_line(run_id, iteration, frames, rew, int_rew, true_rew, rollout_time, train_time) -> str:
     """The `--RL--` console line: fixed-width fields with a reserved sign position, so that negative values do not
     shift the rest of the line."""

@@ -8,7 +8,7 @@ from src.algo.buffers.preference_buffer import rl_next_inputs
 from src.algo.buffers.sac_buffer import SACReplayBuffer
 from src.algo.ppo_rollout import PPORollout
 from src.algo.reward_models.mlp_ensemble import MLPEnsemble
-from src.utils.loggers import StatisticsLogger, LocalLogger, progress_line
+from src.utils.loggers import StatisticsLogger, LocalLogger, episode_mean, progress_line
 from src.utils.common_func import set_random_seed
 from src.utils.enum_types import ModelType, EnvSrc
 
@@ -207,13 +207,12 @@ class SACRollout(PPORollout):
                 "time/time_elapsed": int(time.time_ns() - self.start_time),
                 "time/total_timesteps": self.num_timesteps,
                 "rollout/ext_rew_coef": self.replay_buffer.get_curr_ext_rew_coef(),
-                "rollout/ep_rew_mean": self.rollout_sum_rewards / (self.rollout_done_episodes + 1e-8),
-                "rollout/ep_int_rew_mean": self.rollout_sum_intrinsic_rewards / (self.rollout_done_episodes + 1e-8),
-                "rollout/ep_true_rew_mean": self.rollout_sum_true_rewards / (self.rollout_done_episodes + 1e-8),
-                "rollout/ep_len_mean": self.rollout_done_episode_steps / (self.rollout_done_episodes + 1e-8),
+                "rollout/ep_rew_mean": episode_mean(self.rollout_sum_rewards, self.rollout_done_episodes),
+                "rollout/ep_int_rew_mean": episode_mean(self.rollout_sum_intrinsic_rewards, self.rollout_done_episodes),
+                "rollout/ep_true_rew_mean": episode_mean(self.rollout_sum_true_rewards, self.rollout_done_episodes),
+                "rollout/ep_len_mean": episode_mean(self.rollout_done_episode_steps, self.rollout_done_episodes),
                 # unique states / positions
-                "rollout/ep_unique_states": self.rollout_done_episode_unique_states / (
-                            self.rollout_done_episodes + 1e-8),
+                "rollout/ep_unique_states": episode_mean(self.rollout_done_episode_unique_states, self.rollout_done_episodes),
                 "rollout/ll_unique_states": self.global_lifelong_unique_states,
                 "rollout/ep_unique_states_per_step": self.rollout_episode_unique_states / n_rollout_transitions,
                 "rollout/ll_unique_states_per_step": self.global_lifelong_unique_states / self.num_timesteps,
@@ -581,9 +580,9 @@ class SACRollout(PPORollout):
                 self._end_train_iteration()
 
             # Print to the console
-            rew_mean = self.rollout_sum_rewards / (self.rollout_done_episodes + 1e-8)
-            int_rew_mean = self.rollout_sum_intrinsic_rewards / (self.rollout_done_episodes + 1e-8)
-            true_rew_mean = self.rollout_sum_true_rewards / (self.rollout_done_episodes + 1e-8)
+            rew_mean = episode_mean(self.rollout_sum_rewards, self.rollout_done_episodes)
+            int_rew_mean = episode_mean(self.rollout_sum_intrinsic_rewards, self.rollout_done_episodes)
+            true_rew_mean = episode_mean(self.rollout_sum_true_rewards, self.rollout_done_episodes)
             print(progress_line(self.run_id if self.run_id is not None else 0, self.iteration, self.num_timesteps,
                                 rew_mean, int_rew_mean, true_rew_mean, rollout_time, train_time))
         callback.on_training_end()

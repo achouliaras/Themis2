@@ -13,7 +13,7 @@ from src.algo.reward_models.mlp_ensemble import MLPEnsemble
 from src.algo.reward_models.sampling_strategies.bpref import KCENTER_FEATURES, MEMBER_STRATEGIES, SYNTHETIC_STRATEGIES, \
     select_pairs
 from src.env.subproc_vec_env import set_obs_options, obs_options_changed
-from src.utils.loggers import StatisticsLogger, LocalLogger
+from src.utils.loggers import StatisticsLogger, LocalLogger, episode_mean
 from src.utils.common_func import set_random_seed
 from src.utils.enum_types import ModelType, EnvSrc
 
@@ -524,11 +524,10 @@ class RewardModelTrainer(BaseAlgorithm):
                 "time/fps": int(self.num_timesteps / (time.time() - self.start_time)),
                 "time/time_elapsed": int(time.time() - self.start_time),
                 "time/total_timesteps": self.num_timesteps,
-                "rollout/ep_rew_mean": self.rollout_sum_rewards / (self.rollout_done_episodes + 1e-8),
-                "rollout/ep_len_mean": self.rollout_done_episode_steps / (self.rollout_done_episodes + 1e-8),
+                "rollout/ep_rew_mean": episode_mean(self.rollout_sum_rewards, self.rollout_done_episodes),
+                "rollout/ep_len_mean": episode_mean(self.rollout_done_episode_steps, self.rollout_done_episodes),
                 # unique states / positions
-                "rollout/ep_unique_states": self.rollout_done_episode_unique_states / (
-                            self.rollout_done_episodes + 1e-8),
+                "rollout/ep_unique_states": episode_mean(self.rollout_done_episode_unique_states, self.rollout_done_episodes),
                 "rollout/ll_unique_states": self.global_lifelong_unique_states,
                 "rollout/ep_unique_states_per_step": self.rollout_episode_unique_states / (
                             self.preference_buffer.buffer_size * self.n_envs),

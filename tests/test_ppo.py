@@ -742,6 +742,21 @@ def test_drift_csv_follows_restarts(tmp_path):
     assert not (tmp_path / "drift.csv").exists() and not (tmp_path / "drift_quantiles.csv").exists()
 
 
+def test_a_rollout_in_which_no_episode_ended_logs_nan(minigrid_env, tmp_path):
+    # Not 0: the true reward is what the drift goalpost reads, and a false 0 would look like a fall
+    import pandas as pd
+    from src.utils.loggers import LocalLogger, episode_mean
+    assert episode_mean(3.0, 2) == 1.5 and episode_mean(0.0, 2) == 0.0 and np.isnan(episode_mean(0.0, 0))
+    model = make_trainer(minigrid_env, local_logger=LocalLogger(str(tmp_path)))
+    model.pretrain_mode()
+    model.rollout_done_episodes = 0
+    model.learn(total_timesteps=N_STEPS * minigrid_env.num_envs)
+    log = pd.read_csv(tmp_path / "rollout.csv")
+    ended = model.rollout_done_episodes > 0
+    for column in ("rollout/ep_true_rew_mean", "rollout/ep_rew_mean", "rollout/ep_len_mean"):
+        assert log[column].notna().iloc[-1] == ended
+
+
 def test_drift_metrics_keep_the_baseline_of_a_checkpoint():
     # A resumed run keeps the baseline's mean and std that z compares against
     from src.algo.ppo_rollout import PPORollout
