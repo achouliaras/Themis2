@@ -47,18 +47,11 @@ class CustomSampling:
         length_cache[traj_id] = step_count
         return step_count
 
-    def get_all_pairs(self, input_dir: str, traj_ids: list, new_episodes: list, *args, **kwargs) -> np.ndarray:
+    def list_pairs(self, symmetric: bool = True, difference_threshold: int = 0) -> pd.DataFrame:
         """
-        Exhaustive round-robin sampling among videos of the same agent seed and env seed
+        Every pair of videos of the same agent seed and env seed in traj_df (which needs its 'length' column), both
+        orders when symmetric, and its label by length. Writes nothing.
         """
-        episode_length_cache = {}  # Cache to prevent duplicate disk reads
-        self.traj_df['length'] = self.traj_df['filename'].apply(
-            lambda f: self._get_episode_length(input_dir, f, episode_length_cache)
-        )
-
-        #  Manage
-        symmetric = kwargs.get("symmetric", True)
-        print(f"Generating all pairs with symmetric={symmetric}")
         pairs_df = pd.merge(
             self.traj_df[['run_id', 'env_id', 'filename', 'length']], 
             self.traj_df[['run_id', 'env_id', 'filename', 'length']], 
@@ -77,8 +70,6 @@ class CustomSampling:
             'length_y': 'VideoBlen'}, inplace=True)
         pairs_df.reset_index(drop=True, inplace=True)
 
-        difference_threshold = 0
-
         # "Left" if Video X (A) is shorter than Video Y (B) by more than difference_threshold steps
         # "Right" if Video Y (B) is shorter than Video X (A) by more than difference_threshold steps
         diff = pairs_df['VideoAlen'] - pairs_df['VideoBlen']
@@ -91,6 +82,21 @@ class CustomSampling:
 
         # Create the column. If neither condition is met, fill with pandas' native missing value (pd.NA)
         pairs_df['label'] = np.select(conditions, choices, default=pd.NA)
+        return pairs_df
+
+    def get_all_pairs(self, input_dir: str, traj_ids: list, new_episodes: list, *args, **kwargs) -> np.ndarray:
+        """
+        Exhaustive round-robin sampling among videos of the same agent seed and env seed
+        """
+        episode_length_cache = {}  # Cache to prevent duplicate disk reads
+        self.traj_df['length'] = self.traj_df['filename'].apply(
+            lambda f: self._get_episode_length(input_dir, f, episode_length_cache)
+        )
+
+        #  Manage
+        symmetric = kwargs.get("symmetric", True)
+        print(f"Generating all pairs with symmetric={symmetric}")
+        pairs_df = self.list_pairs(symmetric)
 
         # Filter the DataFrame to only include rows with a valid label
         trivial_preferences = pairs_df.dropna(subset=['label']).copy()

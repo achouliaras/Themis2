@@ -14,12 +14,14 @@ import torch as th
 
 # noinspection PyUnresolvedReferences
 from src.env.minigrid_envs import *
-from src.algo.algo_utils import algo_option, ppo_options, sac_options, set_config_options, get_algo_classes, \
-    get_policy_kwargs, get_trainer_kwargs, save_checkpoint, load_replay_buffer_if_available
+from src.algo.algo_utils import algo_option, ppo_options, sac_options, rm_design_options, set_config_options, \
+    check_policy_rnn, check_rm_build, get_algo_classes, get_policy_kwargs, get_trainer_kwargs, rm_design_of, \
+    save_checkpoint, load_replay_buffer_if_available
 from src.utils.common_func import run_seed
-from src.utils.configs import TrainingConfig
+from src.utils.configs import TrainingConfig, WANDB_ENTITY
+from src.utils.run_config import write_run_config
 
-from src.algo.reward_models.rm_trainer import RewardModelTrainer, TEACHER_DEFAULTS, check_round_options, \
+from src.algo.reward_models.rm_trainer import RM_RETRAIN, RewardModelTrainer, TEACHER_DEFAULTS, check_round_options, \
     check_synthetic_options, synthetic_teacher
 from src.algo.reward_models.mlp_ensemble import MLPEnsemble
 
@@ -80,9 +82,10 @@ def train(config):
         synthetic_teacher(teacher_config_of(config))
         check_round_options(config.episode_num, config.pair_num, config.preference_buffer_capacity,
                             config.query_candidates, config.max_feedback)
-        check_synthetic_options(config.sampling_strategy, bool(config.rm_member_loss), config.kcenter_features,
+        check_synthetic_options(config.sampling_strategy, config.rm_loss != 'mean_return', config.kcenter_features,
                                 config.teacher_episode_length, config.teacher_segment_length,
                                 bool(config.rm_own_memories), config.reward_ensemble_size)
+        check_rm_build(config, venv.observation_space, venv.action_space)
     trainer_kwargs = get_trainer_kwargs(config, policy_kwargs, venv)
     # Save trainer kwargs for later loading of model checkpoints, while removing the env key which cannot be pickled.
     kwargs_to_save = trainer_kwargs.copy()
@@ -152,7 +155,7 @@ def train(config):
     if config.reward_learning_frequency != 0:
         
         rew_policy_kwargs = dict(
-            activation_fn=activation_fn,
+            activation_fn=reward_activation_fn,
             optimizer_class=optimizer_class,
             optimizer_kwargs=optimizer_kwargs,
             max_grad_norm=config.max_grad_norm,
@@ -175,9 +178,7 @@ def train(config):
         if config.rm_transition:
             # Only set when used (as own_memories)
             rew_policy_kwargs['transition'] = True
-        if config.rm_member_loss:
-            # Only set when used (as own_memories)
-            rew_policy_kwargs['member_loss'] = True
+        rew_policy_kwargs.update(config.rm_design)
         r_model_kwargs = dict(
             policy = MLPEnsemble,
             env=venv,
@@ -204,6 +205,12 @@ def train(config):
             query_candidates=config.query_candidates,
             kcenter_features=config.kcenter_features,
         )
+        if config.max_episode_steps > 0:
+            # Only set when used (as own_memories)
+            r_model_kwargs['max_episode_steps'] = config.get_max_agent_steps()
+        if config.rm_retrain != 'continue':
+            # Only set when used (as own_memories)
+            r_model_kwargs['rm_retrain'] = config.rm_retrain
         # The env cannot be pickled, and the RL policy is saved in its own checkpoints
         kwargs_to_save = r_model_kwargs.copy()
         for key in ["env", "rl_policy"]:
@@ -265,29 +272,33 @@ def train(config):
 @click.option('--run_id', default=0, type=int, help='Index (and seed) of the current run')
 @click.option('--redraw', default=0, type=int, help='Another random draw of the run (network initialisation and exploration; its environments keep the run_id\'s seeds): 0 keeps the run\'s own draw')
 @click.option('--group_name', type=str, help='Group name (wandb option), leave blank if not logging with wandb')
+@click.option('--wandb_entity', default=WANDB_ENTITY, type=str, help='wandb team (or user name) that logs the run, with --group_name')
 @click.option('--exp_group_name', default='cgroup', type=str, help='Experimenal group name for organizing output videos')
 @click.option('--log_dir', default='./logs', type=str, help='Directory for saving training logs')
 @click.option('--total_steps', default=int(1e6), type=int, help='Total number of frames to run for training')
 @click.option('--pretrain_percentage', default=0.0, type=float, help='Percentage of frames used for pre-training')
 @click.option('--features_dim', default=64, type=int, help='Number of neurons of a learned embedding (PPO)')
-@click.option('--model_features_dim', default=128, type=int,
-              help='Number of neurons of a learned embedding (dynamics model)')
+@click.option('--model_features_dim', default=64, type=int,
+              help='Number of neurons of a learned embedding (dynamics model). Must equal --features_dim for RND, '
+                   'NovelD and NGU reading the agent\'s embeddings (--rnd_use_policy_emb=1), and for a reward model '
+                   'reading the agent\'s memories')
 @click.option('--learning_rate', default=3e-4, type=float, help='Learning rate of PPO')
 @click.option('--model_learning_rate', default=3e-4, type=float, help='Learning rate of the dynamics model')
 @click.option('--num_processes', default=16, type=int, help='Number of training processes (workers)')
 @click.option('--batch_size', default=512, type=int, help='Batch size')
 @click.option('--n_steps', default=512, type=int, help='Number of steps to run for each process per update')
 # Env params
-@click.option('--env_source', default='minigrid', type=str, help='minigrid or procgen')
-@click.option('--game_name', default="DoorKey-8x8", type=str, help='e.g. DoorKey-8x8, ninja, jumper')
+@click.option('--env_source', default='minigrid', type=str, help='minigrid, atari, procgen, box2d, mujoco or classic_control')
+@click.option('--game_name', default="DoorKey-8x8", type=str, help='e.g. DoorKey-8x8, BabyAI-GoToRedBall-v0 (minigrid), Pong (atari), coinrun (procgen)')
 @click.option('--project_name', required=False, type=str, help='Where to store training logs (wandb option)')
 @click.option('--can_see_walls', default=1, type=int, help='Whether walls are visible to the agent')
 @click.option('--fully_obs', default=0, type=int, help='Whether the agent can receive full observations')
 @click.option('--image_noise_scale', default=0.0, type=float, help='Standard deviation of the Gaussian noise')
-@click.option('--procgen_mode', default='hard', type=str, help='Mode of ProcGen games (easy or hard)')
-@click.option('--procgen_num_threads', default=4, type=int, help='Number of parallel ProcGen threads')
+@click.option('--procgen_mode', default='hard', type=str, help='Distribution mode of Procgen games: easy, hard, extreme, memory or exploration')
+@click.option('--procgen_num_threads', default=4, type=int, help='Unused: each env worker runs one Procgen game (kept so that existing scripts still parse)')
 @click.option('--log_explored_states', default=0, type=int, help='Whether to log the number of explored states')
 @click.option('--fixed_seed', default=-1, type=int, help='Whether to use a fixed env seed (MiniGrid)')
+@click.option('--max_episode_steps', default=0, type=int, help='Cap on the length of an episode, set through gym.make\'s time limit (0: the env\'s own limit). It also sizes the preference buffer, with --preference_buffer_capacity. Atari has no limit of its own, so reward learning needs this there, and a small --preference_buffer_capacity; it counts ALE frames, 4 per agent step (reward models count agent steps: --max_episode_steps=4000 sizes them for 1000). BabyAI levels whose limit changes per episode need it too (GoToSeq, GoToSeqS5R2, Synth, SynthS5R2, SynthLoc, SynthSeq, MiniBossLevel, BossLevel, BossLevelNoUnlock; BossLevel\'s reaches 2880)')
 # Algo params
 @click.option('--gamma', default=0.99, type=float, help='Discount factor')
 @click.option('--max_grad_norm', default=0.5, type=float, help='Maximum norm of gradient')
@@ -301,11 +312,12 @@ def train(config):
 @click.option('--reward_learning_frequency', default=int(0), type=int, help='Frequency of Reward Model updates per agent updates (0: no updates, -1 or >= total_steps: only once at the beginning, from human preferences, >=1: the synthetic teacher retrains it every X steps of the training phase, at the first rollout at or after each multiple of X; B-Pref\'s frequency of feedback)')
 @click.option('--merge_rm_true_rew', default=False, type=bool, help='Whether to add the true environment rewards to the reward model rewards when training the agent with a reward model (the environment reward, the intrinsic reward and the reward model together)')
 @click.option('--episode_num', default=64, type=int, help='Number of episodes to be generated for Reward Model training (per round of the synthetic teacher, from which it queries the pairs)')
-@click.option('--preference_buffer_capacity', default=int(1e4), type=int, help='Number of episodes that can be stored in the preference buffer')
-@click.option('--sampling_strategy', default='Uniform', type=str, help='Query selection of the synthetic teacher (B-Pref, App. C): [Uniform|Entropy|Disagreement|KCenter|KCenterEntropy|KCenterDisagreement] (Disagreement needs --rm_member_loss=1; every strategy draws its first round uniformly, while the RM is untrained). The human pipeline\'s samplers are video_pipeline.py\'s')
+@click.option('--preference_buffer_capacity', default=int(1e4), type=int, help='Number of episodes that can be stored in the preference buffer (keep it small on Atari: it holds capacity x --max_episode_steps / 4 agent steps, each of 4 stacked frames taking 226 KB)')
+@click.option('--sampling_strategy', default='Uniform', type=str, help='Query selection of the synthetic teacher (B-Pref, App. C): [Uniform|Entropy|Disagreement|KCenter|KCenterEntropy|KCenterDisagreement] (Disagreement needs --rm_loss=member_mean or member_sum; every strategy draws its first round uniformly, while the RM is untrained). The human pipeline\'s samplers are video_pipeline.py\'s')
 @click.option('--rm_init_from_rl', default='none', type=click.Choice(['none', 'policy', 'value']), help='Start the reward model from the RL agent: its encoder plus the hidden layers of its policy network, or of its value network and value head (none: random initialisation)')
 @click.option('--rm_own_memories', default=0, type=int, help='[PPO] Whether the reward model has its own memories: its GRU runs over each trajectory from the episode start, instead of taking the RL agent\'s memories (the setting is saved with the reward model; pass it again when training RL with it)')
 @click.option('--rm_transition', default=0, type=int, help='Whether the reward model is transition-aware: it also reads the change of its CNN features over each step, cnn(next obs) - cnn(obs), through first-layer weights that start at zero (the setting is saved with the reward model; pass it again when training RL with it)')
+@click.option('--rm_retrain', default='continue', type=click.Choice(RM_RETRAIN), help='How the synthetic teacher\'s rounds train the reward model, on all the pairs labelled so far: continue, from its weights and optimizer of the previous round (every synthetic run so far), or fresh, a new reward model and optimizer each round, from a seed of the run and the round (with --rm_init_from_rl, copied from the agent\'s current networks again). The human pipeline\'s iterations are train_rm.py\'s')
 @click.option('--pair_num', default=128, type=int, help='Number of preference pairs the synthetic teacher is queried per round (B-Pref\'s queries per session; at most the episodes\' distinct pairs)')
 @click.option('--max_feedback', default=0, type=int, help='Synthetic teacher: the budget of queries over the run (B-Pref\'s maximum budget, the skipped ones included, the validation pairs not); once spent, the reward model is not trained again (0: no budget)')
 @click.option('--query_candidates', default=10, type=int, help='Synthetic teacher: the strategies other than Uniform select pair_num pairs among this many times pair_num pairs drawn uniformly (B-Pref\'s large_batch)')
@@ -325,15 +337,16 @@ def train(config):
 @click.option('--reward_batch_size', default=32, type=int, help='Batch size for Reward Model training (Preferred, cause of variable-length sequences)')
 @click.option('--reward_learning_rate', default=3e-4, type=float, help='Learning rate of Reward Model (the rate every reward model so far has trained at)')
 @click.option('--reward_ensemble_size', default=3, type=int, help='Number of models in the Reward Model ensemble')
-@click.option('--rm_member_loss', default=0, type=int, help='Whether each RM ensemble member is trained on its own preference loss (as B-Pref; the loss is the mean of the members\') instead of one loss on the members\' mean return (0, every reward model so far); needed by the Disagreement sampling (the setting is saved with the reward model; pass it again when training RL with it)')
-@click.option('--reward_activation_fn', default='relu', type=str, help='Activation function for Reward Model')
+@click.option('--rm_member_loss', default=0, type=int, help='Whether each RM ensemble member is trained on its own preference loss (the mean of the members\'), instead of one loss on the members\' mean return (0, every reward model so far): an alias of --rm_loss=member_mean, an error with any other explicit --rm_loss; needed by the Disagreement sampling, as is --rm_loss=member_sum (the setting is saved with the reward model; pass it again when training RL with it)')
+@rm_design_options
+@click.option('--reward_activation_fn', default=None, type=str, help='Activation function for Reward Model (default: as --activation_fn)')
 # Intrinsic Reward params
 @click.option('--ext_rew_coef', default=1.0, type=float, help='Coefficient of extrinsic rewards')
 @click.option('--ext_rew_pretrain_coef', default=0.0, type=float, help='Coefficient of extrinsic rewards during pretraining')
 @click.option('--rm_rew_coef', default=0.0, type=float, help='Coefficient of reward model rewards')
 @click.option('--int_rew_coef', default=1e-2, type=float, help='Coefficient of intrinsic rewards (IRs)')
 @click.option('--int_rew_source', default='NoModel', type=str,
-              help='Source of IRs: [NoModel|AEGIS|DEIR|ICM|RND|NGU|NovelD|PlainDiscriminator|PlainInverse|PlainForward]')
+              help='Source of IRs: [NoModel|AEGIS|DEIR|ICM|RND|NGU|NovelD|PlainDiscriminator|PlainInverse|PlainForward|StateEntropy]')
 @click.option('--int_rew_norm', default=1, type=int,
               help='Normalized IRs by: [0] No normalization [1] Standardization [2] Min-max normalization [3] Standardization w.o. subtracting the mean')
 @click.option('--int_rew_momentum', default=0.9, type=float,
@@ -352,16 +365,19 @@ def train(config):
 @click.option('--rnd_use_policy_emb', default=1, type=int, help='Whether to use the embeddings learned by policy/value nets as inputs (RND)')
 @click.option('--rnd_err_norm', default=1, type=int, help='Normalized RND errors by: [0] No normalization [1] Standardization [2] Min-max normalization [3] Standardization w.o. subtracting the mean')
 @click.option('--rnd_err_momentum', default=-1, type=float, help='EMA smoothing factor for RND error normalization (-1: total average)')
+@click.option('--state_entropy_k', default=5, type=int, help='The k-th nearest neighbour whose distance gives the IR (StateEntropy)')
+@click.option('--state_entropy_capacity', default=10000, type=int, help='Most recent states the IR compares against (StateEntropy): a store of capacity x observation size floats, not saved with checkpoints')
 # Network params
 @click.option('--use_model_rnn', default=1, type=int, help='Whether to enable RNNs for the dynamics model')
+@click.option('--use_policy_rnn', default=1, type=int, help='Whether the policy has a GRU (0: feed-forward, for PPO and SAC: the CNN features go straight to the policy and value heads, and the memories stay at zero in the buffers and trajectory files). Saved with the checkpoints: pass it again at every step of a run. A reward model cannot read the agent\'s memories then: it needs --rm_own_memories=1 (PPO), --rm_encoder=none or --use_model_rnn=0; --rm_init_from_rl needs --use_model_rnn=0. RND, NGU and NovelD with --rnd_use_policy_emb=1 read the CNN features')
 @click.option('--latents_dim', default=256, type=int, help='Dimensions of latent features in policy/value nets\' MLPs')
 @click.option('--model_latents_dim', default=256, type=int, help='Dimensions of latent features in the dynamics model\'s MLP')
-@click.option('--policy_cnn_type', default=0, type=int, help='CNN Structure ([0-2] from small to large, [-1] for tabular observations)')
+@click.option('--policy_cnn_type', default=0, type=int, help='CNN Structure ([0-2] from small to large, [-1] for tabular observations; on 84x84 Atari frames use 1: type 0 keeps their full resolution and can need tens of GB with a reward model)')
 @click.option('--policy_mlp_layers', default=1, type=int, help='Number of latent layers used in the policy\'s MLP')
 @click.option('--policy_cnn_norm', default='BatchNorm', type=str, help='Normalization type for policy/value nets\' CNN')
 @click.option('--policy_mlp_norm', default='BatchNorm', type=str, help='Normalization type for policy/value nets\' MLP')
 @click.option('--policy_gru_norm', default='NoNorm', type=str, help='Normalization type for policy/value nets\' GRU')
-@click.option('--model_cnn_type', default=0, type=int, help='CNN Structure ([0-2] from small to large)')
+@click.option('--model_cnn_type', default=0, type=int, help='CNN Structure ([0-2] from small to large; on 84x84 Atari frames use 1: type 0 keeps their full resolution and can need tens of GB with a reward model)')
 @click.option('--model_mlp_layers', default=1, type=int, help='Number of latent layers used in the model\'s MLP')
 @click.option('--model_cnn_norm', default='BatchNorm', type=str, help='Normalization type for the dynamics model\'s CNN')
 @click.option('--model_mlp_norm', default='BatchNorm', type=str, help='Normalization type for the dynamics model\'s MLP')
@@ -387,12 +403,15 @@ def train(config):
 @click.option('--log_dsc_verbose', default=0, type=int, help='Whether to record the discriminator loss for each action')
 @click.option('--env_render', default=0, type=int, help='Whether to render games in human mode')
 @click.option('--use_status_predictor', default=0, type=int, help='Whether to train status predictors for analysis (MiniGrid only)')
+@click.option('--eval_freq', default=0, type=int, help='Evaluate the agent every X env steps, at the end of the first rollout past each multiple of X, in envs of its own (eval.csv in the log dir, true returns; 0: off)')
+@click.option('--eval_episodes', default=10, type=int, help='Episodes of each evaluation (--eval_freq), split evenly over --num_processes envs')
+@click.option('--checkpoint_freq', default=0, type=int, help='Save the agent every X env steps, at the end of the first rollout past each multiple of X, in periodic_models/ of the log dir (0: off). With SAC, each one also saves the replay buffer unless --save_replay_buffer=0')
 def main(
-    algo, run_id, redraw, group_name, exp_group_name, log_dir, total_steps, pretrain_percentage, features_dim, model_features_dim, learning_rate, model_learning_rate,
+    algo, run_id, redraw, group_name, wandb_entity, exp_group_name, log_dir, total_steps, pretrain_percentage, features_dim, model_features_dim, learning_rate, model_learning_rate,
     num_processes, batch_size, n_steps, env_source, game_name, project_name, can_see_walls, fully_obs,
-    image_noise_scale, procgen_mode, procgen_num_threads, log_explored_states, fixed_seed,
+    image_noise_scale, procgen_mode, procgen_num_threads, log_explored_states, fixed_seed, max_episode_steps,
     gamma, max_grad_norm, rm_rew_norm, rm_rew_momentum,
-    reward_learning_frequency, merge_rm_true_rew, episode_num, preference_buffer_capacity, sampling_strategy, rm_init_from_rl, rm_own_memories, rm_transition, pair_num,
+    reward_learning_frequency, merge_rm_true_rew, episode_num, preference_buffer_capacity, sampling_strategy, rm_init_from_rl, rm_own_memories, rm_transition, rm_retrain, pair_num,
     max_feedback, query_candidates, kcenter_features, teacher_episode_length, teacher_segment_length, teacher_tie,
     teacher_beta, teacher_gamma, teacher_eps_mistake, teacher_eps_skip, teacher_eps_equal,
     teacher_thres_equal, curr_iter, train_for,
@@ -400,22 +419,30 @@ def main(
     ext_rew_coef, ext_rew_pretrain_coef, rm_rew_coef, int_rew_coef, int_rew_source, int_rew_norm, int_rew_momentum, int_rew_decay,
     int_rew_eps, int_rew_clip, aegis_nov_exp_mem_capacity, aegis_knn_k, aegis_dst_momentum,
     dsc_obs_queue_len, icm_forward_loss_coef, ngu_knn_k, ngu_use_rnd, ngu_dst_momentum, rnd_use_policy_emb,
-    rnd_err_norm, rnd_err_momentum, use_model_rnn, latents_dim, model_latents_dim, policy_cnn_type, policy_mlp_layers,
+    rnd_err_norm, rnd_err_momentum, state_entropy_k, state_entropy_capacity, use_model_rnn, use_policy_rnn, latents_dim, model_latents_dim, policy_cnn_type, policy_mlp_layers,
     policy_cnn_norm, policy_mlp_norm, policy_gru_norm, model_cnn_type, model_mlp_layers, model_cnn_norm, model_mlp_norm,
     model_gru_norm, activation_fn, cnn_activation_fn, gru_layers, optimizer, optim_eps, adam_beta1, adam_beta2,
     rmsprop_alpha, rmsprop_momentum, write_local_logs, enable_plotting, plot_interval, plot_colormap, record_video,
-    rec_interval, video_length, log_dsc_verbose, env_render, use_status_predictor, **algo_options
+    rec_interval, video_length, log_dsc_verbose, env_render, use_status_predictor, eval_freq, eval_episodes,
+    checkpoint_freq, **algo_options
 ):
     set_random_seed(run_seed(run_id, redraw), using_cuda=True)
     args = locals().items()
     config = TrainingConfig()
     for k, v in args: setattr(config, k, v)
     set_config_options(config, algo_options)
+    options = dict(args)
+    check_policy_rnn(config)
 
     config.init_env_name(game_name, project_name)
+    # Before the log dir: a refused run leaves nothing there, and the run's YAML has the loss that runs
+    config.rm_design = rm_design_of(config)
+    options['algo_options']['rm_loss'] = config.rm_loss
     config.init_meta_info()
     config.init_logger()
     config.init_values()
+
+    write_run_config(config, options, 'train')
 
     train(config)
 

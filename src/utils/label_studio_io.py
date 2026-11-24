@@ -5,7 +5,13 @@ import logging
 
 PORT=6009
 WEBHOOK_PORT = 8080
+# The Label Studio bridge (video_pipeline.py --bridge_url)
 BRIDGE_URL = f"http://localhost:{PORT}"
+
+
+def set_bridge_url(url: str) -> None:
+    global BRIDGE_URL
+    BRIDGE_URL = url.rstrip('/')
 
 # 1. Create the global event flag that freezes/unfreezes your pipeline
 labeling_completed_event = threading.Event()

@@ -7,14 +7,17 @@ from src.utils.enum_types import XplainMethod
 from captum.attr import (
     Saliency, InputXGradient, GuidedBackprop, Deconvolution,
     IntegratedGradients, DeepLift, GradientShap, DeepLiftShap,
-    LayerGradCam, NoiseTunnel, LayerAttribution, LRP
+    LayerGradCam, NoiseTunnel, LayerAttribution
 )
 
 class PPONetworkWrapper(nn.Module):
     def __init__(self, sb3_model, explain_model='value'):
         super(PPONetworkWrapper, self).__init__()
-        # Store the SB3 model as a submodule so Captum can find its layers
         self.sb3_model = sb3_model
+        # The SB3 model is not an nn.Module, so its policy is registered here: Guided Backprop, Deconvolution,
+        # DeepLIFT and DeepLIFT SHAP find the layers whose gradients they change among the wrapper's submodules,
+        # and without it they silently return the plain gradient or InputXGradient
+        self.policy = sb3_model.policy
         self.explain_model = explain_model
         
     def forward(self, obs_in, policy_mems_in, actions_in=None):
@@ -51,7 +54,22 @@ class SACNetworkWrapper(PPONetworkWrapper):
             return policy.action_dist.proba_distribution(mean_actions, log_std).log_prob(actions_in.float())
         else:
             raise ValueError(f"Unsupported explanation model: {self.explain_model}")
-         
+
+def gradcam_layer(model, target_layer=-2):
+    """
+    The layer GradCAM explains: `target_layer` of the encoder's `cnn` (by default the activation after its last
+    convolution), or else the encoder's last convolution (IMPALA).
+    """
+    extractor = model.policy.features_extractor
+    cnn = getattr(extractor, 'cnn', None)
+    if isinstance(cnn, nn.Sequential):
+        return cnn[target_layer]
+    convs = [module for module in extractor.modules() if isinstance(module, nn.Conv2d)]
+    if not convs:
+        raise ValueError(f"GradCAM needs a convolutional encoder, and {type(extractor).__name__} has no convolution")
+    return convs[-1]
+
+
 def fetch_captum_explainer(enum_method, wrapper, model=None, kwargs=None):
     kwargs = kwargs or {}
     if enum_method == XplainMethod.Saliency:
@@ -65,7 +83,10 @@ def fetch_captum_explainer(enum_method, wrapper, model=None, kwargs=None):
     elif enum_method == XplainMethod.Deconvolution:
         return Deconvolution(wrapper)
     elif enum_method == XplainMethod.LRP:
-        return LRP(wrapper)
+        # Captum's LRP needs a rule for every layer it meets, and Captum has none for the flatten, norm and GRU
+        # layers of these networks
+        raise ValueError("LRP is not supported: Captum has no LRP rules for some layers of Themis2's networks "
+                         "(flatten, norm and GRU layers)")
     elif enum_method == XplainMethod.IntegratedGradients:
         return IntegratedGradients(wrapper)
     elif enum_method == XplainMethod.SmoothIntegratedGradients:
@@ -77,9 +98,7 @@ def fetch_captum_explainer(enum_method, wrapper, model=None, kwargs=None):
     elif enum_method == XplainMethod.DeepLiftShap:
         return DeepLiftShap(wrapper)
     elif enum_method == XplainMethod.GradCAM:
-        target_layer_num = kwargs.get('target_layer', -2)
-        target_layer = model.policy.features_extractor.cnn[target_layer_num]
-        return LayerGradCam(wrapper, target_layer)
+        return LayerGradCam(wrapper, gradcam_layer(model, kwargs.get('target_layer', -2)))
     else:
         raise ValueError(f"Unsupported explanation method: {enum_method}")
 

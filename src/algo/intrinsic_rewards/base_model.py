@@ -207,6 +207,9 @@ class IntrinsicRewardBaseModel(nn.Module):
         if self.rnd_use_policy_emb:
             with th.no_grad():
                 cnn_embs = self._get_cnn_embeddings(obs, module=self.policy_cnn)
+                if not self.policy_rnns:
+                    # A feed-forward policy (--use_policy_rnn=0): the CNN features are what its heads read
+                    return cnn_embs, None
                 if self.use_model_rnn:
                     gru_mems = self._get_rnn_embeddings(mems, cnn_embs, self.policy_rnns)
                     rnn_embs = th.squeeze(gru_mems[:, -1, :])

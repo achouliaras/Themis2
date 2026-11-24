@@ -12,11 +12,12 @@ from src.algo.intrinsic_rewards.plain_forward import PlainForwardModel
 from src.algo.intrinsic_rewards.plain_inverse import PlainInverseModel
 from src.algo.intrinsic_rewards.aegis import AEGIS
 from src.algo.intrinsic_rewards.rnd import RNDModel
+from src.algo.intrinsic_rewards.state_entropy import StateEntropyModel
 from src.algo.common_models.mlp_extractors import MlpFeaturesExtractor, build_latent_mlp, \
     get_features_extractor_for_obs
 from src.algo.common_models.gru_cell import CustomGRUCell
 from src.algo.common_models.mlps import *
-from src.algo.ppo_model import PPOModel
+from src.algo.ppo_model import PPOModel, check_int_rew_model_sizes
 from src.utils.common_func import init_module_with_name
 from src.utils.enum_types import ModelType, NormType
 
@@ -37,7 +38,7 @@ LOG_STD_MIN = -20
 
 # Intrinsic reward models that do not condition on actions,
 # and hence also support continuous action spaces
-ACTION_FREE_INT_REW_MODELS = [ModelType.NoModel, ModelType.RND, ModelType.NovelD]
+ACTION_FREE_INT_REW_MODELS = [ModelType.NoModel, ModelType.RND, ModelType.NovelD, ModelType.StateEntropy]
 
 
 class SACActorHead(nn.Module):
@@ -122,9 +123,10 @@ class SACModel(BasePolicy):
     """
     Soft Actor-Critic policy for both discrete and continuous action spaces.
 
-    The CNN + GRU encoder is the same as `PPOModel`'s and is shared by the actor and
-    the critics. It is trained by the critic loss only; the actor receives detached
-    features. The target critic keeps its own copy of the encoder.
+    The CNN + GRU encoder is the same as `PPOModel`'s (with `use_policy_rnn=0`, the CNN
+    alone) and is shared by the actor and the critics. It is trained by the critic loss
+    only; the actor receives detached features. The target critic keeps its own copy of
+    the encoder.
     """
     def __init__(
         self,
@@ -175,6 +177,9 @@ class SACModel(BasePolicy):
         aegis_nov_exp_mem_capacity: int = 0,
         aegis_knn_k: int = 5,
         aegis_dst_momentum: float = -1,
+        state_entropy_k: int = 5,
+        state_entropy_capacity: int = 10000,
+        use_policy_rnn: int = 1,
     ):
         assert not use_sde, "gSDE is not supported by SACModel"
         assert isinstance(action_space, (spaces.Discrete, spaces.Box)), \
@@ -210,6 +215,7 @@ class SACModel(BasePolicy):
         self.policy_gru_cell = GRUCell if self.policy_gru_norm == NormType.NoNorm else CustomGRUCell
         self.model_gru_cell = GRUCell if self.model_gru_norm == NormType.NoNorm else CustomGRUCell
         self.use_model_rnn = use_model_rnn
+        self.use_policy_rnn = use_policy_rnn
         self.icm_forward_loss_coef = icm_forward_loss_coef
         self.ngu_knn_k = ngu_knn_k
         self.ngu_dst_momentum = ngu_dst_momentum
@@ -220,6 +226,8 @@ class SACModel(BasePolicy):
         self.dsc_obs_queue_len = dsc_obs_queue_len
         self.log_dsc_verbose = log_dsc_verbose
         self.aegis_nov_exp_mem_capacity = aegis_nov_exp_mem_capacity
+        self.state_entropy_k = state_entropy_k
+        self.state_entropy_capacity = state_entropy_capacity
 
         features_extractor_class, features_extractor_kwargs = get_features_extractor_for_obs(
             observation_space, features_extractor_class, features_extractor_kwargs)
@@ -268,9 +276,9 @@ class SACModel(BasePolicy):
         self.features_extractor = self.make_features_extractor()
         self.features_dim = self.features_extractor.features_dim
 
-        # Build RNNs
+        # Build RNNs (`gru_layers` also sizes the model's RNNs, and the memories in the buffers)
         self.policy_rnns = []
-        for l in range(self.gru_layers):
+        for l in range(self.gru_layers if self.use_policy_rnn else 0):
             name = f'policy_rnn_layer_{l}'
             setattr(self, name, self.policy_gru_cell(**self.policy_rnn_kwargs))
             self.policy_rnns.append(getattr(self, name))
@@ -287,7 +295,7 @@ class SACModel(BasePolicy):
             self.actor: 'actor',
             self.critic: 'critic',
         }
-        for l in range(self.gru_layers):
+        for l in range(len(self.policy_rnns)):
             name = f'policy_rnn_layer_{l}'
             module = getattr(self, name)
             module_names.update({module: name})
@@ -301,7 +309,7 @@ class SACModel(BasePolicy):
         # Target copies of the encoder and critic heads
         self.features_extractor_target = copy.deepcopy(self.features_extractor)
         self.policy_rnns_target = []
-        for l in range(self.gru_layers):
+        for l in range(len(self.policy_rnns)):
             name = f'policy_rnn_target_layer_{l}'
             setattr(self, name, copy.deepcopy(self.policy_rnns[l]))
             self.policy_rnns_target.append(getattr(self, name))
@@ -335,6 +343,8 @@ class SACModel(BasePolicy):
                 )
             # Action-free models only read `action_space.n` when being constructed
             int_rew_action_space = spaces.Discrete(1)
+        check_int_rew_model_sizes(self.int_rew_source, self.rnd_use_policy_emb, self.ngu_use_rnd,
+                                  self.dim_policy_features, self.dim_model_features)
 
         int_rew_model_kwargs = dict(
             observation_space=self.observation_space,
@@ -417,6 +427,11 @@ class SACModel(BasePolicy):
                 policy_cnn=self.features_extractor,
                 policy_rnns=self.policy_rnns,
             )
+        if self.int_rew_source == ModelType.StateEntropy:
+            self.int_rew_model = StateEntropyModel(
+                state_entropy_k=self.state_entropy_k,
+                state_entropy_capacity=self.state_entropy_capacity,
+            )
 
     def critic_modules(self) -> List[nn.Module]:
         return [self.features_extractor, *self.policy_rnns, self.critic]
@@ -456,6 +471,9 @@ class SACModel(BasePolicy):
         else:
             features_extractor, policy_rnns = self.features_extractor, self.policy_rnns
         curr_features = features_extractor(obs)
+        if not self.use_policy_rnn:
+            # Feed-forward: the memories stay at zero, in the shape that the buffers and trajectory files keep
+            return curr_features, mem
         memories = self._get_rnn_embeddings(mem, curr_features, policy_rnns)
         features = memories[:, -1, :]
         return features, memories

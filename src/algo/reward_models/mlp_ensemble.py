@@ -1,15 +1,52 @@
 import contextlib
-from typing import Type, Tuple, Optional, Dict, Any
+from typing import Type, Tuple, Optional, Dict, Any, List
 from src.algo.reward_models.base_reward_model import BaseRewardModel
 from gymnasium import spaces
 
+import numpy as np
 import torch as th
 from torch import Tensor, nn
 import torch.nn.functional as F
+from stable_baselines3.common.preprocessing import get_flattened_obs_dim, preprocess_obs
 from stable_baselines3.common.torch_layers import NatureCNN, BaseFeaturesExtractor
 from stable_baselines3.common.utils import obs_as_tensor
+from src.utils.common_func import init_module_with_name
 from src.utils.enum_types import NormType
-from src.algo.reward_models.mlps import RewardMemberModel
+from src.algo.reward_models.mlps import MemberEncoder, RewardMemberModel
+
+# The design of the ensemble (the first of each is the default, every reward model before them):
+#   encoder        one CNN + GRU for all the members, one per member, or none (an MLP per member on the flattened
+#                  observation and the action, as B-Pref)
+#   member data    one batch for all the members, or each member's own: all the pairs in its own order (B-Pref's
+#                  permutations) or |D| pairs drawn with replacement once per training call (the data sampling of
+#                  Christiano et al.; they also normalise each predictor before averaging, while `_mean_reward` does not)
+#   loss           one BCE on the members' mean return, or the mean or (as B-Pref) the sum of the members' BCEs
+#   member update  one optimizer step after all the members' losses, or one after each member's, in a fixed order or
+#                  in a new random order at every batch
+RM_ENCODERS = ("shared", "separate", "none")
+RM_MEMBER_DATA = ("same", "shuffled", "bootstrap")
+RM_LOSSES = ("mean_return", "member_mean", "member_sum")
+RM_UPDATES = ("joint", "sequential", "sequential_random")
+
+
+def check_ensemble_design(encoder: str = "shared", member_data: str = "same", loss: str = "mean_return",
+                          update: str = "joint", own_memories: bool = False, transition: bool = False) -> None:
+    """Raises for a design of the ensemble that it does not have or that does not go together."""
+    for name, value, choices in (("encoder", encoder, RM_ENCODERS), ("member data", member_data, RM_MEMBER_DATA),
+                                 ("loss", loss, RM_LOSSES), ("update", update, RM_UPDATES)):
+        if value not in choices:
+            raise ValueError(f"Unknown reward model {name} '{value}': one of {', '.join(choices)}")
+    if loss == "mean_return" and member_data != "same":
+        raise ValueError(f"--rm_member_data={member_data} gives each member its own batches, but --rm_loss=mean_return "
+                         f"is one loss on the members' mean return: use --rm_loss=member_mean or member_sum")
+    if loss == "mean_return" and update != "joint":
+        raise ValueError(f"--rm_update={update} updates after each member's loss, but --rm_loss=mean_return is one loss "
+                         f"on the members' mean return: use --rm_loss=member_mean or member_sum")
+    if encoder == "none" and (own_memories or transition):
+        raise ValueError("--rm_encoder=none has no GRU to carry --rm_own_memories=1 and no CNN features for "
+                         "--rm_transition=1: it reads each step's raw observation and action. Drop them, or use "
+                         "another --rm_encoder")
+
 
 class MLPEnsemble(BaseRewardModel):
     def __init__(
@@ -37,6 +74,10 @@ class MLPEnsemble(BaseRewardModel):
         own_memories: bool = False,
         transition: bool = False,
         member_loss: bool = False,
+        member_sum: bool = False,
+        encoder: str = "shared",
+        member_data: str = "same",
+        member_update: str = "joint",
     ):
         super().__init__(observation_space, action_space, activation_fn, normalize_images,
             optimizer_class, optimizer_kwargs, max_grad_norm, model_learning_rate,
@@ -44,6 +85,15 @@ class MLPEnsemble(BaseRewardModel):
             model_features_dim, model_latents_dim, model_mlp_norm, model_cnn_norm,
             model_gru_norm, use_model_rnn, model_mlp_layers, gru_layers)
         self.ensemble_size = ensemble_size
+        member_sum = bool(member_sum)
+        design_loss = "member_sum" if member_sum else "member_mean" if member_loss else "mean_return"
+        check_ensemble_design(encoder, member_data, design_loss, member_update, own_memories, transition)
+        self.encoder = encoder
+        self.member_data = member_data
+        self.member_update = member_update
+        if encoder == "none":
+            # No GRU, whatever --use_model_rnn says (its default is on): the agent's memories are not read
+            self.use_model_rnn = 0
         # With its own memories, the reward model's GRU runs over each trajectory from zero memories at the episode
         # start (`rm_memories_of_trajectories`, `r_hat_and_memories`), instead of taking the RL agent's memories
         if own_memories and not use_model_rnn:
@@ -55,7 +105,10 @@ class MLPEnsemble(BaseRewardModel):
         self.transition = bool(transition)
         # With member_loss, each member is trained on its own preference loss (as B-Pref's ensemble; the loss is the
         # mean of the members'), instead of one loss on the members' mean return, which fits only their mean
-        self.member_loss = bool(member_loss)
+        # (member_loss stays set with member_sum, so that all that reads it treats both alike)
+        self.member_loss = bool(member_loss) or member_sum
+        # With member_sum, the loss is the sum of the members' (as B-Pref's ensemble), not their mean
+        self.member_sum = member_sum
 
         self._build()
         self._init_modules()
@@ -66,12 +119,22 @@ class MLPEnsemble(BaseRewardModel):
 
     def _build(self) -> None:
         # Build CNN and RNN
-        super()._build()
+        if self.encoder == "shared":
+            super()._build()
+        elif self.encoder == "separate":
+            self.member_encoders = nn.ModuleList()
+            for _ in range(self.ensemble_size):
+                rnns = [self.model_gru_cell(**self.model_rnn_kwargs) for _ in range(self.gru_layers)] \
+                    if self.use_model_rnn else []
+                self.member_encoders.append(MemberEncoder(self._new_cnn(), rnns))
+        # Without an encoder, each member reads the flattened observation in place of the embedding
+        member_inputs = get_flattened_obs_dim(self.observation_space) if self.encoder == "none" \
+            else self.model_features_dim
 
         self.ensemble_nn = nn.ModuleList()
         for i in range(self.ensemble_size):
             member = RewardMemberModel(
-                model_features_dim=self.model_features_dim,
+                model_features_dim=member_inputs,
                 model_latents_dim=self.model_latents_dim,
                 activation_fn=self.activation_fn,
                 action_num=self.action_num,
@@ -81,16 +144,43 @@ class MLPEnsemble(BaseRewardModel):
             )
             self.ensemble_nn.append(member)
 
+    def _init_modules(self) -> None:
+        if self.encoder == "shared":
+            return super()._init_modules()
+        # The name seeds a module's weights (`init_module_with_name`): each encoder has its own
+        encoders = self.member_encoders if self.encoder == "separate" else []
+        module_names = {encoder.cnn: f'model_cnn_extractor_{k}' for k, encoder in enumerate(encoders)}
+        module_names.update({member: f'model_mlp_{i}' for i, member in enumerate(self.ensemble_nn)})
+        for k, encoder in enumerate(encoders):
+            module_names.update({rnn: f'model_rnn_layer_{l}_{k}' for l, rnn in enumerate(encoder.rnns)})
+        for module, name in module_names.items():
+            init_module_with_name(name, module)
+
+    def _encoders(self) -> List[Tuple[nn.Module, List[nn.Module]]]:
+        # The CNN and GRU layers of each encoder: one shared, one per member, or none
+        if self.encoder == "shared":
+            return [(self.model_cnn_extractor, self.model_rnns)]
+        if self.encoder == "separate":
+            return [(encoder.cnn, encoder.rnns) for encoder in self.member_encoders]
+        return []
+
+    def _encoder_of(self, member: Optional[int]) -> Tuple[nn.Module, List[nn.Module]]:
+        # The CNN and GRU layers that a member reads (any member, with a shared encoder)
+        if self.encoder == "separate":
+            return self._encoders()[member]
+        return self._encoders()[0]
+
     def _zero_transition_weights(self) -> None:
         for member in self.ensemble_nn:
             if member.transition_dim:
                 member.zero_transition_weights()
 
     def init_encoder_from_rl_policy(self, rl_policy) -> None:
-        self.model_cnn_extractor.load_state_dict(rl_policy.features_extractor.state_dict())
-        if self.use_model_rnn:
-            for i, module in enumerate(self.model_rnns):
-                self.model_rnns[i].load_state_dict(rl_policy.policy_rnns[i].state_dict())
+        for cnn, rnns in self._encoders():
+            cnn.load_state_dict(rl_policy.features_extractor.state_dict())
+            if self.use_model_rnn:
+                for i, module in enumerate(rnns):
+                    rnns[i].load_state_dict(rl_policy.policy_rnns[i].state_dict())
 
     @staticmethod
     def _rl_heads(rl_policy, source: str) -> Tuple[nn.Sequential, Optional[nn.Linear]]:
@@ -109,15 +199,19 @@ class MLPEnsemble(BaseRewardModel):
     def init_from_rl_model(self, rl_policy, source: str) -> None:
         """
         Starts the reward model from a trained RL agent ('jump-starting' the RM, as RMs for LLMs start from the
-        policy model): the encoder (CNN and GRU) of the agent, and the hidden layers of its policy or value network
-        (`source`) in every ensemble member. With 'value' (PPO), the output layer is the value head too, so that each
-        member starts from V(s) plus the action term of its first layer, which keeps its own random initialisation
-        (otherwise identical members would get identical gradients and stay identical). The encoder is frozen. The
-        transition columns of a transition-aware model stay at zero, so that its members start as without them.
+        policy model): the encoder (CNN and GRU, or the CNN when neither has a GRU) of the agent, and the hidden layers
+        of its policy or value network (`source`) in every ensemble member. With 'value' (PPO), the output layer is the
+        value head too, so that each member starts from V(s) plus the action term of its first layer, which keeps its
+        own random initialisation (otherwise identical members would get identical gradients and stay identical). The
+        encoder is frozen (with separate encoders, all of them, each a copy of the agent's). The transition columns of a
+        transition-aware model stay at zero, so that its members start as without them.
         """
         if source not in ('policy', 'value'):
             raise ValueError(f"Unknown RL model to start the reward model from: '{source}' (expected 'policy' or 'value')")
-        if not self.use_model_rnn:
+        if self.encoder == "none":
+            raise ValueError("--rm_encoder=none has no encoder to start from the RL agent: the agent's layers take the "
+                             "outputs of its GRU, not raw observations")
+        if not self.use_model_rnn and getattr(rl_policy, 'use_policy_rnn', 1):
             raise ValueError("Starting the reward model from the RL agent needs use_model_rnn=1: the agent's policy and "
                              "value layers take the outputs of its GRU, not its CNN features")
         self.init_encoder_from_rl_policy(rl_policy)
@@ -153,24 +247,26 @@ class MLPEnsemble(BaseRewardModel):
         if getattr(self, '_encoders_frozen', False):
             # A frozen encoder also keeps the statistics of its normalisation layers (in train mode, BatchNorm would
             # normalise with each batch's statistics and overwrite the running ones)
-            self.model_cnn_extractor.eval()
-            if self.use_model_rnn:
-                for rnn in self.model_rnns:
-                    rnn.eval()
+            for cnn, rnns in self._encoders():
+                cnn.eval()
+                if self.use_model_rnn:
+                    for rnn in rnns:
+                        rnn.eval()
         return self
 
     def freeze_encoders(self) -> None:
         self._encoders_frozen = True
         self.train(self.training)
-        # Freeze the CNN encoder weights
-        for param in self.model_cnn_extractor.parameters():
-            param.requires_grad = False
+        for cnn, rnns in self._encoders():
+            # Freeze the CNN encoder weights
+            for param in cnn.parameters():
+                param.requires_grad = False
 
-        # Freeze the RNN weights (if applicable)
-        if self.use_model_rnn:
-            for rnn in self.model_rnns:
-                for param in rnn.parameters():
-                    param.requires_grad = False
+            # Freeze the RNN weights (if applicable)
+            if self.use_model_rnn:
+                for rnn in rnns:
+                    for param in rnn.parameters():
+                        param.requires_grad = False
             
     
     @property
@@ -195,27 +291,33 @@ class MLPEnsemble(BaseRewardModel):
         next_obs: Optional[Tensor] = None,
         next_valid: Optional[Tensor] = None,
         with_deltas: bool = False,
+        member: Optional[int] = None,
     ):
         """
         The CNN embeddings of `curr_obs`, the GRU's output after them and the memories after the step (both None
         without RNN), and with `with_deltas` the change of the CNN features over each step (else None), see
-        `_get_cnn_embeddings_and_deltas`.
+        `_get_cnn_embeddings_and_deltas`. With separate encoders, those of `member`. Without an encoder, the
+        flattened observations take the place of the CNN embeddings.
         """
         if not isinstance(curr_obs, Tensor):
             curr_obs = obs_as_tensor(curr_obs, device)
+        if self.encoder == "none":
+            obs = preprocess_obs(curr_obs, self.observation_space, normalize_images=self.normalize_images)
+            return obs.flatten(start_dim=1), None, None, None
 
+        cnn, rnns = self._encoder_of(member)
         deltas = None
         with self._encoder_grad_context():
             # Get CNN embeddings
             if with_deltas:
-                curr_cnn_embs, deltas = self._get_cnn_embeddings_and_deltas(curr_obs, next_obs, next_valid)
+                curr_cnn_embs, deltas = self._get_cnn_embeddings_and_deltas(curr_obs, next_obs, next_valid, cnn)
             else:
-                curr_cnn_embs = self._get_cnn_embeddings(curr_obs)
+                curr_cnn_embs = self._get_cnn_embeddings(curr_obs, cnn)
 
         # If RNN enabled
         if self.use_model_rnn:
             with self._encoder_grad_context():
-                curr_mems = self._get_rnn_embeddings(last_mems, curr_cnn_embs, self.model_rnns)
+                curr_mems = self._get_rnn_embeddings(self._memories_of(last_mems, member), curr_cnn_embs, rnns)
                 # curr_rnn_embs = th.squeeze(curr_mems[:, -1, :]) # Worked for training, but not for evaluation with batch size 1
                 curr_rnn_embs = curr_mems[:, -1, :]
             return curr_cnn_embs, curr_rnn_embs, curr_mems, deltas
@@ -223,8 +325,15 @@ class MLPEnsemble(BaseRewardModel):
         # If RNN disabled
         return curr_cnn_embs, None, None, deltas
 
+    @staticmethod
+    def _memories_of(last_mems: Optional[Tensor], member: Optional[int]) -> Optional[Tensor]:
+        # Separate encoders with their own memories carry them per member, [n, members, layers, dim]; the agent's
+        # memories, [n, layers, dim], go to every member
+        return last_mems[:, member] if last_mems is not None and last_mems.dim() == 4 else last_mems
+
     def _get_cnn_embeddings_and_deltas(self, curr_obs: Tensor, next_obs: Optional[Tensor],
-                                       next_valid: Optional[Tensor]) -> Tuple[Tensor, Tensor]:
+                                       next_valid: Optional[Tensor],
+                                       cnn: Optional[nn.Module] = None) -> Tuple[Tensor, Tensor]:
         """
         The CNN embeddings of `curr_obs`, and the change of the CNN features over each step, cnn(next_obs) -
         cnn(curr_obs), which is 0 where `next_valid` is False: where the next observation is not the step's outcome
@@ -243,7 +352,7 @@ class MLPEnsemble(BaseRewardModel):
         else:
             next_valid = th.as_tensor(next_valid, device=curr_obs.device).to(th.bool).reshape(n_steps)
         # (in float: preprocess_obs gives a float CNN input whatever the observations' dtype)
-        cnn_embs = self._get_cnn_embeddings(th.cat([curr_obs.float(), next_obs[next_valid].float()], dim=0))
+        cnn_embs = self._get_cnn_embeddings(th.cat([curr_obs.float(), next_obs[next_valid].float()], dim=0), cnn)
         curr_cnn_embs = cnn_embs[:n_steps]
         deltas = th.zeros_like(curr_cnn_embs)
         deltas[next_valid] = cnn_embs[n_steps:] - curr_cnn_embs[next_valid]
@@ -258,53 +367,65 @@ class MLPEnsemble(BaseRewardModel):
         # `next_obs`, `next_valid`: the observation after the step, and whether it is the step's outcome (False where
         # an episode ended and the VecEnv returned the next episode's reset observation); a transition-aware reward
         # model needs them, others ignore them
-        curr_cnn_embs, curr_rnn_embs, _, deltas = self._embed(curr_obs, last_mems, next_obs=next_obs,
-                                                              next_valid=next_valid, with_deltas=self.transition)
-        curr_embs = curr_rnn_embs if self.use_model_rnn else curr_cnn_embs
-        return self._r_hat_of_embeddings(curr_embs, curr_act, get_disagreement, deltas)
+        return self._mean_reward(self.r_hat_members(curr_obs, curr_act, last_mems, next_obs, next_valid),
+                                 get_disagreement)
 
     def r_hat_and_memories(self, curr_obs: Tensor, curr_act: Tensor, last_rm_mems: Tensor,
                            next_obs: Optional[Tensor] = None,
                            next_valid: Optional[Tensor] = None, get_disagreement: bool = False) -> Tuple[Tensor, Tensor]:
         """Rewards of one step of a reward model with its own memories, and its memories after the step (with
-        `get_disagreement`, the rewards are (r_hat, disagreement) as in `r_hat`)."""
+        `get_disagreement`, the rewards are (r_hat, disagreement) as in `r_hat`). With separate encoders, each member
+        has its own memories: [n, members, layers, dim]."""
+        if self.encoder == "separate":
+            embedded = [self._embed(curr_obs, last_rm_mems, next_obs=next_obs, next_valid=next_valid,
+                                    with_deltas=self.transition, member=k) for k in range(self.ensemble_size)]
+            r_hat_all = th.stack([m(embs[1], curr_act, embs[3]) for m, embs in zip(self.ensemble_nn, embedded)])
+            return self._mean_reward(r_hat_all, get_disagreement), th.stack([embs[2] for embs in embedded], dim=1)
         _, curr_rnn_embs, curr_mems, deltas = self._embed(curr_obs, last_rm_mems, next_obs=next_obs,
                                                           next_valid=next_valid, with_deltas=self.transition)
-        return self._r_hat_of_embeddings(curr_rnn_embs, curr_act, get_disagreement, deltas), curr_mems
+        r_hat_all = th.stack([m(curr_rnn_embs, curr_act, deltas) for m in self.ensemble_nn])
+        return self._mean_reward(r_hat_all, get_disagreement), curr_mems
 
     def next_memories(self, curr_obs: Tensor, last_mems: Tensor) -> Tensor:
         """The reward model's own memories after a step (from those before it)."""
+        if self.encoder == "separate":
+            return th.stack([self._embed(curr_obs, last_mems, member=k)[2] for k in range(self.ensemble_size)], dim=1)
         return self._get_embedding(curr_obs, last_mems)[2]
 
-    def init_memories(self, n: int, device: th.device) -> Tensor:
-        # The reward model's own memories at the start of an episode
-        return th.zeros((n, self.gru_layers, self.model_features_dim), dtype=th.float32, device=device)
+    def init_memories(self, n: int, device: th.device, member: Optional[int] = None) -> Tensor:
+        # The reward model's own memories at the start of an episode (with separate encoders, one set per member,
+        # unless they are those of `member`)
+        members = (self.ensemble_size,) if self.encoder == "separate" and member is None else ()
+        return th.zeros((n, *members, self.gru_layers, self.model_features_dim), dtype=th.float32, device=device)
 
-    def rm_memories_of_trajectories(self, curr_obs: Tensor, valid: Tensor) -> Tensor:
+    def rm_memories_of_trajectories(self, curr_obs: Tensor, valid: Tensor, member: Optional[int] = None) -> Tensor:
         """
         Memories of the reward model's own GRU before each step of padded trajectories [batch, steps, ...] that start
         at the beginning of an episode (`valid`: [batch, steps], False for the padding at the end): [batch, steps,
         gru_layers, model_features_dim]. Unless the encoder is frozen, gradients flow through the whole unroll.
+        With separate encoders: those of `member`, otherwise [batch, steps, members, gru_layers, model_features_dim].
         """
+        if self.encoder == "separate" and member is None:
+            return th.stack([self.rm_memories_of_trajectories(curr_obs, valid, k)
+                             for k in range(self.ensemble_size)], dim=2)
+        cnn, rnns = self._encoder_of(member)
         batch_size, n_steps = curr_obs.shape[:2]
         flat_valid = valid.reshape(batch_size * n_steps)
         with self._encoder_grad_context():
             flat_obs = curr_obs.reshape(batch_size * n_steps, *curr_obs.shape[2:])
             # Only the steps of the episodes go through the CNN (padding stays out of its batch statistics)
-            cnn_embs_valid = self._get_cnn_embeddings(flat_obs[flat_valid])
+            cnn_embs_valid = self._get_cnn_embeddings(flat_obs[flat_valid], cnn)
             cnn_embs = cnn_embs_valid.new_zeros((batch_size * n_steps, cnn_embs_valid.shape[-1]))
             cnn_embs[flat_valid] = cnn_embs_valid
             cnn_embs = cnn_embs.view(batch_size, n_steps, -1)
-            mems = self.init_memories(batch_size, cnn_embs.device)
+            mems = self.init_memories(batch_size, cnn_embs.device, member)
             all_mems = []
             for t in range(n_steps):
                 all_mems.append(mems)
-                mems = self._get_rnn_embeddings(mems, cnn_embs[:, t], self.model_rnns)
+                mems = self._get_rnn_embeddings(mems, cnn_embs[:, t], rnns)
         return th.stack(all_mems, dim=1)
 
-    def _r_hat_of_embeddings(self, curr_embs: Tensor, curr_act: Tensor, get_disagreement: bool = False,
-                             deltas: Optional[Tensor] = None):
-        r_hat_all = th.stack([m(curr_embs, curr_act, deltas) for m in self.ensemble_nn])
+    def _mean_reward(self, r_hat_all: Tensor, get_disagreement: bool = False):
         # The reward of a step is the members' mean output, unsquashed: it is what the preference loss sums over an
         # episode (`_get_training_losses`). A sigmoid per step would make every step's reward positive, so that
         # longer episodes would earn more, reversing a learned per-step cost.
@@ -316,23 +437,30 @@ class MLPEnsemble(BaseRewardModel):
 
 
     def r_hat_members(self, curr_obs: Tensor, curr_act: Tensor, last_mems: Optional[Tensor] = None,
-                      next_obs: Optional[Tensor] = None, next_valid: Optional[Tensor] = None) -> Tensor:
+                      next_obs: Optional[Tensor] = None, next_valid: Optional[Tensor] = None,
+                      member: Optional[int] = None) -> Tensor:
+        # The rewards of all the members, or of `member` alone (the others stay out of the forward pass)
+        if self.encoder == "separate" and member is None:
+            return th.cat([self.r_hat_members(curr_obs, curr_act, last_mems, next_obs, next_valid, k)
+                           for k in range(self.ensemble_size)])
         curr_cnn_embs, curr_rnn_embs, _, deltas = self._embed(curr_obs, last_mems, next_obs=next_obs,
-                                                              next_valid=next_valid, with_deltas=self.transition)
+                                                              next_valid=next_valid, with_deltas=self.transition,
+                                                              member=member)
         curr_embs = curr_rnn_embs if self.use_model_rnn else curr_cnn_embs
-        return th.stack([m(curr_embs, curr_act, deltas) for m in self.ensemble_nn])
+        members = self.ensemble_nn if member is None else [self.ensemble_nn[member]]
+        return th.stack([m(curr_embs, curr_act, deltas) for m in members])
 
     def _r_hat_members_of_steps(self, curr_obs: Tensor, curr_act: Tensor, last_mems: Optional[Tensor],
                                 valid: Optional[Tensor], next_obs: Optional[Tensor] = None,
-                                next_valid: Optional[Tensor] = None) -> Tensor:
+                                next_valid: Optional[Tensor] = None, member: Optional[int] = None) -> Tensor:
         # Rewards of the episode steps only: padding steps get 0 and do not pass through the network
         # (so they neither add to the episode returns nor enter the batch statistics of the normalisation layers)
         if valid is None:
-            return self.r_hat_members(curr_obs, curr_act, last_mems, next_obs, next_valid)
+            return self.r_hat_members(curr_obs, curr_act, last_mems, next_obs, next_valid, member)
         def steps(x):
             return x[valid] if x is not None else None
         r_hat_valid = self.r_hat_members(curr_obs[valid], curr_act[valid], steps(last_mems), steps(next_obs),
-                                         steps(next_valid))
+                                         steps(next_valid), member)
         r_hat = r_hat_valid.new_zeros((r_hat_valid.shape[0], valid.shape[0]) + r_hat_valid.shape[2:])
         r_hat[:, valid] = r_hat_valid
         return r_hat
@@ -355,29 +483,34 @@ class MLPEnsemble(BaseRewardModel):
             mask=mask,
         )
 
-    def _own_memories_of(self, steps: dict) -> Tensor:
+    def _own_memories_of(self, steps: dict, member: Optional[int] = None) -> Tensor:
         # The reward model's own memories over each trajectory, instead of those of the agent that produced it
         if steps["mask"] is None:
             raise ValueError("A reward model with its own memories needs the padding masks of the trajectories")
         batch_size, ep_len = steps["batch_size"], steps["ep_len"]
         obs = steps["obs"].view(batch_size, ep_len, *steps["obs"].shape[1:])
-        return self.rm_memories_of_trajectories(obs, steps["mask"].to(steps["obs"].device)).reshape(
-            batch_size * ep_len, self.gru_layers, -1)
+        mems = self.rm_memories_of_trajectories(obs, steps["mask"].to(steps["obs"].device), member)
+        return mems.reshape(batch_size * ep_len, *mems.shape[2:])
 
-    def _member_step_rewards(self, steps: dict) -> Tensor:
-        # Each member's reward of every step: [ensemble_size, batch_size, ep_len] (0 at the padding)
+    def _member_step_rewards(self, steps: dict, member: Optional[int] = None) -> Tensor:
+        # Each member's reward of every step: [ensemble_size, batch_size, ep_len] (0 at the padding); of `member`
+        # alone, the first dimension is 1
         r_hat = self._r_hat_members_of_steps(steps["obs"], steps["act"], steps["mems"], steps["valid"],
-                                             steps["next_obs"], steps["next_valid"])
-        return r_hat.view(self.ensemble_size, steps["batch_size"], steps["ep_len"])
+                                             steps["next_obs"], steps["next_valid"], member)
+        return r_hat.view(self.ensemble_size if member is None else 1, steps["batch_size"], steps["ep_len"])
+
+    def _steps_of(self, data) -> dict:
+        # The flattened steps of padded trajectories (a TrajectoryData, as one side of the pairs)
+        actions = data.actions.long().flatten() if isinstance(self.action_space, spaces.Discrete) else data.actions
+        return self._flatten_steps(data.curr_obs, actions, data.last_mems, data.mask, data.next_obs, data.next_valid,
+                                   data.curr_obs.device)
 
     def member_returns(self, data) -> Tensor:
         """
         Each member's return of padded trajectories (a TrajectoryData of [batch, steps, ...], as one side of the
         pairs): [ensemble_size, batch], the sums the preference loss compares (e.g. to score queries).
         """
-        actions = data.actions.long().flatten() if isinstance(self.action_space, spaces.Discrete) else data.actions
-        steps = self._flatten_steps(data.curr_obs, actions, data.last_mems, data.mask, data.next_obs, data.next_valid,
-                                    data.curr_obs.device)
+        steps = self._steps_of(data)
         if self.own_memories:
             steps["mems"] = self._own_memories_of(steps)
         return self._member_step_rewards(steps).sum(dim=2)
@@ -438,11 +571,82 @@ class MLPEnsemble(BaseRewardModel):
 
         # You can optionally regularize with it:
         # loss = main_loss + alpha * diversity_penalty
-        loss = loss_per_member.mean() if getattr(self, 'member_loss', False) else main_loss
+        loss = self._member_objective(loss_per_member) if getattr(self, 'member_loss', False) else main_loss
         return loss, loss_per_member, diversity_penalty
 
+    def _member_objective(self, loss_per_member: Tensor) -> Tensor:
+        return loss_per_member.sum() if getattr(self, 'member_sum', False) else loss_per_member.mean()
+
+    def _member_loss(self, member: int, traj_data) -> Tensor:
+        # One member's preference loss on a batch. The other members stay out of the forward pass, and a shared
+        # encoder goes forward again for each member, on its current weights and on the member's batch
+        steps1, steps2 = self._steps_of(traj_data.data1), self._steps_of(traj_data.data2)
+        if self.own_memories:
+            # (both sides' memories first, then both sides' rewards, as `_get_training_losses`)
+            steps1["mems"] = self._own_memories_of(steps1, member)
+            steps2["mems"] = self._own_memories_of(steps2, member)
+        returns1 = self._member_step_rewards(steps1, member).sum(dim=2)[0]  # [batch_size]
+        returns2 = self._member_step_rewards(steps2, member).sum(dim=2)[0]  # [batch_size]
+        return F.binary_cross_entropy_with_logits(returns2 - returns1, traj_data.labels, reduction='mean')
+
+    def _gradient_step(self, loss: Tensor) -> None:
+        # With gradients set to None, a parameter out of this loss's graph is left alone by the optimizer (Adam would
+        # move it on its momentum), and the norm clipped is that of this loss's gradients: of one member and the
+        # shared encoder in a sequential step, of all the members together otherwise
+        self.model_optimizer.zero_grad(set_to_none=True)
+        loss.backward()
+        th.nn.utils.clip_grad_norm_(self.parameters(), self.max_grad_norm)
+        self.model_optimizer.step()
+
+    def _update_order(self) -> List[int]:
+        # The order of the members' sequential updates (the random one is only drawn when selected)
+        if self.member_update == "sequential_random":
+            return np.random.permutation(self.ensemble_size).tolist()
+        return list(range(self.ensemble_size))
+
+    def _optimize_members(self, traj_data, stats_logger) -> None:
+        """
+        One batch of training with member-wise forward passes. `traj_data` is one batch for all the members, or a list
+        with each member's own (--rm_member_data). Joint: one optimizer step on all the members' losses (as B-Pref).
+        Sequential: for each member, a forward pass, its own loss (scaled as in the joint objective: 1 / K for the mean,
+        1 for the sum) and an optimizer step, so that the next member's forward reads the encoder this step moved.
+        The diversity is that of the updated members in eval mode on the first batch: the members do not share the
+        training forward passes (and in eval mode this pass leaves the normalisation layers' statistics alone).
+        """
+        batches = traj_data if isinstance(traj_data, list) else [traj_data] * self.ensemble_size
+        if self.member_update == "joint":
+            loss_per_member = th.stack([self._member_loss(k, batches[k]) for k in range(self.ensemble_size)])
+            self._gradient_step(self._member_objective(loss_per_member))
+        else:
+            scale = 1.0 if self.member_sum else 1.0 / self.ensemble_size
+            losses = {}
+            for k in self._update_order():
+                loss = self._member_loss(k, batches[k])
+                self._gradient_step(loss * scale)
+                losses[k] = loss.detach()  # (the member's graph goes before the next member's forward)
+            loss_per_member = th.stack([losses[k] for k in range(self.ensemble_size)])
+
+        was_training = self.training
+        self.eval()
+        _, _, rew_model_diversity = self.evaluate(batches[0])
+        self.train(was_training)
+        self._log_training_stats(self._member_objective(loss_per_member), loss_per_member, rew_model_diversity,
+                                 stats_logger)
+
+    def _log_training_stats(self, rew_model_loss: Tensor, loss_per_member: Tensor, rew_model_diversity: Tensor,
+                            stats_logger) -> None:
+        stats_logger.add(rew_model_loss=rew_model_loss.item())
+        for i, member in enumerate(self.ensemble_nn):
+            stats_logger.add(
+                **{f'rew_model_loss_member_{i}': loss_per_member[i].item()}
+            )
+        stats_logger.add(rew_model_diversity=rew_model_diversity.item())
 
     def optimize(self, traj_data, stats_logger):
+        # Member-wise training: each member's own batches, or sequential updates
+        if isinstance(traj_data, list) or self.member_update != "joint":
+            return self._optimize_members(traj_data, stats_logger)
+
         traj_data1 = traj_data.data1
         traj_data2 = traj_data.data2
 
@@ -461,17 +665,8 @@ class MLPEnsemble(BaseRewardModel):
                 traj_data1.next_valid, traj_data2.next_valid,
             )
         
-        self.model_optimizer.zero_grad()
-        rew_model_loss.backward()
-        th.nn.utils.clip_grad_norm_(self.parameters(), self.max_grad_norm)
-        self.model_optimizer.step()
-
-        stats_logger.add(rew_model_loss=rew_model_loss.item())
-        for i, member in enumerate(self.ensemble_nn):
-            stats_logger.add(
-                **{f'rew_model_loss_member_{i}': loss_per_member[i].item()}
-            )
-        stats_logger.add(rew_model_diversity=rew_model_diversity.item())
+        self._gradient_step(rew_model_loss)
+        self._log_training_stats(rew_model_loss, loss_per_member, rew_model_diversity, stats_logger)
 
 
     def evaluate(self, traj_data) -> Tensor:

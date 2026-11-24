@@ -9,6 +9,7 @@ from src.algo.intrinsic_rewards.plain_forward import PlainForwardModel
 from src.algo.intrinsic_rewards.plain_inverse import PlainInverseModel
 from src.algo.intrinsic_rewards.aegis import AEGIS
 from src.algo.intrinsic_rewards.rnd import RNDModel
+from src.algo.intrinsic_rewards.state_entropy import StateEntropyModel
 from src.algo.common_models.gru_cell import CustomGRUCell
 from src.algo.common_models.mlp_extractors import get_features_extractor_for_obs
 from src.algo.common_models.mlps import *
@@ -23,6 +24,20 @@ from stable_baselines3.common.type_aliases import Schedule
 from torch.nn import GRUCell
 
 from typing import Dict, Any, List, Union
+
+def check_int_rew_model_sizes(int_rew_source, rnd_use_policy_emb, ngu_use_rnd, dim_policy_features,
+                              dim_model_features) -> None:
+    """
+    RND and NovelD, and the RND part of NGU, read the agent's features and memories (--rnd_use_policy_emb=1) with
+    networks of the model's size: stop before training if the two sizes differ, rather than on the first step.
+    """
+    reads_policy = rnd_use_policy_emb and (int_rew_source in [ModelType.RND, ModelType.NovelD]
+                                           or (int_rew_source == ModelType.NGU and ngu_use_rnd))
+    if reads_policy and dim_policy_features != dim_model_features:
+        raise ValueError(f"{int_rew_source.name} with --rnd_use_policy_emb=1 reads the agent's features and memories, "
+                         f"so --features_dim ({dim_policy_features}) and --model_features_dim ({dim_model_features}) "
+                         f"must match: set them equal, or use --rnd_use_policy_emb=0")
+
 
 class PPOModel(ActorCriticCnnPolicy):
     def __init__(
@@ -80,6 +95,9 @@ class PPOModel(ActorCriticCnnPolicy):
         aegis_nov_exp_mem_capacity: int = 0,
         aegis_knn_k: int = 5,
         aegis_dst_momentum: float = -1,
+        state_entropy_k: int = 5,
+        state_entropy_capacity: int = 10000,
+        use_policy_rnn: int = 1,
     ):
         self.run_id = run_id
         self.n_envs = n_envs
@@ -107,6 +125,7 @@ class PPOModel(ActorCriticCnnPolicy):
         self.policy_gru_cell = GRUCell if self.policy_gru_norm == NormType.NoNorm else CustomGRUCell
         self.model_gru_cell = GRUCell if self.model_gru_norm == NormType.NoNorm else CustomGRUCell
         self.use_model_rnn = use_model_rnn
+        self.use_policy_rnn = use_policy_rnn
         self.icm_forward_loss_coef = icm_forward_loss_coef
         self.ngu_knn_k = ngu_knn_k
         self.ngu_dst_momentum = ngu_dst_momentum
@@ -174,6 +193,8 @@ class PPOModel(ActorCriticCnnPolicy):
         self._init_optimizers()
 
         # Build Intrinsic Reward Models
+        check_int_rew_model_sizes(self.int_rew_source, self.rnd_use_policy_emb, self.ngu_use_rnd,
+                                  self.dim_policy_features, self.dim_model_features)
         int_rew_model_kwargs = dict(
             observation_space=self.observation_space,
             action_space=self.action_space,
@@ -255,6 +276,11 @@ class PPOModel(ActorCriticCnnPolicy):
                 policy_cnn=self.features_extractor,
                 policy_rnns=self.policy_rnns,
             )
+        if self.int_rew_source == ModelType.StateEntropy:
+            self.int_rew_model = StateEntropyModel(
+                state_entropy_k=state_entropy_k,
+                state_entropy_capacity=state_entropy_capacity,
+            )
 
     def _build_mlp_extractor(self) -> None:
         self.mlp_extractor = PolicyValueOutputHeads(
@@ -263,9 +289,9 @@ class PPOModel(ActorCriticCnnPolicy):
 
     def _build(self, lr_schedule: Schedule) -> None:
         super()._build(lr_schedule)
-        # Build RNNs
+        # Build RNNs (`gru_layers` also sizes the model's RNNs, and the memories in the buffers)
         self.policy_rnns = []
-        for l in range(self.gru_layers):
+        for l in range(self.gru_layers if self.use_policy_rnn else 0):
             name = f'policy_rnn_layer_{l}'
             setattr(self, name, self.policy_gru_cell(**self.policy_rnn_kwargs))
             self.policy_rnns.append(getattr(self, name))
@@ -281,7 +307,7 @@ class PPOModel(ActorCriticCnnPolicy):
             self.mlp_extractor: 'mlp_extractor',
         }
 
-        for l in range(self.gru_layers):
+        for l in range(len(self.policy_rnns)):
             name = f'policy_rnn_layer_{l}'
             module = getattr(self, name)
             module_names.update({module: name})
@@ -310,9 +336,13 @@ class PPOModel(ActorCriticCnnPolicy):
     def extract_features(self, obs: Tensor, mem: Tensor) -> Tuple[Tensor, Tensor, Tensor]:
         obs = preprocess_obs(obs, self.observation_space, normalize_images=self.normalize_images)
         curr_features = self.features_extractor(obs)
-        memories = self._get_rnn_embeddings(mem, curr_features, self.policy_rnns)
-        # features = th.squeeze(memories[:, -1, :]) CHANGED this for 1 env case
-        features = memories[:, -1, :]
+        if self.use_policy_rnn:
+            memories = self._get_rnn_embeddings(mem, curr_features, self.policy_rnns)
+            # features = th.squeeze(memories[:, -1, :]) CHANGED this for 1 env case
+            features = memories[:, -1, :]
+        else:
+            # Feed-forward: the memories stay at zero, in the shape that the buffers and trajectory files keep
+            features, memories = curr_features, mem
         latent_pi, latent_vf = self.mlp_extractor(features)
         return latent_pi, latent_vf, memories
 

@@ -1,4 +1,6 @@
 """Tests of the synthetic teacher (B-Pref's SimTeacher and query selection) and its reward-learning loop."""
+import pickle
+
 import numpy as np
 import pytest
 import torch as th
@@ -782,6 +784,26 @@ def run_train_script(tmp_path, monkeypatch, *options):
         "--features_dim=32", "--model_features_dim=32", "--latents_dim=32", "--model_latents_dim=32",
         "--preference_buffer_capacity=20", "--episode_num=8", *options])
     return result, rounds
+
+
+def saved_reward_model_kwargs(tmp_path):
+    path = next(tmp_path.rglob("r_model_kwargs.pkl"))
+    with open(path, "rb") as file:
+        return pickle.load(file)
+
+
+def test_max_episode_steps_reaches_the_trainer_only_when_set(tmp_path, monkeypatch):
+    result, rounds = run_train_script(tmp_path / "default", monkeypatch)
+    assert result.exit_code == 0, result.output
+    assert rounds[0][0].max_episode_steps == 0
+    assert "max_episode_steps" not in saved_reward_model_kwargs(tmp_path / "default")
+
+    result, rounds = run_train_script(tmp_path / "capped", monkeypatch, "--max_episode_steps=6")
+    assert result.exit_code == 0, result.output
+    trainer = rounds[0][0]
+    assert trainer.max_episode_steps == 6 and trainer.max_episode_length == 6
+    assert trainer.preference_buffer.buffer_size == 20 * 6
+    assert saved_reward_model_kwargs(tmp_path / "capped")["max_episode_steps"] == 6
 
 
 def test_the_command_line_reaches_the_rounds(tmp_path, monkeypatch):

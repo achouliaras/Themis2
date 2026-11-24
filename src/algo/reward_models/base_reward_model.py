@@ -7,6 +7,7 @@ from stable_baselines3.common.preprocessing import preprocess_obs
 from stable_baselines3.common.torch_layers import NatureCNN, BaseFeaturesExtractor
 
 from src.algo.common_models.gru_cell import CustomGRUCell
+from src.algo.common_models.mlp_extractors import get_features_extractor_for_obs
 from src.algo.common_models.mlps import *
 from src.utils.enum_types import NormType
 from src.utils.common_func import init_module_with_name
@@ -71,15 +72,18 @@ class BaseRewardModel(nn.Module):
         self.constant_one = th.ones(1, dtype=th.float)
 
 
-    def _build(self) -> None:
+    def _new_cnn(self) -> BaseFeaturesExtractor:
         self.model_cnn_features_extractor_kwargs.update(dict(
             features_dim=self.model_features_dim,
         ))
-        self.model_cnn_extractor = \
-            self.model_cnn_features_extractor_class(
-                self.observation_space,
-                **self.model_cnn_features_extractor_kwargs
-            )
+        # Vector observations get the MLP encoder instead of the CNN, as the agents do
+        extractor_class, extractor_kwargs = get_features_extractor_for_obs(
+            self.observation_space, self.model_cnn_features_extractor_class, self.model_cnn_features_extractor_kwargs)
+        return extractor_class(self.observation_space, **extractor_kwargs)
+
+
+    def _build(self) -> None:
+        self.model_cnn_extractor = self._new_cnn()
 
         # Build RNNs
         self.model_rnns = []

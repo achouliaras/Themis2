@@ -1,3 +1,36 @@
-# Additional dependencies for xplain_rm/semantic_ablation (the rest of the xdrl env is not captured here).
-pyarrow==25.0.1
+# Themis2, tested with Python 3.12.8 and these versions (conda env on Linux, CUDA 12.4).
+# Install the PyTorch build for your CUDA version first (https://pytorch.org/get-started/locally/), then this file.
+torch==2.6.0
+numpy==1.26.4
+stable-baselines3==2.7.0
+gymnasium==1.0.0
+minigrid==3.0.0
+captum==0.8.0
+click==8.1.8
+opencv-python==4.11.0.86
+Pillow==10.4.0
+imageio==2.37.0
+imageio-ffmpeg==0.6.0
+moviepy==2.1.2
+matplotlib==3.10.0
+pandas==2.2.3
+scipy==1.15.1
+wandb==0.22.2
+PyYAML==6.0.2
+requests==2.32.3
+flask==3.1.0
+trueskill==0.4.5
+packaging==24.2
 pytest==9.1.1
+
+# Atari games (--env_source=atari)
+ale-py==0.10.1
+
+# Box2D games (--env_source=box2d)
+box2d==2.3.10
+
+# Reward model explanation analysis (xplain_rm, semantic_ablation)
+pyarrow==25.0.1
+
+# Procgen games (--env_source=procgen) are installed separately, without dependencies (see README.md):
+#   pip install --no-deps procgen-mirror==0.10.7 gym3==0.3.3 gym==0.26.2 cffi pycparser

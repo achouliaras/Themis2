@@ -2,9 +2,17 @@ import torch as th
 
 from torch import Tensor, nn
 import torch.nn.functional as F
-from typing import Optional, Type
+from typing import List, Optional, Type
 from src.utils.enum_types import NormType
 import torch
+
+class MemberEncoder(nn.Module):
+    # The CNN and GRU layers of one ensemble member, when the members do not share them (encoder 'separate')
+    def __init__(self, cnn: nn.Module, rnns: List[nn.Module]):
+        super().__init__()
+        self.cnn = cnn
+        self.rnns = nn.ModuleList(rnns)
+
 
 class RewardMemberModel(nn.Module):
     def __init__(self,

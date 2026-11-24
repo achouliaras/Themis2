@@ -1,6 +1,8 @@
 import os
 import re
 import copy
+import hashlib
+import warnings
 import gymnasium as gym
 import numpy as np
 import pandas as pd
@@ -8,8 +10,8 @@ import time
 import torch as th
 import wandb
 from minigrid.core.world_object import Key, Door, Goal
-from src.algo.buffers.preference_buffer import PreferenceBuffer, TIE_LABELS, rl_next_inputs
-from src.algo.reward_models.mlp_ensemble import MLPEnsemble
+from src.algo.buffers.preference_buffer import PreferenceBuffer, TIE_LABELS, preference_buffer_bytes, rl_next_inputs
+from src.algo.reward_models.mlp_ensemble import MLPEnsemble, check_ensemble_design
 from src.algo.reward_models.sampling_strategies.bpref import KCENTER_FEATURES, MEMBER_STRATEGIES, SYNTHETIC_STRATEGIES, \
     select_pairs
 from src.env.subproc_vec_env import set_obs_options, obs_options_changed
@@ -20,6 +22,7 @@ from src.utils.enum_types import ModelType, EnvSrc
 from stable_baselines3.common.base_class import BaseAlgorithm
 from stable_baselines3.common.callbacks import BaseCallback
 from stable_baselines3.common.policies import ActorCriticPolicy
+from stable_baselines3.common.save_util import load_from_zip_file
 from stable_baselines3.common.type_aliases import GymEnv, MaybeCallback, Schedule
 from stable_baselines3.common.utils import obs_as_tensor, safe_mean
 from stable_baselines3.common.vec_env import VecEnv
@@ -111,7 +114,122 @@ def check_synthetic_options(sampling_strategy: str, member_loss: bool, kcenter_f
         raise ValueError(f"The {sampling_strategy} sampling needs an RM ensemble of at least 2 members")
     if sampling_strategy in MEMBER_STRATEGIES and not member_loss:
         raise ValueError(f"The {sampling_strategy} sampling needs RM ensemble members trained each on its own loss "
-                         f"(--rm_member_loss=1): with the loss on their mean return, their spread is not an uncertainty")
+                         f"(--rm_loss=member_mean or member_sum; --rm_member_loss=1 is the former): with the loss on "
+                         f"their mean return, their spread is not an uncertainty")
+
+
+def select_queries(strategy: str, candidates: np.ndarray, n_queries: int, member_returns_of=None, features_of=None,
+                   labelled_features=None, member_loss: bool = False) -> np.ndarray:
+    """
+    Indices of the n_queries candidate pairs that a strategy selects (`select_pairs`), from the reward model's member
+    returns of their sides or the pairs' features (KCenter, against `labelled_features`, the pairs labelled so far).
+    candidates (C, 2, ...): the two sides of each pair, e.g. (start, end, env) slices of a buffer (the synthetic
+    teacher's rounds, `RewardModelTrainer._query_pairs`) or clips (the human pipeline's, `BPrefSampling`).
+    member_returns_of(sides) -> (members, sides) and features_of(sides) -> (sides, features) take distinct sides.
+    """
+    # Each distinct side is scored once (whole episodes appear in many pairs)
+    candidates = np.asarray(candidates)
+    items, sides = np.unique(candidates.reshape((-1,) + candidates.shape[2:]), axis=0, return_inverse=True)
+    sides = sides.reshape(-1, 2)
+    member_returns = predictor_returns = features = None
+    if strategy != "KCenter":
+        member_returns = member_returns_of(items)
+        # The predictors whose entropies B-Pref averages: each member when trained on its own loss, otherwise the
+        # reward model itself (its members' mean return)
+        predictor_returns = member_returns if member_loss else member_returns.mean(axis=0, keepdims=True)
+    if "KCenter" in strategy:
+        side_features = features_of(items)
+        features = np.concatenate([side_features[sides[:, 0]], side_features[sides[:, 1]]], axis=1)
+    return select_pairs(strategy, sides, n_queries, member_returns=member_returns, predictor_returns=predictor_returns,
+                        candidate_features=features, labelled_features=labelled_features)
+
+
+def check_rm_design(rm_encoder: str = "shared", rm_member_data: str = "same", rm_loss: str = "mean_return",
+                    rm_update: str = "joint", rm_init_from_rl: str = "none", rm_transition: bool = False,
+                    rm_own_memories: bool = False, atari: bool = False) -> None:
+    """Raises for a reward model design that does not go together, before any training (warns for a costly one)."""
+    check_ensemble_design(rm_encoder, rm_member_data, rm_loss, rm_update, rm_own_memories, rm_transition)
+    if rm_encoder == "none" and rm_init_from_rl != "none":
+        raise ValueError(f"--rm_encoder=none has no encoder to start from the RL agent (--rm_init_from_rl="
+                         f"{rm_init_from_rl}): the agent's layers take the outputs of its GRU, not raw observations")
+    if rm_encoder == "separate" and rm_init_from_rl != "none":
+        warnings.warn(f"--rm_init_from_rl={rm_init_from_rl} freezes the encoders: --rm_encoder=separate makes frozen "
+                      f"copies of the agent's, which differ from a shared one only in memory and time")
+    if rm_encoder == "none" and atari:
+        warnings.warn("--rm_encoder=none flattens Atari's stacked frames: each member's first layer takes 28,224 "
+                      "inputs, and nothing in it knows that they are pixels")
+
+
+# How the reward model is retrained at each feedback iteration (--rm_retrain): from scratch, or from its last weights
+RM_RETRAIN = ("fresh", "continue")
+
+
+def retrain_seed(run_seed: int, round_number: int) -> int:
+    """
+    The seed of a reward model initialised anew at round round_number (>= 1) of a run (--rm_retrain=fresh), from the
+    run's seed (that of its first reward model, round 0): a draw of numpy's SeedSequence, so that no round starts from
+    the weights of another round, nor of another run's (the weights follow the seed, `init_module_with_name`).
+    """
+    if round_number < 1:
+        raise ValueError(f"Round 0 keeps the run's seed: the round number must be at least 1, not {round_number}")
+    return int(np.random.SeedSequence([int(run_seed), int(round_number)]).generate_state(1)[0])
+
+
+def stable_validation_draw(left: str, right: str) -> float:
+    """
+    A number in [0, 1), uniform over pairs, of the unordered pair of clips named left and right (--rm_retrain=continue
+    puts the pair in validation when it is below the validation ratio, `load_preference_data`): the same in both
+    orders, at any row of the labels and at every iteration.
+    """
+    key = "\n".join(sorted((str(left), str(right)))).encode()
+    return int.from_bytes(hashlib.sha256(key).digest()[:8], "big") / 2**64
+
+
+def check_start_model(data: dict, policy_kwargs: dict, rm_init_from_rl: str, observation_space, action_space,
+                      path: str) -> None:
+    """
+    Raises unless a saved reward model (`data`, as `load_from_zip_file` reads it) has the options of this run's, so
+    that --rm_retrain=continue can start from its weights: the same policy kwargs (as SB3 compares them on load, the
+    design among them), --rm_init_from_rl, and observation and action spaces.
+    """
+    stored_kwargs = data.get("policy_kwargs", {})
+    problems = []
+    if stored_kwargs != policy_kwargs:
+        stored, given = design_flags(stored_kwargs), design_flags(policy_kwargs)
+        flags = [f"{flag}={value}" for flag, value in stored.items() if given[flag] != value]
+        if flags:
+            problems.append(f"its design needs {' '.join(flags)}")
+        # (the design's keys are compared as flags: one left out is at its default)
+        design_keys = {"encoder", "member_data", "member_loss", "member_sum", "member_update", "own_memories",
+                       "transition"}
+        others = sorted(key for key in (set(stored_kwargs) | set(policy_kwargs)) - design_keys
+                        if stored_kwargs.get(key) != policy_kwargs.get(key))
+        problems += [f"{key} is {stored_kwargs.get(key)!r} there and {policy_kwargs.get(key)!r} here" for key in others]
+    stored_init = data.get("rm_init_from_rl", "none")  # (older reward models have none)
+    if stored_init != rm_init_from_rl:
+        problems.append(f"it was started from the RL agent with --rm_init_from_rl={stored_init}, not "
+                        f"{rm_init_from_rl}")
+    for name, space in (("observation", observation_space), ("action", action_space)):
+        stored_space = data.get(f"{name}_space")
+        if stored_space is not None and stored_space != space:
+            problems.append(f"its {name} space is {stored_space}, not {space}")
+    if problems:
+        raise ValueError(f"--rm_retrain=continue cannot start from the reward model {path}, which has other options "
+                         f"than this run's: {'; '.join(problems)}. Pass the options it was trained with, or "
+                         f"--rm_retrain=fresh to train a new reward model")
+
+
+def design_flags(policy_kwargs: dict) -> dict:
+    """The flags of the design in a reward model's policy kwargs, which leave out what is at its default."""
+    return {
+        "--rm_encoder": policy_kwargs.get("encoder", "shared"),
+        "--rm_member_data": policy_kwargs.get("member_data", "same"),
+        "--rm_loss": ("member_sum" if policy_kwargs.get("member_sum") else
+                      "member_mean" if policy_kwargs.get("member_loss") else "mean_return"),
+        "--rm_update": policy_kwargs.get("member_update", "joint"),
+        "--rm_own_memories": int(bool(policy_kwargs.get("own_memories"))),
+        "--rm_transition": int(bool(policy_kwargs.get("transition"))),
+    }
 
 
 class RewardModelTrainer(BaseAlgorithm):
@@ -153,6 +271,8 @@ class RewardModelTrainer(BaseAlgorithm):
         max_feedback: int = 0,
         query_candidates: int = 10,
         kcenter_features: str = "mean",
+        max_episode_steps: int = 0,
+        rm_retrain: str = "continue",
     ):
         super(RewardModelTrainer, self).__init__(
             policy=policy,
@@ -171,6 +291,12 @@ class RewardModelTrainer(BaseAlgorithm):
         if rm_init_from_rl not in ('none', 'policy', 'value'):
             raise ValueError(f"rm_init_from_rl must be 'none', 'policy' or 'value', not '{rm_init_from_rl}'")
         self.rm_init_from_rl = rm_init_from_rl
+        # How the synthetic teacher's rounds retrain the reward model: 'continue' from its weights and optimizer of the
+        # previous round, or 'fresh', a new one each round (`_reinit_reward_model`). The human pipeline's iterations
+        # are train_rm.py's (`learn_from_human`'s start_from)
+        if rm_retrain not in RM_RETRAIN:
+            raise ValueError(f"rm_retrain must be one of {', '.join(RM_RETRAIN)}, not '{rm_retrain}'")
+        self.rm_retrain = rm_retrain
         self.run_id = run_id
         self.reward_epochs = reward_epochs
         self.reward_batch_size = reward_batch_size
@@ -198,6 +324,8 @@ class RewardModelTrainer(BaseAlgorithm):
         self.max_feedback = max_feedback
         self.query_candidates = query_candidates
         self.kcenter_features = kcenter_features
+        # --max_episode_steps, in agent steps (0: the env's own limit, see `max_episode_length`)
+        self.max_episode_steps = max_episode_steps
         
         # Sanity check, otherwise it will lead to noisy gradient and NaN
         # because of the advantage normalization
@@ -212,21 +340,57 @@ class RewardModelTrainer(BaseAlgorithm):
     @property
     def max_episode_length(self) -> int:
         """
-        Return the maximum episode length from the base environment,
+        The longest an episode can last in agent steps, which sizes the preference buffers: --max_episode_steps when set
+        (`TrainingConfig.get_max_agent_steps`), otherwise the env's limit. Read once, as it can take a reset
+        (`_max_steps_after_reset`).
         """
+        # Older checkpoints have no such attributes
+        if getattr(self, '_max_episode_length', None) is None:
+            max_episode_steps = getattr(self, 'max_episode_steps', 0)
+            self._max_episode_length = max_episode_steps if max_episode_steps > 0 else self._env_episode_limit()
+        return self._max_episode_length
+
+    def _excluded_save_params(self) -> list:
+        # The length is read again for the env of each load, and the options are left out at their defaults, as they
+        # were before them
+        excluded = super()._excluded_save_params() + ['_max_episode_length']
+        if not getattr(self, 'max_episode_steps', 0):
+            excluded.append('max_episode_steps')
+        if getattr(self, 'rm_retrain', 'continue') == 'continue':
+            excluded.append('rm_retrain')
+        return excluded
+
+    def _env_episode_limit(self) -> int:
+        # MiniGrid's `max_steps`, otherwise the time limit in the env spec. Through has_attr, since get_attr of a missing
+        # attribute does not raise in a SubprocVecEnv: it kills the worker (and Atari has neither limit)
+        if self.env is not None:
+            if self.env.has_attr('max_steps'):
+                max_steps = max(self.env.get_attr('max_steps'))
+                if max_steps <= 0:
+                    max_steps = self._max_steps_after_reset()
+                if max_steps > 0:
+                    return max_steps
+            specs = self.env.get_attr('spec') if self.env.has_attr('spec') else []
+            limits = [spec.max_episode_steps for spec in specs if spec is not None and spec.max_episode_steps]
+            if limits:
+                return max(limits)
+        raise AttributeError("Could not determine max episode length from environment: pass --max_episode_steps")
+
+    def _max_steps_after_reset(self) -> int:
+        # BabyAI levels set `max_steps` at each reset, 0 before the first. Read from a new env, not from self.env:
+        # train_rm.py and train.py's human branch hand the trainer the agent's envs, whose seeds a reset would use up
+        spec = self.env.get_attr('spec')[0]
+        if spec is None:
+            return 0
+        env = gym.make(spec.id, **spec.kwargs)
         try:
-            # For vectorized environments, get the attribute from the first environment
-            max_steps = self.env.get_attr('max_steps')[0]
-            return max_steps
-        except (AttributeError, IndexError):
-            pass
-        # TODO: only MiniGrid envs have `max_steps`, so synthetic reward learning fails for Atari/Box2D/MuJoCo/ProcGen.
-        #  Fall back to the env spec's `max_episode_steps` (or a config value where there is none).
+            env.reset(seed=0)
+            return env.unwrapped.max_steps
+        finally:
+            env.close()
 
-        raise AttributeError("Could not determine max episode length from environment.")
-
-    def _setup_model(self) -> None:
-        set_random_seed(self.seed)
+    def _build_reward_model(self, announce: bool = True) -> None:
+        # The reward model and its optimizer (`_setup_model`, and each round's new one with --rm_retrain=fresh)
         self.policy = self.policy_class(
             self.observation_space,
             self.action_space,
@@ -241,15 +405,55 @@ class RewardModelTrainer(BaseAlgorithm):
         # Older checkpoints have no such attribute
         if getattr(self, 'rm_init_from_rl', 'none') != 'none':
             self.policy.init_from_rl_model(self.rl_policy, self.rm_init_from_rl)
+        if not announce:
+            return
+        if getattr(self, 'rm_init_from_rl', 'none') != 'none':
             print(f"Reward model encoder: copied from the RL agent's {self.rm_init_from_rl} network (frozen)")
+        elif getattr(self.policy, 'encoder', 'shared') == 'none':
+            print("Reward model encoder: none (an MLP per member on the flattened observation and the action)")
         else:
             print("Reward model encoder: not copied from the RL agent, trained with the reward model")
+        if getattr(self.policy, 'encoder', 'shared') == 'separate':
+            print(f"Reward model encoder: one per member, {self.policy.ensemble_size} independently initialised")
         if getattr(self.policy, 'transition', False):
             print("Reward model: transition-aware (also reads the change of the CNN features over each step)")
 
+    def _reinit_reward_model(self, round_number: int) -> None:
+        """
+        --rm_retrain=fresh: a new reward model and optimizer for round round_number (>= 1) of the synthetic teacher,
+        before it trains on all the pairs labelled so far (the buffers keep them). Its weights come from a seed of the
+        run and the round (`retrain_seed`), the run's being that of its first reward model (the global seed of the
+        scripts); with --rm_init_from_rl, the RL agent's current networks are copied again. The global random number
+        generators are left as they were, so that the rest of the run draws as with --rm_retrain=continue.
+        The trainer stays the same object: the RL trainers read `reward_model.policy` anew at each rollout (PPO), or
+        relabel their replay buffer when its fingerprint changes (SAC, `SACRollout.relabel_rm_rewards`).
+        """
+        seed = retrain_seed(th.initial_seed(), round_number)
+        # (th.manual_seed seeds the CUDA devices too)
+        devices = list(range(th.cuda.device_count())) if th.cuda.is_initialized() else []
+        with th.random.fork_rng(devices=devices):
+            th.manual_seed(seed)
+            self._build_reward_model(announce=False)
+        init_from_rl = getattr(self, 'rm_init_from_rl', 'none')
+        source = f", copied from the RL agent's {init_from_rl} network" if init_from_rl != 'none' else ""
+        print(f'--RM-- run: {self.run_id:2d}  --rm_retrain=fresh: a new reward model for round {round_number} (seed '
+              f'{seed}{source}), trained on all {self.preference_buffer.num_pairs} pairs so far')
+
+    def _setup_model(self) -> None:
+        set_random_seed(self.seed)
+        self._build_reward_model()
+
         if self.verbose>0: print(f"Max episode length: {self.max_episode_length}")
+        buffer_size = self.preference_buffer_capacity*self.max_episode_length
+        # Before the allocation, so that a wrong capacity x length shows (the validation buffer comes on top: a part of
+        # this with the synthetic teacher, a deep copy of it with human labels)
+        buffer_bytes = preference_buffer_bytes(buffer_size, self.observation_space, self.action_space, self.n_envs,
+                                               self.rl_policy.dim_policy_features, self.rl_policy.gru_layers,
+                                               self.rl_policy.use_status_predictor)
+        print(f"Preference buffer: {self.preference_buffer_capacity} episodes x {self.max_episode_length} steps x "
+              f"{self.n_envs} envs, about {buffer_bytes / 1024**2:,.0f} MB")
         self.preference_buffer = PreferenceBuffer(
-            self.preference_buffer_capacity*self.max_episode_length,
+            buffer_size,
             self.observation_space,
             self.action_space,
             self.device,
@@ -474,8 +678,10 @@ class RewardModelTrainer(BaseAlgorithm):
 
             elif self.env_source == EnvSrc.ProcGen:
                 for env_id in range(self.n_envs):
-                    # In Procgen games, the counted "states" are observations
-                    env_hash = tuple(self._last_obs[env_id].reshape(-1).tolist())
+                    # In Procgen games, the counted "states" are observations, kept as 64-bit hashes: a tuple of a
+                    # 64x64x3 frame takes about 100 KB, and the lifelong count keeps every distinct one
+                    env_hash = int.from_bytes(hashlib.blake2b(
+                        np.ascontiguousarray(self._last_obs[env_id]).tobytes(), digest_size=8).digest(), 'little')
 
                     if env_hash in self.global_episode_visited_states[env_id]:
                         self.global_episode_visited_states[env_id][env_hash] += 1
@@ -712,24 +918,13 @@ class RewardModelTrainer(BaseAlgorithm):
         candidates = self._sample_queries(buffer, self.query_candidates * n_queries)
         if len(candidates) <= n_queries:
             return candidates
-        # Each distinct side is scored once (whole episodes appear in many pairs)
-        slices, sides = np.unique(candidates.reshape(-1, 3), axis=0, return_inverse=True)
-        sides = sides.reshape(-1, 2)
-        member_returns = predictor_returns = features = labelled = None
-        if self.sampling_strategy != "KCenter":
-            member_returns = self._slice_member_returns(buffer, slices)
-            # The predictors whose entropies B-Pref averages: each member when trained on its own loss, otherwise the
-            # reward model itself (its members' mean return)
-            predictor_returns = (member_returns if getattr(self.policy, 'member_loss', False)
-                                 else member_returns.mean(axis=0, keepdims=True))
-        if "KCenter" in self.sampling_strategy:
-            length = self._query_length()
-            side_features = buffer.slice_features(slices, self.kcenter_features, length)
-            features = np.concatenate([side_features[sides[:, 0]], side_features[sides[:, 1]]], axis=1)
-            labelled = buffer.pair_features(self.kcenter_features, length)
-        chosen = select_pairs(self.sampling_strategy, sides, n_queries, member_returns=member_returns,
-                              predictor_returns=predictor_returns, candidate_features=features,
-                              labelled_features=labelled)
+        length = self._query_length()
+        labelled = (buffer.pair_features(self.kcenter_features, length) if "KCenter" in self.sampling_strategy
+                    else None)
+        chosen = select_queries(self.sampling_strategy, candidates, n_queries,
+                                member_returns_of=lambda slices: self._slice_member_returns(buffer, slices),
+                                features_of=lambda slices: buffer.slice_features(slices, self.kcenter_features, length),
+                                labelled_features=labelled, member_loss=getattr(self.policy, 'member_loss', False))
         return candidates[chosen]
 
     def learn(self,
@@ -771,7 +966,8 @@ class RewardModelTrainer(BaseAlgorithm):
         episodes with the current RL policy, queries pair_num pairs of them (--sampling_strategy, `_query_pairs`; at
         most the budget left, --max_feedback), labels them with the simulated teacher (`teacher_labels`, with its
         adaptive thresholds from the round's mean return) and adds them to the pairs labelled in the earlier rounds, on
-        all of which the reward model then trains. The validation pairs, drawn uniformly from episodes collected after
+        all of which the reward model then trains (from its weights of the previous round, or a new one with
+        --rm_retrain=fresh, `_reinit_reward_model`). The validation pairs, drawn uniformly from episodes collected after
         the training ones, accumulate likewise (they are not counted in the budget: B-Pref has no validation split, and
         without any, the reward model trains on all its epochs).
         `init` starts a run: no labelled pairs yet, and the queries are drawn uniformly until the RM has trained.
@@ -889,6 +1085,10 @@ class RewardModelTrainer(BaseAlgorithm):
             callback.on_training_end()
             return self
         self.feedback_rounds += 1
+        if getattr(self, 'rm_retrain', 'continue') == 'fresh' and self.feedback_rounds > 1:
+            # A new reward model for the round, after the queries (which the previous one selected); the first round's
+            # is new anyway
+            self._reinit_reward_model(self.feedback_rounds - 1)
         
         # Train the reward model
         train_start_time = time.time()
@@ -914,8 +1114,10 @@ class RewardModelTrainer(BaseAlgorithm):
                              data_path: str, 
                              preference_path: str,
                              traj_data_subdir: str = "traj_data",
+                             stable_split: bool = False,
     ) -> None:
-        # The trajectories are in data_path/traj_data_subdir (default traj_data)
+        # The trajectories are in data_path/traj_data_subdir (default traj_data). With stable_split, the validation
+        # pairs are drawn by their clips' names, not at random (see below)
         data_input_path = os.path.join(data_path, traj_data_subdir)
         preferences_input_path = os.path.join(preference_path, "labels/preferences_raw.csv")
 
@@ -943,15 +1145,7 @@ class RewardModelTrainer(BaseAlgorithm):
         for traj_name in traj_names:
             with np.load(os.path.join(data_input_path, f"{traj_name}.npz")) as loaded:
                 data_dict = {key: loaded[key] for key in loaded.files}
-            self.preference_buffer.add_traj(
-                traj_obs=data_dict['last_obs'],
-                traj_new_obs=data_dict['next_obs'],
-                traj_last_policy_mems=data_dict['last_policy_mems'],
-                traj_actions=data_dict['actions'],
-                traj_rewards=data_dict['rewards'],
-                traj_episode_starts=data_dict['episode_starts'],
-                traj_episode_dones=data_dict['dones'],
-            )
+            self.preference_buffer.add_clip(data_dict)
         self.preference_buffer.separate_episodes()
         n_separated = len(self.preference_buffer.episode_index)
         if n_separated != episode_num:
@@ -965,6 +1159,8 @@ class RewardModelTrainer(BaseAlgorithm):
         pair_names = pair_names.apply(lambda name: name.split('__') if '__' in name else name.split('_'))
         preference_data['left_traj_id'] = pair_names.str[0].map(traj_indices)
         preference_data['right_traj_id'] = pair_names.str[1].map(traj_indices)
+        preference_data['left_name'] = pair_names.str[0]
+        preference_data['right_name'] = pair_names.str[1]
         is_known_pair = preference_data[['left_traj_id', 'right_traj_id']].notna().all(axis=1) & (pair_names.str.len() == 2)
         if not is_known_pair.any():
             raise ValueError(f"None of the labelled pairs in {preferences_input_path} refer to trajectories in {data_input_path}")
@@ -982,11 +1178,22 @@ class RewardModelTrainer(BaseAlgorithm):
         val_ratio = 0.2 if pair_num > 100 else 0.1
         # The validation split is drawn over unordered pairs: both orders of a pair (labels may store A__B and B__A,
         # as group C's do) go to the same split, so that no validation pair has its mirror image in training
-        _, pair_group = np.unique(np.sort(pair_indices, axis=1), axis=0, return_inverse=True)
-        pair_group = pair_group.reshape(-1)
-        group_num = int(pair_group.max()) + 1 if pair_num else 0
-        val_groups = np.random.choice(group_num, int(group_num * val_ratio), replace=False)
-        val_idx = np.flatnonzero(np.isin(pair_group, val_groups))
+        if stable_split:
+            # --rm_retrain=continue: a reward model trained at an earlier iteration must not have trained on this
+            # iteration's validation pairs, so each unordered pair has its side for good, by its clips' names
+            # (`stable_validation_draw`): both orders of it on the same side, whatever its row or iteration, and no
+            # random number drawn. As the random split, it may leave no validation pair (`train` then keeps the last
+            # epoch's model). The ratio still doubles past 100 pairs: the pairs drawn in [0.1, 0.2) then move from
+            # training to validation, once
+            draws = np.array([stable_validation_draw(left, right) for left, right in
+                              zip(preference_data['left_name'], preference_data['right_name'])], dtype=np.float64)
+            val_idx = np.flatnonzero(draws < val_ratio)
+        else:
+            _, pair_group = np.unique(np.sort(pair_indices, axis=1), axis=0, return_inverse=True)
+            pair_group = pair_group.reshape(-1)
+            group_num = int(pair_group.max()) + 1 if pair_num else 0
+            val_groups = np.random.choice(group_num, int(group_num * val_ratio), replace=False)
+            val_idx = np.flatnonzero(np.isin(pair_group, val_groups))
         train_pairs_idx = np.setdiff1d(np.arange(pair_num), val_idx, assume_unique=True)
         
         train_pair_indices = pair_indices[train_pairs_idx]
@@ -1019,7 +1226,16 @@ class RewardModelTrainer(BaseAlgorithm):
                          log_interval: int = 1, 
                          tb_log_name: str = "CustomOnPolicyAlgorithm", 
                          reset_num_timesteps: bool = True,
+                         start_from: Optional[str] = None,
+                         stable_split: bool = False,
     ) -> None:    
+        """
+        Trains the reward model on all the labelled pairs: a new one, or with start_from (--rm_retrain=continue, a saved
+        reward model of the same options, `check_start_model`) from its weights (not its optimizer's state, which is not
+        saved), the starting model being a candidate of the best epoch (`train`'s keep_start). stable_split
+        (--rm_retrain=continue, from its first iteration on) keeps each pair on its side of the validation split at
+        every iteration (`load_preference_data`).
+        """
         if obs_options_changed(self.can_see_walls, self.image_noise_scale):
             # The recorded clips are used as stored: an RM trained on them would not see what the agent sees
             raise ValueError("--can_see_walls=0 and --image_noise_scale>0 are not applied to recorded preference clips")
@@ -1032,8 +1248,15 @@ class RewardModelTrainer(BaseAlgorithm):
         self.preference_buffer.n_envs = 1
         self.synthetic_teacher = False
         self._setup_model()
-        train_data, val_data, episode_num, pair_num = self.load_preference_data(data_path, preference_path,
-                                                                                traj_data_subdir)
+        if start_from is not None:
+            # Before the labels are read, so that a reward model of other options is refused at once
+            self._load_start_model(start_from)
+        if stable_split:
+            train_data, val_data, episode_num, pair_num = self.load_preference_data(data_path, preference_path,
+                                                                                    traj_data_subdir, stable_split=True)
+        else:
+            train_data, val_data, episode_num, pair_num = self.load_preference_data(data_path, preference_path,
+                                                                                    traj_data_subdir)
 
         episode_num, callback = self._setup_learn(
                                             total_timesteps = episode_num, 
@@ -1071,7 +1294,10 @@ class RewardModelTrainer(BaseAlgorithm):
         
         # Train the reward model
         train_start_time = time.time()
-        epochs_completed, best_val_loss = self.train(timestep_log=timestep_log)
+        if start_from is None:
+            epochs_completed, best_val_loss = self.train(timestep_log=timestep_log)
+        else:
+            epochs_completed, best_val_loss = self.train(timestep_log=timestep_log, keep_start=True)
         train_end_time = time.time()
         
         # Print to the console
@@ -1087,6 +1313,15 @@ class RewardModelTrainer(BaseAlgorithm):
               f'bestval: {best_val_loss:.6f}, '
               f'train: {train_end_time - train_start_time:.3f} sec')
         callback.on_training_end()
+
+    def _load_start_model(self, path: str) -> None:
+        # --rm_retrain=continue: the weights of the saved reward model at path, into the one `_setup_model` built (with
+        # --rm_init_from_rl, its frozen encoder stays frozen, with the saved weights); its options must be this run's
+        data, params, _ = load_from_zip_file(path, device=self.device)
+        check_start_model(data, self.policy_kwargs, getattr(self, 'rm_init_from_rl', 'none'), self.observation_space,
+                          self.action_space, path)
+        self.policy.load_state_dict(params["policy"])
+        print(f"--rm_retrain=continue: the reward model starts from {path} (a new optimizer)")
 
     def add_rl_policy_models(self, rl_policy: ActorCriticPolicy) -> None:
         self.rl_policy = rl_policy
@@ -1114,13 +1349,40 @@ class RewardModelTrainer(BaseAlgorithm):
             num_pairs += batch_pairs
         return loss_sum / num_pairs
 
-    def train(self, timestep_log: int) -> None:
-        # Keeps the model of the epoch with the lowest validation loss (`validation_loss`)
+    def _member_datasets(self) -> Optional[list]:
+        """
+        What each ensemble member trains on over one training call, as positions in the training pairs (the validation
+        pairs are not concerned: one split for all the members). None when all the members share every batch; all
+        the pairs (shuffled: `get_member_batches` gives each member its own order); or Christiano et al.'s bootstrap:
+        as many pairs as there are, drawn with replacement.
+        """
+        member_data = getattr(self.policy, 'member_data', 'same')
+        if member_data == 'same':
+            return None
+        n_pairs = self.preference_buffer.num_pairs
+        if member_data == 'shuffled':
+            return [np.arange(n_pairs) for _ in range(self.policy.ensemble_size)]
+        return [np.random.randint(n_pairs, size=n_pairs) for _ in range(self.policy.ensemble_size)]
+
+    def train(self, timestep_log: int, keep_start: bool = False) -> None:
+        # Keeps the model of the epoch with the lowest validation loss (`validation_loss`); with keep_start, the
+        # starting model too (epoch 0: --rm_retrain=continue of the human pipeline), so that training on from it never
+        # ends with a higher validation loss than it started with
         best_val_loss = float('inf')
         best_model_state = None
+        best_epoch = None
+        if keep_start:
+            self.policy.eval()
+            start_val_loss = self.validation_loss()
+            print(f"   Starting model (epoch 0): val loss {start_val_loss:.6f}")
+            if not np.isnan(start_val_loss):  # (without validation pairs, the last epoch's model is kept)
+                best_val_loss = start_val_loss
+                best_model_state = {k: v.detach().clone().cpu() for k, v in self.policy.state_dict().items()}
+                best_epoch = 0
 
         # print(self.policy)
         log_frequency = max(1, self.reward_epochs // 10)
+        member_datasets = self._member_datasets()
 
         # Train Reward model
         for epoch in range(self.reward_epochs):
@@ -1129,9 +1391,13 @@ class RewardModelTrainer(BaseAlgorithm):
             # --- Training phase ---
             self.policy.train()
             batch_pairs = []
-            for traj_data in self.preference_buffer.get(self.reward_batch_size):
+            if member_datasets is None:
+                batches = self.preference_buffer.get(self.reward_batch_size)
+            else:
+                batches = self.preference_buffer.get_member_batches(self.reward_batch_size, member_datasets)
+            for traj_data in batches:
                 self.policy.optimize(traj_data=traj_data, stats_logger=self.training_stats)
-                batch_pairs.append(traj_data.labels.shape[0])
+                batch_pairs.append((traj_data[0] if isinstance(traj_data, list) else traj_data).labels.shape[0])
             # Mean over the training pairs of the epoch (each batch's loss, a mean over its pairs, weighted by its
             # number of pairs); logging only
             train_losses=self.training_stats.data['rew_model_loss']
@@ -1152,6 +1418,7 @@ class RewardModelTrainer(BaseAlgorithm):
                 best_model_state = {
                     k: v.detach().clone().cpu() for k, v in self.policy.state_dict().items()
                 }
+                best_epoch = epoch + 1
                 print(f"   New best model found at epoch {epoch+1} with val loss: {best_val_loss:.6f}")
             # --- Logging ---
             log_data = {
@@ -1170,6 +1437,8 @@ class RewardModelTrainer(BaseAlgorithm):
                 self.local_logger.write(log_data, log_type='rm_train')
         if best_model_state is not None:
             self.policy.load_state_dict(best_model_state)
+        if best_epoch == 0:
+            print(f"   Kept the starting model: no epoch had a lower val loss than its {best_val_loss:.6f}")
         # The trained model is used for inference (rewards for RL), see `PPORollout.collect_rollouts`
         self.policy.eval()
         return epoch+1, best_val_loss
@@ -1210,11 +1479,23 @@ class RewardModelTrainer(BaseAlgorithm):
             raise ValueError("`rl_policy` must be passed to RewardModelTrainer.load (e.g. the policy of the loaded RL agent)")
 
         # We let SB3's BaseAlgorithm load everything automatically
-        model = super().load(
-            path = load_path, 
-            env=env, 
-            device=device, 
-            custom_objects=custom_objects, 
-            **kwargs
-        )
+        try:
+            model = super().load(
+                path = load_path, 
+                env=env, 
+                device=device, 
+                custom_objects=custom_objects, 
+                **kwargs
+            )
+        except ValueError as error:
+            # Its message on the policy kwargs is both dictionaries, without what to pass
+            if "policy_kwargs" not in kwargs:
+                raise
+            data = load_from_zip_file(load_path, device=device, custom_objects=custom_objects)[0]
+            stored, given = design_flags(data["policy_kwargs"]), design_flags(kwargs["policy_kwargs"])
+            flags = [f"{flag}={value}" for flag, value in stored.items() if given[flag] != value]
+            if not flags:
+                raise
+            raise ValueError(f"The policy kwargs of the design differ from those of this reward model: pass "
+                             f"{' '.join(flags)}, as it was trained") from error
         return model

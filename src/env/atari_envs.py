@@ -15,6 +15,8 @@ except ImportError:
 
 # Number of consecutive frames stacked into one observation
 ATARI_FRAME_STACK = 4
+# Number of ALE frames of one agent step
+ATARI_FRAME_SKIP = 4
 
 
 def make_ale_env(env_id: str, **kwargs) -> gym.Env:
@@ -30,4 +32,4 @@ def make_ale_env(env_id: str, **kwargs) -> gym.Env:
 
 def wrap_atari_env(env: gym.Env) -> gym.Env:
     """84x84 grayscale frames, no-op reset, frame skipping, life loss as terminal, clipped rewards"""
-    return AtariWrapper(env)
+    return AtariWrapper(env, frame_skip=ATARI_FRAME_SKIP)

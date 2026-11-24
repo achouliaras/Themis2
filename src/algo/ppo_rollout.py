@@ -1,3 +1,4 @@
+import hashlib
 import gymnasium as gym
 import numpy as np
 import time
@@ -439,8 +440,10 @@ class PPORollout(BaseAlgorithm):
 
             elif self.env_source == EnvSrc.ProcGen:
                 for env_id in range(self.n_envs):
-                    # In Procgen games, the counted "states" are observations
-                    env_hash = tuple(self._last_obs[env_id].reshape(-1).tolist())
+                    # In Procgen games, the counted "states" are observations, kept as 64-bit hashes: a tuple of a
+                    # 64x64x3 frame takes about 100 KB, and the lifelong count keeps every distinct one
+                    env_hash = int.from_bytes(hashlib.blake2b(
+                        np.ascontiguousarray(self._last_obs[env_id]).tobytes(), digest_size=8).digest(), 'little')
 
                     if env_hash in self.global_episode_visited_states[env_id]:
                         self.global_episode_visited_states[env_id][env_hash] += 1
@@ -754,11 +757,25 @@ class PPORollout(BaseAlgorithm):
                 curr_dones=done_tensor,
                 stats_logger=self.rollout_stats
             )
+        # State entropy
+        elif self.int_rew_source == ModelType.StateEntropy:
+            intrinsic_rewards, model_mems = self.policy.int_rew_model.get_intrinsic_rewards(
+                curr_obs=curr_obs_tensor,
+                stats_logger=self.rollout_stats
+            )
         else:
             raise NotImplementedError
         
         return intrinsic_rewards, model_mems
 
+
+    def _reward_model_in_use(self, reward_model: Optional[Type[MLPEnsemble]]) -> Optional[Type[MLPEnsemble]]:
+        """The reward model, or None at --rm_rew_coef=0 (the default: plain RL), which drops one trained or loaded."""
+        if reward_model is not None and self.rm_rew_coef == 0:
+            warnings.warn("A reward model was trained or loaded, but --rm_rew_coef is 0, so the agent does not use it "
+                          "and trains on the environment reward: set --rm_rew_coef > 0 to use it")
+            return None
+        return reward_model
 
     def collect_rollouts(
         self,
@@ -770,9 +787,7 @@ class PPORollout(BaseAlgorithm):
     ) -> bool:
         assert self._last_obs is not None, "No previous observation was provided"
         
-        # For Debugging: if reward model is not used, set it to None to avoid unnecessary computation
-        if reward_model is not None and self.rm_rew_coef == 0:
-            reward_model = None
+        reward_model = self._reward_model_in_use(reward_model)
         if reward_model is not None:
             # Rewards from the trained model: the normalisation layers must use their learned statistics, not the
             # statistics of each step's batch of envs (and must not update them)

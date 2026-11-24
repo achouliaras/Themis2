@@ -101,7 +101,9 @@ class CustomCnnFeaturesExtractor(BaseFeaturesExtractor):
             )
 
             with th.no_grad():
-                samples = th.as_tensor(observation_space.sample()[None]).float()
+                # A batch of two: on MiniGrid the last block's maps are 1x1, and BatchNorm in training mode
+                # refuses a single value per channel
+                samples = th.as_tensor(observation_space.sample()[None]).float().repeat(2, 1, 1, 1)
                 for block in self.impala_conv_sequences:
                     samples = block(samples)
                 samples = th.flatten(samples, start_dim=1)
@@ -138,22 +140,13 @@ class CustomCnnFeaturesExtractor(BaseFeaturesExtractor):
         """
         if depths is None:
             depths = [16, 32, 32]
-        if self.n_input_size == 7:
-            # MiniGrid
-            image_sizes = [
-                [7, 4],
-                [4, 2],
-                [2, 1],
-            ]
-        elif self.n_input_size == 64:
-            # ProcGen
-            image_sizes = [
-                [64, 32],
-                [32, 16],
-                [16, 8],
-            ]
-        else:
-            raise NotImplementedError
+        # [input, output] side of each block: its 3x3 max pool (stride 2, padding 1) halves the side, rounding up
+        # (MiniGrid 7 -> 4 -> 2 -> 1, ProcGen 64 -> 32 -> 16 -> 8, Atari 84 -> 42 -> 21 -> 11)
+        image_sizes = []
+        size = self.n_input_size
+        for _ in depths:
+            image_sizes.append([size, (size + 1) // 2])
+            size = (size + 1) // 2
 
         self.impala_conv_sequences = []
         for depth_i in range(len(depths)):

@@ -15,7 +15,7 @@ FEATURES_DIM = 32
 MINIGRID_ENV = "MiniGrid-Empty-5x5-v0"
 ALL_INT_REW_SOURCES = [
     ModelType.NoModel, ModelType.DEIR, ModelType.AEGIS, ModelType.ICM, ModelType.RND,
-    ModelType.NGU, ModelType.NovelD, ModelType.PlainForward, ModelType.PlainInverse,
+    ModelType.NGU, ModelType.NovelD, ModelType.PlainForward, ModelType.PlainInverse, ModelType.StateEntropy,
 ]
 
 

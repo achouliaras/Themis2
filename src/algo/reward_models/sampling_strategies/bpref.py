@@ -13,7 +13,8 @@ import numpy as np
 #                  or B-Pref's concatenated states, which need a fixed length
 #   KCenterDisagreement / KCenterEntropy   the half of the candidates with the largest disagreement / entropy, then
 #                  KCenter on them
-# (The human pipeline's samplers, which work on video files, are video_pipeline.py's.)
+# (The human pipeline's samplers, which work on video files, are video_pipeline.py's: these six among them, on the
+# recorded clips, in bpref_human.py.)
 SYNTHETIC_STRATEGIES = ("Uniform", "Disagreement", "Entropy", "KCenter", "KCenterDisagreement", "KCenterEntropy")
 # The strategies that need the ensemble members trained each on its own loss: with the loss on the members' mean
 # return only their mean is fitted, so their spread is not an uncertainty

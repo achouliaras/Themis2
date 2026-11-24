@@ -1,12 +1,15 @@
 """Tests of the supported env suites beyond MiniGrid (Atari, Box2D), of vector observations and of the MiniGrid
 observation options (--can_see_walls, --image_noise_scale)."""
 import importlib.util
+import os
+import random
 import types
 
 import gymnasium as gym
 import numpy as np
 import pytest
 import torch as th
+from click.testing import CliRunner
 from stable_baselines3.common.vec_env import VecTransposeImage
 
 from src.algo.common_models.mlp_extractors import MlpFeaturesExtractor
@@ -16,8 +19,10 @@ from src.algo.reward_models.mlp_ensemble import MLPEnsemble
 from src.algo.reward_models.rm_trainer import RewardModelTrainer
 from src.algo.sac_model import SACModel
 from src.algo.sac_trainer import SACTrainer
+from src.env.atari_envs import ATARI_FRAME_SKIP
 from src.env.subproc_vec_env import CustomSubprocVecEnv, set_obs_options
-from src.utils.configs import TrainingConfig
+from src import train
+from src.utils.configs import TrainingConfig, check_observation_space
 from src.utils.enum_types import EnvSrc, ModelType
 from tests.common import FEATURES_DIM, make_policy_kwargs, make_minigrid_env
 
@@ -28,10 +33,10 @@ requires_box2d = pytest.mark.skipif(importlib.util.find_spec("Box2D") is None, r
 INT_REW_SOURCES = [ModelType.NoModel, ModelType.AEGIS, ModelType.DEIR, ModelType.RND, ModelType.NGU]
 
 
-def make_config(env_source, game_name, num_processes=2):
+def make_config(env_source, game_name, num_processes=2, **options):
     config = TrainingConfig()
     for key, value in dict(env_source=env_source, num_processes=num_processes, log_dir=None, run_id=0,
-                           record_video=0, fully_obs=0, fixed_seed=-1).items():
+                           record_video=0, fully_obs=0, fixed_seed=-1, **options).items():
         setattr(config, key, value)
     config.init_env_name(game_name, None)
     return config
@@ -280,3 +285,246 @@ def test_trajectory_generation_rejects_the_obs_options():
         config = types.SimpleNamespace(can_see_walls=can_see_walls, image_noise_scale=image_noise_scale)
         with pytest.raises(ValueError, match="generating trajectories"):
             generate_trajectories(config)
+
+
+# ----------------------------------------------------------------------------------------------------
+# BabyAI and --max_episode_steps
+# ----------------------------------------------------------------------------------------------------
+
+def test_babyai_ids_pass_through_and_other_ids_do_not_change():
+    assert make_config('minigrid', 'BabyAI-GoToRedBall-v0').env_name == 'BabyAI-GoToRedBall-v0'
+    assert make_config('minigrid', 'DoorKey-8x8').env_name == 'MiniGrid-DoorKey-8x8-v0'
+    assert make_config('minigrid', 'MiniGrid-DoorKey-8x8-v0').env_name == 'MiniGrid-DoorKey-8x8-v0'
+
+
+def test_the_default_passes_no_time_limit(monkeypatch):
+    from src.utils import configs
+    seen, real_make = {}, gym.make
+    # (A stand-in for the vector env, with the image observations that `get_venv` checks)
+    built = types.SimpleNamespace(observation_space=gym.spaces.Box(0, 255, (3, 7, 7), np.uint8))
+    monkeypatch.setattr(configs, 'make_vec_env', lambda *args, **kwargs: seen.update(kwargs) or built)
+    monkeypatch.setattr(configs.gym, 'make', lambda *args, **kwargs: seen.update(make=kwargs) or real_make(*args, **kwargs))
+    config = make_config('minigrid', 'DoorKey-8x8')  # As the scripts that build a config without the option
+    config.get_venv(None, record_video=False)
+    assert seen['env_kwargs'] == {}
+    config.get_env(config.get_wrapper_class()).close()
+    assert seen['make'] == dict(render_mode='rgb_array')
+
+
+def play_until_episodes_end(venv, n_steps):
+    venv.action_space.seed(0)
+    venv.reset()
+    for _ in range(n_steps):
+        _, _, dones, infos = venv.step(np.array([venv.action_space.sample() for _ in range(venv.num_envs)]))
+        if dones.any():
+            return infos[int(np.flatnonzero(dones)[0])]
+    return None
+
+
+@pytest.mark.parametrize("env_source, game_name", [
+    ('minigrid', 'DoorKey-8x8'), ('minigrid', 'BabyAI-GoToRedBall-v0'), ('classic_control', 'CartPole'),
+    pytest.param('atari', 'Pong', marks=requires_ale),
+    pytest.param('box2d', 'LunarLander', marks=requires_box2d),
+])
+def test_max_episode_steps_really_caps_the_episodes(env_source, game_name):
+    limit = 5 if env_source != 'atari' else 400  # (in ALE frames, 4 per agent step)
+    config = make_config(env_source, game_name, max_episode_steps=limit)
+    for venv in [config.get_venv(config.get_wrapper_class(), record_video=False), make_env(config)]:
+        try:
+            info = play_until_episodes_end(venv, limit + 1)
+            assert info is not None and info['TimeLimit.truncated']
+            assert venv.get_attr('spec')[0].max_episode_steps == limit
+        finally:
+            venv.close()
+
+
+@requires_ale
+def test_monitor_sees_the_true_reward_of_episodes_the_limit_cuts():
+    # gym.make puts the TimeLimit inside Monitor, which closes the episode with all of its reward, in ALE frames. (Pong's
+    # rewards are +1 and -1 and it has no lives, so that the agent's clipped rewards add up to the same)
+    config = make_config('atari', 'Pong', num_processes=1, max_episode_steps=1000)
+    venv = config.get_venv(config.get_wrapper_class(), record_video=False)
+    try:
+        venv.action_space.seed(0)
+        venv.reset()
+        total, dones = 0.0, [False]
+        while not dones[0]:
+            _, rewards, dones, infos = venv.step(np.array([venv.action_space.sample()]))
+            total += rewards[0]
+        assert infos[0]['TimeLimit.truncated']
+        assert infos[0]['episode']['l'] == 1000 and infos[0]['episode']['r'] == total != 0
+    finally:
+        venv.close()
+
+
+def bare_trainer(env, **attributes):
+    # A trainer as an older checkpoint: no attribute but those given
+    trainer = RewardModelTrainer.__new__(RewardModelTrainer)
+    trainer.env = env
+    trainer.__dict__.update(attributes)
+    return trainer
+
+
+def babyai_venv(num_processes=2, seed=0, **options):
+    config = make_config('minigrid', 'BabyAI-GoToRedBall-v0', num_processes=num_processes, **options)
+    return config.get_venv(config.get_wrapper_class(), seed=seed, record_video=False)
+
+
+def test_option_comes_before_the_env_limit():
+    env = make_minigrid_env(n_envs=1)
+    try:
+        assert bare_trainer(env).max_episode_length == env.get_attr('max_steps')[0]
+        assert bare_trainer(env, max_episode_steps=7).max_episode_length == 7
+        assert bare_trainer(env, max_episode_steps=0).max_episode_length == env.get_attr('max_steps')[0]
+    finally:
+        env.close()
+
+
+def test_the_largest_max_steps_across_the_envs():
+    env = make_minigrid_env(n_envs=3)
+    try:
+        env.envs[1].unwrapped.max_steps = 500
+        assert bare_trainer(env).max_episode_length == 500
+    finally:
+        env.close()
+
+
+def test_babyai_limit_is_read_after_a_reset_of_a_new_env_only_once(monkeypatch):
+    # Its max_steps is 0 until reset, and train_rm.py and train.py's human branch pass the agent's envs: they must not
+    # be reset (their seeds, used up, would change the agent's first episodes)
+    makes = []
+    real_make = gym.make
+    monkeypatch.setattr(gym, 'make', lambda *args, **kwargs: makes.append(args) or real_make(*args, **kwargs))
+    venv, twin = babyai_venv(), babyai_venv()
+    try:
+        assert venv.get_attr('max_steps') == [0, 0]
+        trainer = bare_trainer(venv)
+        assert trainer.max_episode_length == 64 and trainer.max_episode_length == 64
+        assert makes == [('BabyAI-GoToRedBall-v0',)]
+        assert venv.get_attr('max_steps') == [0, 0]
+        assert np.array_equal(venv.reset(), twin.reset())
+    finally:
+        venv.close()
+        twin.close()
+
+
+def test_reading_the_babyai_limit_leaves_the_global_generators_alone():
+    random_state, numpy_state, torch_state = random.getstate(), np.random.get_state(), th.get_rng_state()
+    venv = babyai_venv(num_processes=1)
+    try:
+        bare_trainer(venv).max_episode_length
+    finally:
+        venv.close()
+    assert random.getstate() == random_state and th.equal(th.get_rng_state(), torch_state)
+    assert all(np.array_equal(a, b) for a, b in zip(np.random.get_state(), numpy_state))
+
+
+def test_limit_from_the_spec_without_max_steps():
+    config = make_config('classic_control', 'CartPole')
+    venv = config.get_venv(None, record_video=False)
+    try:
+        assert not venv.has_attr('max_steps')
+        assert bare_trainer(venv).max_episode_length == 500
+        # The worker is alive: get_attr of a missing attribute would have killed it
+        assert len(venv.get_attr('spec')) == 2
+    finally:
+        venv.close()
+
+
+@requires_ale
+def test_atari_needs_the_option_and_says_so():
+    config = make_config('atari', 'Pong')
+    venv = config.get_venv(config.get_wrapper_class(), record_video=False)
+    try:
+        assert not venv.has_attr('max_steps')  # Through VecFrameStack, in a CustomSubprocVecEnv
+        with pytest.raises(AttributeError, match="--max_episode_steps"):
+            bare_trainer(venv).max_episode_length
+        assert venv.get_attr('spec')[0].max_episode_steps is None  # The workers are alive
+    finally:
+        venv.close()
+    config = make_config('atari', 'Pong', max_episode_steps=400)
+    venv = config.get_venv(config.get_wrapper_class(), record_video=False)
+    try:
+        # Also without the option reaching the trainer: gym.make puts the limit in the spec
+        assert bare_trainer(venv).max_episode_length == 400
+        assert bare_trainer(venv, max_episode_steps=400).max_episode_length == 400
+    finally:
+        venv.close()
+
+
+def test_the_reward_model_counts_agent_steps():
+    assert make_config('atari', 'Pong', max_episode_steps=4000).get_max_agent_steps() == 1000
+    # A last, partial skip is still a step
+    assert make_config('atari', 'Pong', max_episode_steps=401).get_max_agent_steps() == 101
+    assert make_config('minigrid', 'DoorKey-8x8', max_episode_steps=7).get_max_agent_steps() == 7
+    assert make_config('classic_control', 'CartPole', max_episode_steps=7).get_max_agent_steps() == 7
+
+
+@requires_ale
+def test_the_agent_steps_of_an_atari_episode_stay_within_the_limit():
+    config = make_config('atari', 'Pong', num_processes=1, max_episode_steps=402)
+    venv = config.get_venv(config.get_wrapper_class(), record_video=False)
+    try:
+        venv.action_space.seed(0)
+        venv.reset()
+        steps, dones = 0, [False]
+        while not dones[0]:
+            _, _, dones, infos = venv.step(np.array([venv.action_space.sample()]))
+            steps += 1
+        assert infos[0]['TimeLimit.truncated'] and infos[0]['episode']['l'] == 402
+        # (The no-ops of the reset also count against the limit, in frames)
+        assert 402 // ATARI_FRAME_SKIP - 8 <= steps <= config.get_max_agent_steps() == 101
+    finally:
+        venv.close()
+
+
+def test_the_scripts_help_names_the_supported_envs():
+    for script in ["train", "train_rm", "generate_trajectories"]:
+        options = {p.name: p.help for p in __import__(f"src.{script}", fromlist=["main"]).main.params}
+        for source in ['minigrid', 'atari', 'box2d', 'mujoco', 'classic_control']:
+            assert source in options['env_source']
+        assert 'BabyAI-GoToRedBall-v0' in options['game_name'] and 'Pong' in options['game_name']
+        # Type 0 has no strides, which on 84x84 frames makes it the largest
+        assert 'Atari' in options['policy_cnn_type'] and 'Atari' in options['model_cnn_type']
+
+
+def test_scripts_expose_max_episode_steps_off_by_default():
+    for script in ["train", "train_rm", "generate_trajectories"]:
+        module = __import__(f"src.{script}", fromlist=["main"])
+        assert {p.name: p.default for p in module.main.params}['max_episode_steps'] == 0
+
+
+# ----------------------------------------------------------------------------------------------------
+# Tabular envs (Gymnasium's Toy Text) are refused
+# ----------------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("game_name", ["FrozenLake-v1", "FrozenLake8x8-v1", "Taxi-v3", "CliffWalking-v0", "Blackjack-v1",
+                                       "Taxi"])
+def test_tabular_envs_are_refused_by_name(game_name):
+    config = TrainingConfig()
+    config.env_source = 'classic_control'
+    with pytest.raises(ValueError, match="is a tabular environment"):
+        config.init_env_name(game_name, None)
+
+
+def test_the_cli_refuses_a_tabular_env_before_the_run_starts(tmp_path):
+    result = CliRunner().invoke(train.main, [f'--log_dir={tmp_path}', '--env_source=classic_control',
+                                             '--game_name=FrozenLake-v1', '--num_processes=2'])
+    assert isinstance(result.exception, ValueError) and 'tabular' in str(result.exception)
+    assert not os.listdir(tmp_path)
+
+
+@pytest.mark.parametrize("space", [gym.spaces.Discrete(16), gym.spaces.MultiDiscrete([3, 4]),
+                                   gym.spaces.Tuple((gym.spaces.Discrete(2), gym.spaces.Discrete(3)))],
+                         ids=["discrete", "multi-discrete", "tuple"])
+def test_state_number_observations_are_refused(space):
+    with pytest.raises(ValueError, match="image and vector observations only"):
+        check_observation_space(space, 'Some-v0')
+
+
+@pytest.mark.parametrize("game_name", ["CartPole-v1", "Acrobot-v1", "MountainCar-v0"])
+def test_vector_envs_are_not_refused(game_name):
+    config = TrainingConfig()
+    config.env_source = 'classic_control'
+    config.init_env_name(game_name, None)
+    check_observation_space(gym.make(game_name).observation_space, game_name)

@@ -16,11 +16,14 @@ import logging
 logging.getLogger("imageio").setLevel(logging.ERROR)
 os.environ["IMAGEIO_FFMPEG_EXE_LOG_LEVEL"] = "error"
 from src.algo.reward_models.sampling_strategies import UniformSampling, BordaCopelandSampling, SwissInfoGainSampling, TrueSkillSampling, CustomSampling
+from src.algo.reward_models.sampling_strategies.bpref_human import BPrefSampling, HUMAN_STRATEGIES
 from src.algo.algo_utils import algo_option
-from src.utils.configs import TrainingConfig
+from src.utils.configs import LABEL_STUDIO_DATA_DIR, TrainingConfig, WANDB_ENTITY
 from src.utils.enum_types import SamplingStrategy, VideoProcessingMode
-from src.utils.notifications import notify_new_round, notify_iteration_done, notify_new_iteration_started
-from src.utils.label_studio_io import upload_new_batch, download_labels, WEBHOOK_PORT, labeling_completed_event, start_webhook_listener
+from src.utils.notifications import notify_new_round, notify_iteration_done, notify_new_iteration_started, set_notify_url
+from src.utils.label_studio_io import upload_new_batch, download_labels, WEBHOOK_PORT, labeling_completed_event, start_webhook_listener, \
+    set_bridge_url
+from src.utils import label_studio_io, notifications as annotator_notifications
 from stable_baselines3.common.utils import set_random_seed
 
 def get_trajectory_ids(path, run_id=None):
@@ -43,6 +46,12 @@ def get_unique_trajectories_from_csv(csv_path, curr_iter):
     and returns a set of all individual trajectory names.
     """
     pattern = re.compile(rf"^traj(\d{{2}})_(\d{{2}})_(\d{{2}})$")
+    if not os.path.exists(csv_path):
+        # A new label folder: no labels before the first iteration
+        if curr_iter > 0:
+            raise FileNotFoundError(f"No labels at {csv_path}: iteration {curr_iter} needs those of the iterations "
+                                    f"before it")
+        return set(), set()
     try:
         # 1. Read only the 'filename' column for efficiency
         df = pd.read_csv(csv_path, usecols=['filename', 'iteration'])
@@ -213,7 +222,7 @@ class VideoFramework:
             input_path = os.path.join(config.log_dir, "traj_videos")
         if not os.path.exists(input_path):
             raise FileNotFoundError(f"Input path {input_path} does not exist. Please ensure trajectory videos are generated before running the video pipeline.")
-        output_path = os.path.join(f"/home/achouliaras/crowdsourcing-platform/label-studio/data/{config.exp_group_name}")
+        output_path = os.path.join(config.preference_dir, config.exp_group_name)
         os.makedirs(output_path, exist_ok=True)
 
         self.config = config
@@ -273,6 +282,17 @@ class VideoFramework:
                                           preferences_csv=self.preferences_csv, 
                                           sampler_state_json=self.sampler_state_json,
                                           curr_iter=self.config.curr_iter)
+        elif self.sampling_strategy.name in HUMAN_STRATEGIES:
+            # B-Pref's strategies, as the synthetic teacher's: pair_num pairs of the new clips, scored by the latest
+            # reward model of --rm_dir (default this run's log dir); uniform at the first iteration
+            self.sampler = BPrefSampling(traj_ids=self.video_names,
+                                         new_episodes=self.new_episodes_names,
+                                         strategy=self.sampling_strategy.name,
+                                         n_pairs=self.config.pair_num,
+                                         preferences_csv=self.preferences_csv,
+                                         rm_dir=self.config.rm_dir or self.config.log_dir,
+                                         curr_iter=self.config.curr_iter,
+                                         query_candidates=self.config.query_candidates)
         else:
             raise ValueError(f"Unsupported sampling strategy: {self.sampling_strategy}")
 
@@ -358,11 +378,15 @@ class VideoFramework:
 @algo_option
 @click.option('--run_id', default=0, type=int, help='Index (and seed) of the current run')
 @click.option('--group_name', type=str, help='Group name (wandb option), leave blank if not logging with wandb')
+@click.option('--wandb_entity', default=WANDB_ENTITY, type=str, help='wandb team (or user name) that logs the run, with --group_name')
 @click.option('--log_dir', default='./logs', type=str, help='Directory for saving training logs')
 @click.option('--notifications', default=False, type=bool, help='Whether to send notifications to annotators via the bridge')
+@click.option('--preference_dir', default=LABEL_STUDIO_DATA_DIR, type=str, help='Label Studio\'s data directory: clips go to <preference_dir>/<exp_group_name>/videos and labels to .../labels, where train_rm.py reads them')
+@click.option('--bridge_url', default=label_studio_io.BRIDGE_URL, type=str, help='URL of the Label Studio bridge')
+@click.option('--notify_url', default=annotator_notifications.BRIDGE_URL, type=str, help='URL of the bridge endpoint that emails the annotators (with --notifications)')
 # Env params
-@click.option('--env_source', default='minigrid', type=str, help='minigrid or procgen')
-@click.option('--game_name', default="DoorKey-8x8", type=str, help='e.g. DoorKey-8x8, ninja, jumper')
+@click.option('--env_source', default='minigrid', type=str, help='minigrid, atari, procgen, box2d, mujoco or classic_control')
+@click.option('--game_name', default="DoorKey-8x8", type=str, help='e.g. DoorKey-8x8 (minigrid), Pong (atari), coinrun (procgen)')
 @click.option('--project_name', required=False, type=str, help='Where to store training logs (wandb option)')
 @click.option('--fixed_seed', default=-1, type=int, help='Whether to use a fixed env seed (MiniGrid)')
 # Reward Model params
@@ -370,12 +394,14 @@ class VideoFramework:
 @click.option('--curr_iter', default=0, type=int, help='Current iteration of reward model training (used for sampling strategy state management)')
 # Reward params
 @click.option('--int_rew_source', default='NoModel', type=str,
-              help='Source of IRs: [NoModel|AEGIS|DEIR|ICM|RND|NGU|NovelD|PlainDiscriminator|PlainInverse|PlainForward]')
+              help='Source of IRs: [NoModel|AEGIS|DEIR|ICM|RND|NGU|NovelD|PlainDiscriminator|PlainInverse|PlainForward|StateEntropy]')
 # Logging & Video Generation options
 @click.option('--write_local_logs', default=0, type=int, help='Whether to output training logs locally')
 @click.option('--exp_group_name', default='cgroup', type=str, help='Experimenal group name for organizing output videos')
 @click.option('--sampling_strategy', default='SwissTournament', type=str, 
-              help='Strategy for sampling trajectory pairs for video generation: [Random|SwissTournament|SwissInfoGain|Copeland]')
+              help='Strategy for sampling trajectory pairs for video generation: [uniform|swiss_tournament|swiss_info_gain|borda_copeland|trueskill|custom], or one of B-Pref\'s six query strategies, as the synthetic teacher\'s (train.py): [bpref_uniform|entropy|disagreement|kcenter|kcenter_entropy|kcenter_disagreement]. These draw --pair_num pairs of the new clips, uniformly (bpref_uniform, and every one at --curr_iter=0) or among --query_candidates x --pair_num drawn uniformly, by the latest reward model of --rm_dir (entropy, disagreement and the hybrids; disagreement and kcenter_disagreement need an RM ensemble trained with --rm_loss=member_mean or member_sum) or the clips\' mean observations against the labelled pairs (kcenter)')
+@click.option('--query_candidates', default=10, type=int, help='B-Pref strategies other than bpref_uniform: they select --pair_num pairs among this many times --pair_num pairs drawn uniformly (B-Pref\'s large_batch, as train.py\'s)')
+@click.option('--rm_dir', default=None, type=str, help='B-Pref strategies that score clips with a reward model: the run log dir with its reward_models/ (the latest is used) and an RL checkpoint (default: this run\'s log dir, where train_rm.py saves them)')
 @click.option('--video_processing_mode', default='SideBySide', type=str, 
               help='Mode for processing video pairs: [SideBySide|TopBottom]')
 @click.option('--num_processes', default=8, type=int, help='Number of processes editing videos (workers)')
@@ -383,8 +409,8 @@ class VideoFramework:
 @click.option('--traj_overwrite', default=True, type=bool, help='Whether the generated trajectory pairs should replace existing ones in the output directory (if 0, trajectories will be saved alongside existing ones, possibly overwriting ones with the same name)')
 @click.option('--record_video', default=0, type=int, help='Whether the environment should be wrapped in a video recorder (don\'t use for human feedback setting)')
 @click.option('--env_render', default=0, type=int, help='Whether to render games in human mode')
-def main(algo, run_id, group_name, log_dir, notifications, env_source, game_name, project_name, fixed_seed, pair_num, curr_iter, int_rew_source, 
-         write_local_logs, exp_group_name, sampling_strategy, video_processing_mode, num_processes, add_xai_videos, traj_overwrite, record_video, env_render):
+def main(algo, run_id, group_name, wandb_entity, log_dir, notifications, preference_dir, bridge_url, notify_url, env_source, game_name, project_name, fixed_seed, pair_num, curr_iter, int_rew_source, 
+         write_local_logs, exp_group_name, sampling_strategy, query_candidates, rm_dir, video_processing_mode, num_processes, add_xai_videos, traj_overwrite, record_video, env_render):
     
     set_random_seed(run_id, using_cuda=False)
     args = locals().items()
@@ -393,6 +419,8 @@ def main(algo, run_id, group_name, log_dir, notifications, env_source, game_name
     config.init_env_name(game_name, project_name)
     config.init_meta_info()
     config.init_logger()
+    set_bridge_url(bridge_url)
+    set_notify_url(notify_url)
 
     engine = VideoFramework(config=config)
     

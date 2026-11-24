@@ -1,7 +1,13 @@
 import requests
 
 PORT=6009
+# The bridge's endpoint that emails the annotators (video_pipeline.py --notify_url)
 BRIDGE_URL = f"http://daisthree.ucd.ie:{PORT}/send_emails"
+
+
+def set_notify_url(url: str) -> None:
+    global BRIDGE_URL
+    BRIDGE_URL = url
 
 def notify_annotators(group_name, subject, body):
     '''

@@ -12,10 +12,15 @@ from src.utils.enum_types import ModelType
 from stable_baselines3.common.base_class import BaseAlgorithm
 from stable_baselines3.common.policies import BasePolicy
 from stable_baselines3.common.type_aliases import GymEnv, MaybeCallback, Schedule
+from stable_baselines3.common.utils import update_learning_rate
 
 from torch.nn import functional as F
 
 from typing import Any, Dict, List, Optional, Tuple, Type, Union
+
+
+# Options that are left out of the trainer kwargs and checkpoints at their defaults, so that those stay as they were
+SAC_TRAINER_DEFAULTS = dict(sac_actor_lr=-1.0, sac_critic_lr=-1.0, sac_alpha_lr=-1.0, actor_update_frequency=1)
 
 
 class SACTrainer(KLReferenceMixin, SACRollout):
@@ -35,6 +40,11 @@ class SACTrainer(KLReferenceMixin, SACRollout):
     :param kl_coef: Coefficient of a KL penalty to the policy at the start of the training phase (the pretrained
         policy), as `PPOTrainer`'s (discrete actions; see `sac_update`), with the same schedules (`kl_schedule`,
         `kl_target`, `kl_horizon`, `kl_anneal_steps`, `kl_final_ratio`, see `KLReferenceMixin`).
+    :param sac_actor_lr: Fixed learning rate of the actor head (negative: follow `learning_rate`).
+    :param sac_critic_lr: Same, for the critics and the shared CNN + GRU encoder, which the critic loss trains.
+    :param sac_alpha_lr: Same, for the entropy coefficient (when it is learnt).
+    :param actor_update_frequency: Update the actor and the entropy coefficient every X gradient steps. The critics, the
+        encoder (with the KL penalty of the critic loss) and the target networks keep their own pace.
     """
     def __init__(
         self,
@@ -94,6 +104,10 @@ class SACTrainer(KLReferenceMixin, SACRollout):
         kl_horizon: int = 10000,
         kl_anneal_steps: int = 0,
         kl_final_ratio: float = 0.01,
+        sac_actor_lr: float = -1.0,
+        sac_critic_lr: float = -1.0,
+        sac_alpha_lr: float = -1.0,
+        actor_update_frequency: int = 1,
     ):
         super(SACTrainer, self).__init__(
             policy,
@@ -158,6 +172,10 @@ class SACTrainer(KLReferenceMixin, SACRollout):
         self.log_ent_coef = None
         self.ent_coef_optimizer = None
         self.ent_coef_tensor = None
+        self.sac_actor_lr = sac_actor_lr
+        self.sac_critic_lr = sac_critic_lr
+        self.sac_alpha_lr = sac_alpha_lr
+        self.actor_update_frequency = actor_update_frequency
         # KL penalty to the policy at the start of the training phase (the pretrained policy), as in RLHF
         if kl_coef > 0 and not isinstance(self.action_space, spaces.Discrete):
             raise NotImplementedError("The KL penalty of SAC is only implemented for discrete actions")
@@ -165,6 +183,15 @@ class SACTrainer(KLReferenceMixin, SACRollout):
         self._check_settings()
         if _init_setup_model:
             self._setup_model()
+
+    def _check_settings(self) -> None:
+        super()._check_settings()
+        if getattr(self, 'actor_update_frequency', 1) < 1:
+            raise ValueError("actor_update_frequency must be at least 1")
+
+    def _excluded_save_params(self) -> list:
+        return super()._excluded_save_params() + [name for name, default in SAC_TRAINER_DEFAULTS.items()
+                                                  if getattr(self, name, default) == default]
 
     def _setup_model(self) -> None:
         super(SACTrainer, self)._setup_model()
@@ -226,6 +253,9 @@ class SACTrainer(KLReferenceMixin, SACRollout):
         # losses: to the critic loss for the encoder (the gradients it leaves on the actor head are cleared before the
         # actor update), and to the actor loss for the actor head
         use_kl = self.kl_coef > 0 and self._kl_ref_policy is not None and data.ref_log_probs is not None
+        # Counted on the gradient steps, of which one env step can have several. The first one always includes the actor,
+        # and a resumed run keeps the pace (`_n_updates` is saved)
+        update_actor = self._n_updates % getattr(self, 'actor_update_frequency', 1) == 0
 
         def kl_to_reference(probs, log_probs):
             return (probs * (log_probs - data.ref_log_probs)).sum(dim=-1).mean()
@@ -240,43 +270,48 @@ class SACTrainer(KLReferenceMixin, SACRollout):
             current_q_values = self.policy.q_values(features, data.actions)
         critic_loss = 0.5 * sum(F.mse_loss(current_q, target_q_values) for current_q in current_q_values)
         encoder_loss = critic_loss
+        kl_ref = None
         if use_kl:
-            encoder_loss = critic_loss + self._kl_coef_value * kl_to_reference(*self.policy.action_probs(features))
+            kl_ref = kl_to_reference(*self.policy.action_probs(features))
+            encoder_loss = critic_loss + self._kl_coef_value * kl_ref
 
         self.policy.critic_optimizer.zero_grad()
         encoder_loss.backward()
         self._clip_grad_norm(self.policy.critic_parameters())
         self.policy.critic_optimizer.step()
 
-        # Actor update, on detached features so that the encoder is only trained by the critic
-        features = features.detach()
-        if is_discrete:
-            probs, log_probs = self.policy.action_probs(features)
-            with th.no_grad():
-                min_q_values = self.policy.min_q_values(features)
-            actor_loss = (probs * (ent_coef * log_probs - min_q_values)).sum(dim=-1).mean()
-            entropy = -(probs * log_probs).sum(dim=-1)
-            if use_kl:
-                kl_ref = kl_to_reference(probs, log_probs)
-                actor_loss = actor_loss + self._kl_coef_value * kl_ref
-        else:
-            actions_pi, log_prob = self.policy.action_log_prob(features)
-            min_q_values = self.policy.min_q_values(features, actions_pi)
-            actor_loss = (ent_coef * log_prob.reshape(-1, 1) - min_q_values).mean()
-            entropy = -log_prob
+        # Actor and entropy coefficient updates. Between them the KL penalty still reaches the encoder through the critic
+        # loss; the gradients it leaves on the actor head are cleared with those of the next actor update
+        actor_loss, entropy, ent_coef_loss = None, None, None
+        if update_actor:
+            # Actor update, on detached features so that the encoder is only trained by the critic
+            features = features.detach()
+            if is_discrete:
+                probs, log_probs = self.policy.action_probs(features)
+                with th.no_grad():
+                    min_q_values = self.policy.min_q_values(features)
+                actor_loss = (probs * (ent_coef * log_probs - min_q_values)).sum(dim=-1).mean()
+                entropy = -(probs * log_probs).sum(dim=-1)
+                if use_kl:
+                    kl_ref = kl_to_reference(probs, log_probs)
+                    actor_loss = actor_loss + self._kl_coef_value * kl_ref
+            else:
+                actions_pi, log_prob = self.policy.action_log_prob(features)
+                min_q_values = self.policy.min_q_values(features, actions_pi)
+                actor_loss = (ent_coef * log_prob.reshape(-1, 1) - min_q_values).mean()
+                entropy = -log_prob
 
-        self.policy.actor_optimizer.zero_grad()
-        actor_loss.backward()
-        self._clip_grad_norm(list(self.policy.actor.parameters()))
-        self.policy.actor_optimizer.step()
+            self.policy.actor_optimizer.zero_grad()
+            actor_loss.backward()
+            self._clip_grad_norm(list(self.policy.actor.parameters()))
+            self.policy.actor_optimizer.step()
 
-        # Entropy coefficient update: decrease it when the entropy exceeds the target, and vice versa
-        ent_coef_loss = None
-        if self.ent_coef_optimizer is not None:
-            ent_coef_loss = (self.log_ent_coef * (entropy - self.target_entropy).detach()).mean()
-            self.ent_coef_optimizer.zero_grad()
-            ent_coef_loss.backward()
-            self.ent_coef_optimizer.step()
+            # Entropy coefficient update: decrease it when the entropy exceeds the target, and vice versa
+            if self.ent_coef_optimizer is not None:
+                ent_coef_loss = (self.log_ent_coef * (entropy - self.target_entropy).detach()).mean()
+                self.ent_coef_optimizer.zero_grad()
+                ent_coef_loss.backward()
+                self.ent_coef_optimizer.step()
 
         # Logging
         self.training_stats.add(
@@ -284,7 +319,7 @@ class SACTrainer(KLReferenceMixin, SACRollout):
             actor_loss=actor_loss,
             ent_coef_loss=ent_coef_loss,
             ent_coef=ent_coef,
-            entropy=entropy.mean(),
+            entropy=None if entropy is None else entropy.mean(),
             q_values=th.stack(current_q_values).mean(),
             target_q_values=target_q_values.mean(),
             rewards=data.rewards.mean(),
@@ -293,12 +328,23 @@ class SACTrainer(KLReferenceMixin, SACRollout):
         if use_kl:
             self.training_stats.add(kl_ref=kl_ref)
 
+    def _apply_network_learning_rates(self) -> None:
+        # `_update_learning_rate` writes the one schedule of --learning_rate into every optimizer at every train() call,
+        # so the rates of the networks have to go on top of it (-1 and checkpoints from before these options: no rate)
+        for optimizer, name in ((self.policy.actor_optimizer, 'sac_actor_lr'),
+                                (self.policy.critic_optimizer, 'sac_critic_lr'),
+                                (self.ent_coef_optimizer, 'sac_alpha_lr')):
+            learning_rate = getattr(self, name, -1.0)
+            if optimizer is not None and learning_rate >= 0:
+                update_learning_rate(optimizer, learning_rate)
+
     def train(self, gradient_steps: int, batch_size: int = 256) -> None:
         # Update optimizers learning rate
         optimizers = [self.policy.actor_optimizer, self.policy.critic_optimizer]
         if self.ent_coef_optimizer is not None:
             optimizers.append(self.ent_coef_optimizer)
         self._update_learning_rate(optimizers)
+        self._apply_network_learning_rates()
         # The KL coefficient of these updates (annealed with the samples collected since the start of training)
         self._schedule_kl_coef()
 

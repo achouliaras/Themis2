@@ -1,6 +1,8 @@
 """Tests of the algorithm-agnostic pipeline: `algo_utils` and the human preference data loading."""
+import glob
 import inspect
 import os
+import pathlib
 import types
 
 import click
@@ -8,22 +10,25 @@ import numpy as np
 import pandas as pd
 import pytest
 import torch as th
+import yaml
 from click.testing import CliRunner
 from stable_baselines3.common.vec_env import VecTransposeImage
 from torch import nn
 
 from src.algo import algo_utils
-from src.algo.buffers.preference_buffer import PreferenceBuffer, recorded_next_valid, rl_next_inputs
+from src.algo.buffers.preference_buffer import PreferenceBuffer, preference_buffer_bytes, recorded_next_valid, \
+    rl_next_inputs
 from src.algo.common_models.cnns import BatchNormCnnFeaturesExtractor
 from src.algo.ppo_model import PPOModel
 from src.algo.ppo_trainer import PPOTrainer
 from src.algo.reward_models.mlp_ensemble import MLPEnsemble
 from src.algo.reward_models.rm_trainer import RewardModelTrainer
 from src.algo.sac_model import SACModel
-from src.algo.sac_trainer import SACTrainer
+from src.algo.sac_trainer import SACTrainer, SAC_TRAINER_DEFAULTS
 from src.utils.configs import TrainingConfig
 from src.utils.enum_types import ModelType
 from src.utils.loggers import LocalLogger
+from src.utils.run_config import write_run_config, yaml_safe
 from tests.common import FEATURES_DIM, make_policy_kwargs, make_minigrid_env
 
 PPO_OPTIONS = dict(n_epochs=4, model_n_epochs=4, gae_lambda=0.95, pg_coef=1.0, vf_coef=0.5, ent_coef=0.01,
@@ -33,7 +38,8 @@ PPO_OPTIONS = dict(n_epochs=4, model_n_epochs=4, gae_lambda=0.95, pg_coef=1.0, v
                    rm_disturbance_size=1.0, rm_spin_cap=8, rm_ball_grace=0)
 SAC_OPTIONS = dict(buffer_size=100_000, learning_starts=1_000, train_freq=1, gradient_steps=1, tau=0.005,
                    target_update_interval=1, sac_ent_coef='auto', target_entropy_scale=0.3, backup_entropy=True,
-                   sac_max_grad_norm=-1.0, save_replay_buffer=1)
+                   sac_max_grad_norm=-1.0, sac_actor_lr=-1.0, sac_critic_lr=-1.0, sac_alpha_lr=-1.0,
+                   actor_update_frequency=1, save_replay_buffer=1)
 
 
 # ----------------------------------------------------------------------------------------------------
@@ -145,6 +151,23 @@ def test_trainer_kwargs_options():
     assert trainer_kwargs['rm_rew_coef'] == 0.01
 
 
+def test_trainer_kwargs_pass_the_sac_learning_rates():
+    config = make_config(algo='sac', sac_actor_lr=1e-4, sac_critic_lr=2e-4, sac_alpha_lr=5e-4, actor_update_frequency=2)
+    trainer_kwargs = algo_utils.get_trainer_kwargs(config, {}, None)
+    assert (trainer_kwargs['sac_actor_lr'], trainer_kwargs['sac_critic_lr'], trainer_kwargs['sac_alpha_lr']) == (1e-4, 2e-4, 5e-4)
+    assert trainer_kwargs['actor_update_frequency'] == 2
+    # Scripts without the SAC options, and PPO
+    for name in ('sac_actor_lr', 'sac_critic_lr', 'sac_alpha_lr', 'actor_update_frequency'):
+        delattr(config, name)
+    assert not SAC_TRAINER_DEFAULTS.keys() & algo_utils.get_trainer_kwargs(config, {}, None).keys()
+    assert not SAC_TRAINER_DEFAULTS.keys() & algo_utils.get_trainer_kwargs(make_config(algo='ppo'), {}, None).keys()
+    # At their defaults they stay out as well, so that trainer_kwargs.pkl is as it was (`SACTrainer` has the same ones)
+    config = make_config(algo='sac', **SAC_TRAINER_DEFAULTS)
+    assert not SAC_TRAINER_DEFAULTS.keys() & algo_utils.get_trainer_kwargs(config, {}, None).keys()
+    assert inspect.signature(SACTrainer).parameters['sac_actor_lr'].default == SAC_TRAINER_DEFAULTS['sac_actor_lr']
+    assert inspect.signature(SACTrainer).parameters['actor_update_frequency'].default == 1
+
+
 def test_algo_option():
     received = {}
 
@@ -170,6 +193,80 @@ def test_unknown_algo():
         algo_utils.get_algo_classes('dqn')
     with pytest.raises(ValueError):
         algo_utils.get_trainer_kwargs(make_config(algo='dqn'), {}, None)
+
+
+# ----------------------------------------------------------------------------------------------------
+# Run configuration files
+# ----------------------------------------------------------------------------------------------------
+
+def test_yaml_safe_values():
+    class Local:
+        def __str__(self):
+            return 'local object'
+
+    converted = yaml_safe(dict(
+        plain=[1, 2.5, 'text', True, None], enum=ModelType.AEGIS, path=pathlib.Path('/a/b'), function=os.path.join,
+        cls=nn.ReLU, np_cls=np.ndarray, np_float=np.float64(0.5), np_int=np.int64(3), array=np.arange(3), tensor=th.tensor([1, 2]),
+        nested=dict(key=(ModelType.RND, {1: pathlib.Path('c')})), set={3, 1}, device=th.device('cpu'), other=Local(),
+    ))
+    assert yaml.safe_load(yaml.safe_dump(converted)) == converted
+    assert converted['plain'] == [1, 2.5, 'text', True, None]
+    assert converted['enum'] == 'AEGIS' and converted['path'] == '/a/b'
+    assert converted['function'].endswith('.join') and converted['cls'] == 'torch.nn.modules.activation.ReLU'
+    assert converted['np_cls'] == 'numpy.ndarray'
+    assert converted['np_float'] == 0.5 and type(converted['np_float']) is float
+    assert converted['np_int'] == 3 and converted['array'] == [0, 1, 2] and converted['tensor'] == [1, 2]
+    assert converted['nested'] == dict(key=['RND', {'1': 'c'}]) and converted['set'] == [1, 3]
+    assert converted['device'] == 'cpu' and converted['other'] == 'local object'
+
+
+def test_write_run_config(tmp_path):
+    config = types.SimpleNamespace(log_dir=str(tmp_path), curr_iter=2)
+    options = dict(run_id=3, int_rew_source=ModelType.AEGIS, algo_options=dict(kl_coef=0.1, kl_schedule='none'))
+    path = write_run_config(config, options, 'train')
+    assert path == str(tmp_path / 'run_config_train_iter2.yaml') and 'algo_options' in options
+    with open(path) as file:
+        text = file.read()
+    # Readable, in the order of the options, without the nesting of the script's arguments
+    assert text == "run_id: 3\nint_rew_source: AEGIS\nkl_coef: 0.1\nkl_schedule: none\n"
+    assert yaml.safe_load(text)['kl_coef'] == 0.1
+
+
+@pytest.mark.parametrize("script, entry", [("train", "train"), ("train_rm", "train"),
+                                           ("generate_trajectories", "generate_trajectories")])
+def test_scripts_write_their_options(tmp_path, monkeypatch, script, entry):
+    module = __import__(f"src.{script}", fromlist=["main"])
+    seen = []
+    monkeypatch.setattr(module, entry, lambda config: seen.append(config.log_dir))
+    for curr_iter in (0, 1):
+        # (Later iterations keep the earlier clips: `check_traj_overwrite`)
+        keep_clips = ['--traj_overwrite=False'] if script == 'generate_trajectories' and curr_iter > 0 else []
+        result = CliRunner().invoke(module.main, [f'--log_dir={tmp_path}', '--run_id=3', '--algo=sac', '--kl_coef=0.25',
+                                                  '--sac_actor_lr=0.001', f'--curr_iter={curr_iter}', *keep_clips])
+        assert result.exit_code == 0, result.output
+    log_dir = seen[0]
+    assert len(seen) == 2 and seen[1] == log_dir
+    # One file per script and iteration, written in the run's log dir before it starts
+    names = sorted(f for f in os.listdir(log_dir) if f.endswith('.yaml'))
+    assert names == [f'run_config_{script}_iter0.yaml', f'run_config_{script}_iter1.yaml']
+    with open(os.path.join(log_dir, names[1])) as file:
+        options = yaml.safe_load(file)
+    # Every option of the script, also the ones of `ppo_options` and `sac_options`, as given
+    assert set(options) == {p.name for p in module.main.params}
+    assert options['run_id'] == 3 and options['kl_coef'] == 0.25 and options['sac_actor_lr'] == 0.001
+    assert options['curr_iter'] == 1 and options['log_dir'] == str(tmp_path)
+    # The file stays out of the checkpoint searches of the scripts
+    assert not glob.glob(os.path.join(log_dir, 'pretrain_model_*'))
+    assert not glob.glob(os.path.join(log_dir, 'train_model_*'))
+
+
+def test_write_run_config_keeps_the_iterations_without_a_number_apart(tmp_path):
+    # Pretraining runs have --curr_iter=-1, and the human teacher's loop starts at 0 in the same log dir
+    config = types.SimpleNamespace(log_dir=str(tmp_path), curr_iter=-1)
+    pretraining = write_run_config(config, dict(curr_iter=-1), 'train')
+    config.curr_iter = 0
+    assert write_run_config(config, dict(curr_iter=0), 'train') != pretraining
+    assert os.path.basename(pretraining) == 'run_config_train_iter-1.yaml' and os.path.exists(pretraining)
 
 
 # ----------------------------------------------------------------------------------------------------
@@ -906,6 +1003,7 @@ def test_reward_model_save_excludes_buffers(reward_trainer, tmp_path):
         saved_attributes = json.loads(archive.read("data"))
     assert "preference_buffer" not in saved_attributes and "val_buffer" not in saved_attributes
     assert "rl_policy" not in saved_attributes
+    assert "max_episode_steps" not in saved_attributes  # Off: such zips are as they were before the option
     assert (tmp_path / "reward_model.zip").stat().st_size < 5e6
     assert "reward_epochs" in saved_attributes
 
@@ -918,6 +1016,70 @@ def test_reward_model_save_excludes_buffers(reward_trainer, tmp_path):
                                      rl_policy=reward_trainer.rl_policy)
     for (name, p1), (_, p2) in zip(reward_trainer.policy.state_dict().items(), loaded.policy.state_dict().items()):
         th.testing.assert_close(p1.cpu(), p2.cpu(), msg=name)
+
+
+def test_max_episode_steps_is_saved_and_the_cached_length_is_not(tmp_path):
+    import zipfile, json
+    trainer = make_reward_trainer(max_episode_steps=9)
+    try:
+        assert trainer.max_episode_length == 9 and trainer.preference_buffer.buffer_size == 20 * 9
+        trainer.save(tmp_path / "reward_model")
+        with zipfile.ZipFile(tmp_path / "reward_model.zip") as archive:
+            saved_attributes = json.loads(archive.read("data"))
+        assert saved_attributes["max_episode_steps"] == 9 and "_max_episode_length" not in saved_attributes
+        loaded = RewardModelTrainer.load(str(tmp_path / "reward_model"), env=trainer.env, rl_policy=trainer.rl_policy)
+        assert loaded.max_episode_length == 9
+    finally:
+        trainer.env.close()
+
+
+def test_older_reward_models_load_with_the_env_limit(tmp_path):
+    trainer = make_reward_trainer()
+    try:
+        env_limit = trainer.env.get_attr('max_steps')[0]
+        assert trainer.max_episode_steps == 0 and trainer.max_episode_length == env_limit
+        del trainer.max_episode_steps  # As a reward model saved before the option
+        trainer.save(tmp_path / "reward_model")
+        loaded = RewardModelTrainer.load(str(tmp_path / "reward_model"), env=trainer.env, rl_policy=trainer.rl_policy)
+        assert loaded.max_episode_length == env_limit and loaded.preference_buffer.buffer_size == 20 * env_limit
+        # A saved reward model can go with a limit set later, as train.py passes it to `load`
+        loaded = RewardModelTrainer.load(str(tmp_path / "reward_model"), env=trainer.env, rl_policy=trainer.rl_policy,
+                                         max_episode_steps=9)
+        assert loaded.max_episode_length == 9 and loaded.preference_buffer.buffer_size == 20 * 9
+    finally:
+        trainer.env.close()
+
+
+@pytest.mark.parametrize("use_status_predictor", [0, 1])
+def test_preference_buffer_bytes_are_those_of_the_arrays(use_status_predictor):
+    env = make_minigrid_env(n_envs=2)
+    try:
+        spaces = VecTransposeImage(env).observation_space, env.action_space
+        buffer = PreferenceBuffer(50, *spaces, n_envs=2, dim_policy_traj=8, gru_layers=2,
+                                  use_status_predictor=use_status_predictor)
+        names = ["observations", "new_observations", "last_policy_mems", "actions", "rewards", "intrinsic_rewards",
+                 "episode_starts", "episode_dones", "next_valid"]
+        if use_status_predictor:
+            names += ["curr_key_status", "curr_door_status", "curr_target_dists"]
+        assert preference_buffer_bytes(50, *spaces, n_envs=2, dim_policy_traj=8, gru_layers=2,
+                                       use_status_predictor=use_status_predictor) \
+            == sum(getattr(buffer, name).nbytes for name in names)
+    finally:
+        env.close()
+
+
+def test_the_preference_buffer_memory_is_printed_before_the_allocation(capsys, monkeypatch):
+    from src.algo.reward_models import rm_trainer
+    printed = []
+
+    def allocation(*args, **kwargs):
+        printed.append(capsys.readouterr().out)
+        raise MemoryError
+
+    monkeypatch.setattr(rm_trainer, "PreferenceBuffer", allocation)
+    with pytest.raises(MemoryError):
+        make_reward_trainer(max_episode_steps=9)
+    assert "Preference buffer: 20 episodes x 9 steps x 1 envs, about " in printed[0]
 
 
 @pytest.mark.parametrize("int_rew_source", [ModelType.AEGIS, ModelType.DEIR])
@@ -962,6 +1124,16 @@ def add_episodes(buffer, lengths, reward_offset=0.0):
             traj_rewards=np.full(length, reward_offset + k, dtype=np.float32),
             traj_episode_starts=starts, traj_episode_dones=dones,
         )
+
+
+def test_a_full_preference_buffer_names_the_options_to_change():
+    trainer = make_reward_trainer(max_episode_steps=2)
+    try:
+        add_episodes(trainer.preference_buffer, [trainer.preference_buffer.buffer_size])  # It fits exactly
+        with pytest.raises(ValueError, match="--preference_buffer_capacity.*--max_episode_steps"):
+            add_episodes(trainer.preference_buffer, [1])
+    finally:
+        trainer.env.close()
 
 
 def test_preference_buffer_episode_index_is_per_round(reward_trainer):
@@ -1154,7 +1326,7 @@ def test_transition_reward_model_with_a_trained_encoder_reads_no_change_of_an_un
         trainer.env.close()
 
 
-def write_clip(traj_dir, name, obs, rewards):
+def write_clip(traj_dir, name, obs, rewards, **extra):
     """A recorded clip of len(obs) - 1 steps (next_obs[t] = obs[t + 1]), its last done set as the recorders do."""
     length = len(obs) - 1
     starts, dones = np.zeros(length, dtype=bool), np.zeros(length, dtype=bool)
@@ -1162,7 +1334,28 @@ def write_clip(traj_dir, name, obs, rewards):
     np.savez_compressed(traj_dir / f"{name}.npz", last_obs=obs[:-1], next_obs=obs[1:],
                         last_policy_mems=np.zeros((length, 1, FEATURES_DIM), dtype=np.float32),
                         actions=np.arange(length, dtype=np.int64) % 3, rewards=np.asarray(rewards, dtype=np.float32),
-                        episode_starts=starts, dones=dones)
+                        episode_starts=starts, dones=dones, **extra)
+
+
+def test_clips_with_their_own_next_valid_keep_it(tmp_path):
+    trainer = make_reward_trainer(transition=True)
+    try:
+        traj_dir = tmp_path / "traj_data"
+        traj_dir.mkdir()
+        obs = np.zeros((4, 3, 7, 7), dtype=np.uint8)
+        # A game the env ended with a loss, which rewards alone would read as valid, a truncation with a reward, which
+        # they would read as invalid, and a clip without the array (as older ones: rewards decide)
+        write_clip(traj_dir, "traj00_00_00", obs, [0, 0, -1], next_valid=np.array([True, True, False]))
+        write_clip(traj_dir, "traj00_00_01", obs, [0, 0, 1], next_valid=np.array([True, True, True]))
+        write_clip(traj_dir, "traj00_00_02", obs, [0, 0, 1])
+        write_labels(tmp_path, [("traj00_00_00__traj00_00_01.mp4", "Left", 0, 0),
+                                ("traj00_00_02__traj00_00_01.mp4", "Right", 0, 0)])
+        trainer.load_preference_data(str(tmp_path), str(tmp_path))
+        expected = {"traj00_00_00": [True, True, False], "traj00_00_01": [True, True, True],
+                    "traj00_00_02": [True, True, False]}
+        assert trainer.preference_buffer.next_valid[:9, 0].tolist() == sum(expected.values(), [])
+    finally:
+        trainer.env.close()
 
 
 @pytest.mark.parametrize("transition", [False, True])

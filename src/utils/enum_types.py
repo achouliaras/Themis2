@@ -1,3 +1,4 @@
+import warnings
 from enum import Enum
 
 from torch import nn
@@ -15,6 +16,7 @@ class ModelType(Enum):
     AEGIS = 9 #
     AEGIS_global_only = 11 # only global intrinsic reward
     AEGIS_local_only = 12 # only local intrinsic reward
+    StateEntropy = 13 # k-th nearest neighbour distance of the raw observations (PEBBLE)
 
     @staticmethod
     def get_enum_model_type(model_type):
@@ -38,6 +40,8 @@ class ModelType(Enum):
                 return ModelType.PlainInverse
             elif model_type == "plaindiscriminator":
                 return ModelType.PlainDiscriminator
+            elif "stateentropy" in model_type or "state_entropy" in model_type:
+                return ModelType.StateEntropy
             elif "global_only" in model_type:
                 return ModelType.AEGIS_global_only
             elif "local_only" in model_type:
@@ -45,6 +49,10 @@ class ModelType(Enum):
             elif "aegis" in model_type:
                 return ModelType.AEGIS
             else:
+                # Not an error: run labels such as NoModel_pretrain also land here
+                if not model_type.startswith('nomodel'):
+                    warnings.warn(f"Unknown --int_rew_source '{model_type}': the agent gets no intrinsic reward. "
+                                  f"Known sources: {', '.join(m.name for m in ModelType)}")
                 return ModelType.NoModel
         raise ValueError
 
@@ -126,6 +134,14 @@ class SamplingStrategy(Enum):
     BordaCopeland = 3 # Round-Robin
     TrueSkill = 4
     Custom = 5 # For custom sampling strategies implemented outside of this codebase
+    # B-Pref's six query strategies (`BPrefSampling`), as the synthetic teacher's: BPrefUniform is B-Pref's Uniform
+    # (pair_num distinct pairs drawn uniformly), apart from the Uniform above, which pairs every new clip
+    BPrefUniform = 6
+    Entropy = 7
+    Disagreement = 8
+    KCenter = 9
+    KCenterEntropy = 10
+    KCenterDisagreement = 11
 
     @staticmethod
     def get_enum_sampling_strategy(sampling_strategy):
@@ -145,6 +161,18 @@ class SamplingStrategy(Enum):
                 return SamplingStrategy.TrueSkill
             if sampling_strategy == 'custom':
                 return SamplingStrategy.Custom
+            if sampling_strategy in ['bpref_uniform', 'bprefuniform']:
+                return SamplingStrategy.BPrefUniform
+            if sampling_strategy == 'entropy':
+                return SamplingStrategy.Entropy
+            if sampling_strategy == 'disagreement':
+                return SamplingStrategy.Disagreement
+            if sampling_strategy == 'kcenter':
+                return SamplingStrategy.KCenter
+            if sampling_strategy in ['kcenter_entropy', 'kcenterentropy']:
+                return SamplingStrategy.KCenterEntropy
+            if sampling_strategy in ['kcenter_disagreement', 'kcenterdisagreement']:
+                return SamplingStrategy.KCenterDisagreement
         raise ValueError
 
 class VideoProcessingMode(Enum):

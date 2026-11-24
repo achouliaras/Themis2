@@ -1,12 +1,13 @@
 import functools
+import math
 import os
 import time
 import torch as th
 import wandb
 from torch import nn
 import gymnasium as gym
+from gymnasium import spaces
 from minigrid.wrappers import ImgObsWrapper, FullyObsWrapper, ReseedWrapper
-# from procgen import ProcgenEnv
 from stable_baselines3.common.callbacks import CallbackList
 from stable_baselines3.common.env_util import make_vec_env
 from stable_baselines3.common.preprocessing import is_image_space, is_image_space_channels_first
@@ -16,13 +17,37 @@ from datetime import datetime
 
 from src.algo.common_models.cnns import BatchNormCnnFeaturesExtractor, LayerNormCnnFeaturesExtractor, \
     CnnFeaturesExtractor
-from src.env.atari_envs import ATARI_FRAME_STACK, make_ale_env, wrap_atari_env
+from src.env.atari_envs import ATARI_FRAME_SKIP, ATARI_FRAME_STACK, make_ale_env, wrap_atari_env
 from src.env.box2d_envs import make_box2d_env
+from src.env.procgen_envs import PROCGEN_GAMES, make_procgen_env, procgen_env_id
 from src.env.subproc_vec_env import CustomSubprocVecEnv
 from src.utils.enum_types import EnvSrc, NormType, ModelType
 from wandb.integration.sb3 import WandbCallback
 
 from src.utils.loggers import LocalLogger
+from src.utils.periodic import PeriodicCallback
+
+TABULAR_ERROR = ("is a tabular environment: its observation is a single state number (Gymnasium's Toy Text, e.g. "
+                 "FrozenLake, Taxi). Themis2 supports image and vector observations only")
+
+
+def check_not_tabular(game_name: str) -> None:
+    """Stops before any run starts on Gymnasium's Toy Text envs (FrozenLake, Taxi, CliffWalking, Blackjack)."""
+    name = game_name.split('-v')[0]
+    if any(spec.name == name and 'toy_text' in str(spec.entry_point) for spec in gym.registry.values()):
+        raise ValueError(f"{game_name} {TABULAR_ERROR}")
+
+
+def check_observation_space(observation_space, env_name: str) -> None:
+    """Any other env whose observations are state numbers rather than arrays (images or vectors)."""
+    if isinstance(observation_space, (spaces.Discrete, spaces.MultiDiscrete, spaces.MultiBinary, spaces.Tuple)):
+        raise ValueError(f"{env_name} has {observation_space} observations: Themis2 supports image and vector "
+                         f"observations only")
+
+
+# Defaults of the options that point at this lab's setup: change them with --wandb_entity and --preference_dir
+WANDB_ENTITY = 'dais-lab-university-college-dublin'
+LABEL_STUDIO_DATA_DIR = '/home/achouliaras/crowdsourcing-platform/label-studio/data'
 
 
 class TrainingConfig():
@@ -39,7 +64,9 @@ class TrainingConfig():
     def init_env_name(self, game_name, project_name):
         env_name = game_name
         self.env_source = EnvSrc.get_enum_env_src(self.env_source)
-        if self.env_source == EnvSrc.MiniGrid and not game_name.startswith('MiniGrid-'):
+        check_not_tabular(game_name)
+        # BabyAI levels are registered by minigrid under their full ids (e.g. BabyAI-GoToRedBall-v0)
+        if self.env_source == EnvSrc.MiniGrid and not game_name.startswith(('MiniGrid-', 'BabyAI-')):
             env_name = f'MiniGrid-{game_name}'
             env_name += '-v0'
         if self.env_source == EnvSrc.Atari and not game_name.startswith('ALE/'):
@@ -56,6 +83,10 @@ class TrainingConfig():
                 raise NotImplementedError(f'Unknown ClassicControl game {game_name}')
         if self.env_source == EnvSrc.Box2D and not game_name.endswith('-v3'):
             env_name = f'{game_name}-v3'
+        if self.env_source == EnvSrc.ProcGen and not game_name.startswith('procgen/'):
+            if game_name not in PROCGEN_GAMES:
+                raise ValueError(f"Unknown Procgen game '{game_name}': choose one of {', '.join(PROCGEN_GAMES)}")
+            env_name = procgen_env_id(game_name)
         self.env_name = env_name
         # Env ids may contain '/' (e.g. 'ALE/Pong-v5'), which is not allowed in wandb project names
         # and would nest the log directories
@@ -66,13 +97,18 @@ class TrainingConfig():
         # RL algorithm of the run (PPO when not specified)
         return getattr(self, 'algo', 'ppo').strip().lower()
 
+    def get_run_log_dir(self):
+        # The run's folder under --log_dir
+        group_name = 'test' if self.group_name is None else self.group_name
+        return os.path.join(self.log_dir, self.env_log_name, self.get_algo_name().upper(), self.int_rew_source, group_name, str(self.run_id))
+
     def init_logger(self):
         algo_name = self.get_algo_name()
         if self.group_name is not None:
             run_name = f'{self.int_rew_source}-run-id-{self.run_id}'
             self.wandb_run = wandb.init(
                 name=run_name if algo_name == 'ppo' else f'{algo_name.upper()}-{run_name}',
-                entity='dais-lab-university-college-dublin',  # your project name on wandb
+                entity=getattr(self, 'wandb_entity', WANDB_ENTITY),  # your team (or user) name on wandb
                 project=self.project_name,
                 group=f'{self.group_name}',
                 config={'algo': algo_name},
@@ -86,12 +122,7 @@ class TrainingConfig():
             self.wandb_run = None
             self.use_wandb = False
 
-        if self.group_name is None:
-            group_name='test'
-        else:
-            group_name=self.group_name
-
-        self.log_dir = os.path.join(self.log_dir, self.env_log_name, algo_name.upper(), self.int_rew_source, group_name, str(self.run_id))
+        self.log_dir = self.get_run_log_dir()
         os.makedirs(self.log_dir, exist_ok=True)
         if self.write_local_logs:
             self.local_logger = LocalLogger(self.log_dir)
@@ -106,6 +137,8 @@ class TrainingConfig():
             self.clip_range_vf = None
 
     def close(self):
+        if getattr(self, 'periodic_callback', None) is not None:
+            self.periodic_callback.close()
         if self.wandb_run is not None:
             self.wandb_run.finish()
 
@@ -125,16 +158,38 @@ class TrainingConfig():
             return wrap_atari_env
         return None
 
+    def get_time_limit_kwargs(self):
+        # --max_episode_steps goes through gym.make, so that its TimeLimit sits inside Monitor (and AtariWrapper), which
+        # then sees the truncation; a wrapper_class would sit outside Monitor, which would never close those episodes
+        max_episode_steps = getattr(self, 'max_episode_steps', 0)
+        return dict(max_episode_steps=max_episode_steps) if max_episode_steps > 0 else {}
+
+    def get_procgen_kwargs(self):
+        # Through getattr, as not every script has the Procgen options
+        if self.env_source != EnvSrc.ProcGen:
+            return {}
+        return dict(distribution_mode=getattr(self, 'procgen_mode', 'hard'))
+
+    def get_max_agent_steps(self):
+        # --max_episode_steps in agent steps, in which the reward model counts: Atari's time limit counts ALE frames
+        # (a last, partial skip still makes a step)
+        if self.env_source == EnvSrc.Atari:
+            return math.ceil(self.max_episode_steps / ATARI_FRAME_SKIP)
+        return self.max_episode_steps
+
     def get_env(self, wrapper_class=None, num_processes=1, seed=None, chunk=None, lock_runs=False, lock_tries=False):
         if chunk is not None:
             num_processes = len(chunk)
 
-        if self.env_source in [EnvSrc.MiniGrid,EnvSrc.MuJoCo, EnvSrc.Atari, EnvSrc.ClassicControl, EnvSrc.Box2D]:
+        if self.env_source in [EnvSrc.MiniGrid, EnvSrc.MuJoCo, EnvSrc.Atari, EnvSrc.ClassicControl, EnvSrc.Box2D,
+                               EnvSrc.ProcGen]:
             def make_single_env(rank):
                 def _init():
-                    kwargs = {"render_mode": "rgb_array"}
+                    kwargs = {"render_mode": "rgb_array", **self.get_time_limit_kwargs(), **self.get_procgen_kwargs()}
                     if self.env_source == EnvSrc.Atari:
                         env = make_ale_env(self.env_name, **kwargs)
+                    elif self.env_source == EnvSrc.ProcGen:
+                        env = make_procgen_env(self.env_name, **kwargs)
                     else:
                         env = gym.make(self.env_name, **kwargs)
                     
@@ -172,13 +227,19 @@ class TrainingConfig():
             if is_image_space(env.observation_space) and not is_image_space_channels_first(env.observation_space):
                 env = VecTransposeImage(env)
         else:
-            raise NotImplementedError                
+            raise NotImplementedError
+        try:
+            check_observation_space(env.observation_space, self.env_name)
+        except ValueError:
+            env.close()
+            raise
         return env
 
     def get_venv(self, wrapper_class=None, seed=None, monitor_subdir=None, record_video=True):
         # Defaults: seeded with the run id, monitor files in the log dir (or one of its subdirs), video if enabled
         seed = self.run_id if seed is None else seed
         monitor_dir = self.log_dir if monitor_subdir is None else os.path.join(self.log_dir, monitor_subdir)
+        time_limit_kwargs = self.get_time_limit_kwargs()
         if self.env_source == EnvSrc.MiniGrid:
             venv = make_vec_env(
                 self.env_name,
@@ -187,6 +248,7 @@ class TrainingConfig():
                 n_envs=self.num_processes,
                 monitor_dir=monitor_dir,
                 seed=seed,
+                env_kwargs=time_limit_kwargs,
             )
         elif self.env_source == EnvSrc.Atari:
             venv = make_vec_env(
@@ -196,7 +258,7 @@ class TrainingConfig():
                 n_envs=self.num_processes,
                 monitor_dir=monitor_dir,
                 seed=seed,
-                env_kwargs=dict(render_mode="rgb_array"),
+                env_kwargs=dict(render_mode="rgb_array", **time_limit_kwargs),
             )
             venv = VecFrameStack(venv, n_stack=ATARI_FRAME_STACK)
         elif self.env_source == EnvSrc.Box2D:
@@ -207,6 +269,7 @@ class TrainingConfig():
                 n_envs=self.num_processes,
                 monitor_dir=monitor_dir,
                 seed=seed,
+                env_kwargs=time_limit_kwargs,
             )
         elif self.env_source in [EnvSrc.MuJoCo, EnvSrc.ClassicControl]:
             venv = make_vec_env(
@@ -216,17 +279,19 @@ class TrainingConfig():
                 n_envs=self.num_processes,
                 monitor_dir=monitor_dir,
                 seed=seed,
+                env_kwargs=time_limit_kwargs,
             )
         elif self.env_source == EnvSrc.ProcGen:
-            venv = ProcgenEnv(
-                num_envs=self.num_processes,
-                env_name=self.env_name,
-                rand_seed=seed,
-                num_threads=self.procgen_num_threads,
-                distribution_mode=self.procgen_mode,
+            # One game per worker, like the other sources (Procgen's own batched env is not a Gymnasium env)
+            venv = make_vec_env(
+                functools.partial(make_procgen_env, self.env_name),
+                wrapper_class=wrapper_class,
+                vec_env_cls=CustomSubprocVecEnv,
+                n_envs=self.num_processes,
+                monitor_dir=monitor_dir,
                 seed=seed,
+                env_kwargs=dict(**time_limit_kwargs, **self.get_procgen_kwargs()),
             )
-            venv = VecMonitor(venv=venv)
         else:
             raise NotImplementedError
 
@@ -239,6 +304,11 @@ class TrainingConfig():
                 record_video_trigger=_trigger,
                 video_length=self.video_length,
             )
+        try:
+            check_observation_space(venv.observation_space, self.env_name)
+        except ValueError:
+            venv.close()
+            raise
         return venv
 
     def get_callbacks(self):
@@ -250,6 +320,12 @@ class TrainingConfig():
                 )])
         else:
             callbacks = CallbackList([])
+        # Only train.py has these options
+        eval_freq, checkpoint_freq = getattr(self, 'eval_freq', 0), getattr(self, 'checkpoint_freq', 0)
+        if eval_freq > 0 or checkpoint_freq > 0:
+            self.periodic_callback = PeriodicCallback(self, eval_freq, getattr(self, 'eval_episodes', 10),
+                                                      checkpoint_freq)
+            callbacks.callbacks.append(self.periodic_callback)
         return callbacks
 
     def get_optimizer(self):
@@ -289,7 +365,10 @@ class TrainingConfig():
         else:
             raise NotImplementedError
 
-        if self.reward_activation_fn.lower() == 'relu':
+        if not self.reward_activation_fn:
+            # Unset: the reward model follows --activation_fn
+            reward_activation_fn = activation_fn
+        elif self.reward_activation_fn.lower() == 'relu':
             reward_activation_fn = nn.ReLU
         elif self.reward_activation_fn.lower() == 'gelu':
             reward_activation_fn = nn.GELU

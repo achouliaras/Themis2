@@ -1,9 +1,12 @@
+import json
 import types
+import zipfile
 
 import gymnasium as gym
 import numpy as np
 import pytest
 import torch as th
+from stable_baselines3.common.utils import set_random_seed
 from torch import nn
 
 from src.algo.buffers.sac_buffer import SACReplayBuffer
@@ -11,7 +14,7 @@ from src.algo.common_models.cnns import BatchNormCnnFeaturesExtractor, CnnFeatur
     LayerNormCnnFeaturesExtractor
 from src.algo.reward_models.mlp_ensemble import MLPEnsemble
 from src.algo.sac_model import SACModel, MlpFeaturesExtractor, get_features_extractor_for_obs
-from src.algo.sac_trainer import SACTrainer
+from src.algo.sac_trainer import SACTrainer, SAC_TRAINER_DEFAULTS
 from src.env.subproc_vec_env import CustomSubprocVecEnv
 from src.utils.enum_types import ModelType, NormType, EnvSrc
 from src.utils.loggers import StatisticsLogger
@@ -784,3 +787,235 @@ def test_loaded_replay_buffer_follows_the_current_momentums(minigrid_env, tmp_pa
     buffer = model.replay_buffer
     assert buffer.int_rew_momentum == buffer.int_rew_stats.momentum == 0.5
     assert buffer.rm_rew_momentum is None and buffer.rm_rew_stats.momentum is None
+
+
+# ----------------------------------------------------------------------------------------------------
+# Learning rates per network and actor update frequency
+# ----------------------------------------------------------------------------------------------------
+
+def parameters_of(module):
+    return [p.detach().clone() for p in module.parameters()]
+
+
+def changed(before, module):
+    return any(not th.equal(b, p) for b, p in zip(before, module.parameters()))
+
+
+def optimizer_rate(optimizer):
+    rates = {group['lr'] for group in optimizer.param_groups}
+    assert len(rates) == 1
+    return rates.pop()
+
+
+def count_steps(model, optimizer):
+    # Records `_n_updates` at every step of an optimizer
+    steps, original = [], optimizer.step
+
+    def step(*args, **kwargs):
+        steps.append(model._n_updates)
+        return original(*args, **kwargs)
+
+    optimizer.step = step
+    return steps
+
+
+def test_network_learning_rates_survive_train_and_reach_each_optimizer(minigrid_env):
+    model = make_trainer(minigrid_env, EnvSrc.MiniGrid, learning_starts=0, learning_rate=3e-4,
+                         sac_actor_lr=1e-4, sac_critic_lr=2e-4, sac_alpha_lr=5e-4)
+    model.learn(total_timesteps=64)
+    assert model._n_updates > 0
+    assert optimizer_rate(model.policy.actor_optimizer) == 1e-4
+    assert optimizer_rate(model.policy.critic_optimizer) == 2e-4
+    assert optimizer_rate(model.ent_coef_optimizer) == 5e-4
+    # The encoder is trained by the critic loss, so it follows the critic's rate
+    encoder_params = {id(p) for p in model.policy.features_extractor.parameters()}
+    critic_params = {id(p) for group in model.policy.critic_optimizer.param_groups for p in group['params']}
+    actor_params = {id(p) for group in model.policy.actor_optimizer.param_groups for p in group['params']}
+    assert encoder_params <= critic_params and not encoder_params & actor_params
+
+
+def test_networks_without_a_rate_stay_on_learning_rate(minigrid_env):
+    model = make_trainer(minigrid_env, EnvSrc.MiniGrid, learning_starts=0, learning_rate=3e-4, sac_actor_lr=1e-4)
+    model.learn(total_timesteps=64)
+    assert optimizer_rate(model.policy.actor_optimizer) == 1e-4
+    assert optimizer_rate(model.policy.critic_optimizer) == 3e-4
+    assert optimizer_rate(model.ent_coef_optimizer) == 3e-4
+
+
+def test_network_learning_rates_with_a_fixed_entropy_coefficient(minigrid_env):
+    model = make_trainer(minigrid_env, EnvSrc.MiniGrid, learning_starts=0, ent_coef=0.05, sac_alpha_lr=5e-4)
+    model.learn(total_timesteps=64)
+    assert model.ent_coef_optimizer is None
+    assert model.get_ent_coef().item() == pytest.approx(0.05)
+
+
+@pytest.mark.parametrize("rate, frozen, trained", [
+    ('sac_actor_lr', ['actor'], ['critic', 'features_extractor']),
+    ('sac_critic_lr', ['critic', 'features_extractor'], ['actor']),
+])
+def test_a_network_learning_rate_reaches_the_updates(minigrid_env, rate, frozen, trained):
+    # A rate of 0 stops exactly its network, also after `_update_learning_rate`
+    model = make_trainer(minigrid_env, EnvSrc.MiniGrid, learning_starts=0, **{rate: 0.0})
+    before = {name: parameters_of(getattr(model.policy, name)) for name in frozen + trained}
+    model.learn(total_timesteps=64)
+    for name in frozen:
+        assert not changed(before[name], getattr(model.policy, name)), name
+    for name in trained:
+        assert changed(before[name], getattr(model.policy, name)), name
+
+
+def test_the_alpha_learning_rate_reaches_the_updates(minigrid_env):
+    model = make_trainer(minigrid_env, EnvSrc.MiniGrid, learning_starts=0, sac_alpha_lr=0.0, ent_coef="auto_0.1")
+    start = model.log_ent_coef.detach().clone()
+    model.learn(total_timesteps=64)
+    assert th.equal(model.log_ent_coef.detach(), start)
+
+
+def test_network_learning_rates_are_saved_and_given_to_load(minigrid_env, tmp_path):
+    model = make_trainer(minigrid_env, EnvSrc.MiniGrid, learning_starts=0, sac_actor_lr=1e-4, actor_update_frequency=3)
+    model.learn(total_timesteps=64)
+    model.save(str(tmp_path / "sac_model"))
+    loaded = SACTrainer.load(str(tmp_path / "sac_model"), env=minigrid_env)
+    assert loaded.sac_actor_lr == 1e-4 and loaded.actor_update_frequency == 3
+    loaded = SACTrainer.load(str(tmp_path / "sac_model"), env=minigrid_env, sac_critic_lr=2e-4)
+    n_updates = loaded._n_updates
+    loaded.learn(total_timesteps=64, reset_num_timesteps=False)
+    assert loaded._n_updates > n_updates
+    assert optimizer_rate(loaded.policy.actor_optimizer) == 1e-4
+    assert optimizer_rate(loaded.policy.critic_optimizer) == 2e-4
+
+
+def test_the_options_stay_out_of_checkpoints_at_their_defaults(minigrid_env, tmp_path):
+    def saved_attributes(model):
+        model.save(str(tmp_path / "sac_model"))
+        with zipfile.ZipFile(tmp_path / "sac_model.zip") as archive:
+            return json.loads(archive.read("data"))
+    model = make_trainer(minigrid_env, EnvSrc.MiniGrid)
+    assert not SAC_TRAINER_DEFAULTS.keys() & saved_attributes(model).keys()
+    loaded = SACTrainer.load(str(tmp_path / "sac_model"), env=minigrid_env)
+    assert {name: getattr(loaded, name) for name in SAC_TRAINER_DEFAULTS} == SAC_TRAINER_DEFAULTS
+    # Only the ones set are saved
+    model = make_trainer(minigrid_env, EnvSrc.MiniGrid, sac_actor_lr=1e-4)
+    saved = saved_attributes(model)
+    assert saved['sac_actor_lr'] == 1e-4 and not {'sac_critic_lr', 'sac_alpha_lr', 'actor_update_frequency'} & saved.keys()
+    # Such a value goes on through later stages, which pass the options only when they set them
+    assert SACTrainer.load(str(tmp_path / "sac_model"), env=minigrid_env).sac_actor_lr == 1e-4
+
+
+def test_checkpoints_from_before_the_network_learning_rates_load_and_train(minigrid_env, tmp_path):
+    model = make_trainer(minigrid_env, EnvSrc.MiniGrid, learning_starts=0, learning_rate=3e-4)
+    model.learn(total_timesteps=64)
+    for name in ('sac_actor_lr', 'sac_critic_lr', 'sac_alpha_lr', 'actor_update_frequency'):
+        delattr(model, name)
+    model.save(str(tmp_path / "sac_model"))
+    loaded = SACTrainer.load(str(tmp_path / "sac_model"), env=minigrid_env)
+    loaded.train_mode()
+    # The attributes may be missing altogether from a trainer restored from an earlier version
+    for name in ('sac_actor_lr', 'sac_critic_lr', 'sac_alpha_lr', 'actor_update_frequency'):
+        loaded.__dict__.pop(name, None)
+    n_updates = loaded._n_updates
+    loaded.learn(total_timesteps=64, reset_num_timesteps=False)
+    assert loaded._n_updates > n_updates
+    assert optimizer_rate(loaded.policy.actor_optimizer) == 3e-4
+
+
+def test_defaults_and_rates_equal_to_learning_rate_are_the_same_run():
+    # Every update and every random draw of the defaults stays
+    def run(**kwargs):
+        set_random_seed(0, using_cuda=True)  # As the scripts do, before anything is built
+        env = make_minigrid_env()
+        try:
+            model = make_trainer(env, EnvSrc.MiniGrid, learning_starts=0, learning_rate=3e-4, **kwargs)
+            model.learn(total_timesteps=64)
+            return policy_state(model.policy), model.log_ent_coef.detach().clone(), th.get_rng_state(), np.random.get_state()[1]
+        finally:
+            env.close()
+
+    state, log_ent_coef, th_rng, np_rng = run()
+    same_state, same_log_ent_coef, same_th_rng, same_np_rng = run(
+        sac_actor_lr=3e-4, sac_critic_lr=3e-4, sac_alpha_lr=3e-4, actor_update_frequency=1)
+    assert th.equal(log_ent_coef, same_log_ent_coef) and th.equal(th_rng, same_th_rng)
+    np.testing.assert_array_equal(np_rng, same_np_rng)
+    for key, value in state.items():
+        assert th.equal(value, same_state[key]), key
+
+
+@pytest.mark.parametrize("env_fixture, env_source", [("minigrid_env", EnvSrc.MiniGrid),
+                                                     ("pendulum_env", EnvSrc.ClassicControl)])
+def test_actor_update_frequency(request, env_fixture, env_source):
+    model = make_trainer(request.getfixturevalue(env_fixture), env_source, learning_starts=0, actor_update_frequency=2)
+    critic_steps = count_steps(model, model.policy.critic_optimizer)
+    actor_steps = count_steps(model, model.policy.actor_optimizer)
+    alpha_steps = count_steps(model, model.ent_coef_optimizer)
+    model.learn(total_timesteps=64)
+    assert model._n_updates == 32 and critic_steps == list(range(32))
+    assert actor_steps == alpha_steps == list(range(0, 32, 2))
+    stats = model.training_stats.data
+    assert len(stats['critic_loss']) == 32
+    assert len(stats['actor_loss']) == len(stats['entropy']) == len(stats['ent_coef_loss']) == 16
+
+
+def test_actor_update_frequency_leaves_the_target_networks_alone(minigrid_env):
+    model = make_trainer(minigrid_env, EnvSrc.MiniGrid, learning_starts=0, actor_update_frequency=4)
+    updates, original = [], model.policy.update_target_networks
+
+    def update_target_networks(tau):
+        updates.append(model._n_updates)
+        original(tau)
+
+    model.policy.update_target_networks = update_target_networks
+    model.learn(total_timesteps=64)
+    assert updates == list(range(1, 33))
+
+
+def test_actor_update_frequency_is_checked(minigrid_env, tmp_path):
+    with pytest.raises(ValueError, match="actor_update_frequency"):
+        make_trainer(minigrid_env, EnvSrc.MiniGrid, actor_update_frequency=0)
+    make_trainer(minigrid_env, EnvSrc.MiniGrid).save(str(tmp_path / "sac_model"))
+    with pytest.raises(ValueError, match="actor_update_frequency"):
+        SACTrainer.load(str(tmp_path / "sac_model"), env=minigrid_env, actor_update_frequency=0)
+
+
+def test_kl_penalty_between_actor_updates(minigrid_env):
+    # The encoder is trained by the critic loss, so it keeps the penalty at every gradient step; the actor head gets it
+    # only with its updates, and what the encoder's backward leaves on it must not reach them
+    import copy
+    model = make_trainer(minigrid_env, EnvSrc.MiniGrid, kl_coef=1.0, ent_coef=0.1, actor_update_frequency=2)
+    model.learn(total_timesteps=64)
+    model.train_mode()
+    with th.no_grad():  # A reference away from the policy, so that the penalty has gradients
+        for p in model._kl_ref_policy.actor.parameters():
+            p.add_(0.5)
+    model.replay_buffer.n_ref_actions = 0  # Store the moved reference's log-probabilities
+    model._enable_kl_reference_in_buffer()
+    data = model.replay_buffer.sample(16)
+    model.training_stats = StatisticsLogger(mode='train')
+
+    model._n_updates = 1  # A step without the actor
+    actor, encoder = parameters_of(model.policy.actor), parameters_of(model.policy.features_extractor)
+    model.sac_update(data)
+    assert not changed(actor, model.policy.actor)
+    assert changed(encoder, model.policy.features_extractor)
+    assert 'kl_ref' in model.training_stats.data and 'actor_loss' not in model.training_stats.data
+    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in model.policy.actor.parameters())
+
+    clean = copy.deepcopy(model.policy)
+    clean.actor_optimizer.zero_grad(set_to_none=True)
+    left_over = model.policy
+    model._n_updates = 2  # The next update, with the gradients of the last step left on the actor head or not
+    model.sac_update(data)
+    model.policy = clean
+    model.sac_update(data)
+    assert not changed(parameters_of(left_over.actor), clean.actor)
+    assert len(model.training_stats.data['kl_ref']) == 3
+
+
+def test_adaptive_kl_coefficient_follows_the_iterations_without_an_actor_update(minigrid_env):
+    model = make_trainer(minigrid_env, EnvSrc.MiniGrid, kl_coef=1.0, kl_schedule="adaptive", kl_target=1e-6,
+                         n_steps=4, learning_starts=0, actor_update_frequency=1000)
+    model.learn(total_timesteps=64)
+    model.train_mode()
+    model._n_updates = 1  # None of the coming updates has the actor
+    model.learn(total_timesteps=8, num_timesteps_completed=model.num_timesteps, init=False)
+    assert 'actor_loss' not in model.training_stats.data and model.training_stats.data['kl_ref']
+    assert model._kl_coef_value != 1.0

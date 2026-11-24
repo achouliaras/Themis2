@@ -315,9 +315,7 @@ class SACRollout(PPORollout):
     ) -> bool:
         assert self._last_obs is not None, "No previous observation was provided"
 
-        # For Debugging: if reward model is not used, set it to None to avoid unnecessary computation
-        if reward_model is not None and self.rm_rew_coef == 0:
-            reward_model = None
+        reward_model = self._reward_model_in_use(reward_model)
         if reward_model is not None:
             self._check_rm_memories(reward_model)
             # Rewards from the trained model: the normalisation layers must use their learned statistics, not the

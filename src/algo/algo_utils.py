@@ -7,10 +7,14 @@ import os
 import click
 import warnings
 
+
 from src.algo.ppo_model import PPOModel
 from src.algo.ppo_trainer import PPOTrainer
+from src.algo.reward_models.mlp_ensemble import RM_ENCODERS, RM_LOSSES, RM_MEMBER_DATA, RM_UPDATES
+from src.algo.reward_models.rm_trainer import check_rm_design
 from src.algo.sac_model import SACModel
-from src.algo.sac_trainer import SACTrainer
+from src.algo.sac_trainer import SACTrainer, SAC_TRAINER_DEFAULTS
+from src.utils.enum_types import EnvSrc, ModelType, NormType
 
 ALGOS = {
     'ppo': (PPOModel, PPOTrainer),
@@ -116,14 +120,134 @@ def sac_options(func):
         click.option('--target_entropy_scale', default=0.3, type=float, help='[SAC] Target entropy as a fraction of log(n_actions) (discrete actions)'),
         click.option('--backup_entropy', default=True, type=bool, help='[SAC] Whether to include the entropy bonus in the TD targets (disable for sparse terminal rewards)'),
         click.option('--sac_max_grad_norm', default=-1.0, type=float, help='[SAC] Maximum norm of gradients of the actor and critics (-1: disabled)'),
+        click.option('--sac_actor_lr', default=-1.0, type=float, help='[SAC] Learning rate of the actor head (-1: --learning_rate)'),
+        click.option('--sac_critic_lr', default=-1.0, type=float, help='[SAC] Learning rate of the critics and of the CNN + GRU encoder they train (-1: --learning_rate)'),
+        click.option('--sac_alpha_lr', default=-1.0, type=float, help='[SAC] Learning rate of the entropy coefficient (-1: --learning_rate)'),
+        click.option('--actor_update_frequency', default=1, type=int, help='[SAC] Update the actor and the entropy coefficient every X gradient steps'),
         click.option('--save_replay_buffer', default=1, type=int, help='[SAC] Whether to save/load the replay buffer with each model checkpoint'),
     ])
 
 
+def rm_design_options(func):
+    """Click options of the reward model's design, shared by train.py and train_rm.py."""
+    repeat = 'the setting is saved with the reward model; pass it again when training RL with it'
+    return _add_options(func, [
+        click.option('--rm_encoder', default=RM_ENCODERS[0], type=click.Choice(RM_ENCODERS),
+                     help=f'The reward model\'s encoder: one CNN (an MLP for vector observations, as the agents\') + GRU for all the members (shared), one per member, independently initialised (separate; with --rm_update=joint all the members\' graphs stay in memory until the step, which grows with --reward_ensemble_size and --reward_batch_size: lower the latter, or use a sequential update), or none: each member is an MLP on the flattened observation and the action, as B-Pref, of --model_mlp_layers hidden layers of --model_latents_dim units (B-Pref: 3 of 256) with --model_mlp_norm (B-Pref: NoNorm) and an unsquashed output; it reads no memories ({repeat})'),
+        click.option('--rm_member_data', default=RM_MEMBER_DATA[0], type=click.Choice(RM_MEMBER_DATA),
+                     help=f'What each RM ensemble member trains on: one batch for all (same), its own permutation of the pairs at every epoch (shuffled, as B-Pref), or |D| pairs drawn with replacement once per training call, shuffled at every epoch (bootstrap, the data sampling of Christiano et al.; only that: their predictors are also normalised one by one before they are averaged, while here the members\' raw outputs are averaged and --rm_rew_norm acts on that mean, and independent predictors need --rm_encoder=separate or none). Validation stays one split for all the members. Not with --rm_loss=mean_return ({repeat})'),
+        click.option('--rm_loss', default=RM_LOSSES[0], type=click.Choice(RM_LOSSES),
+                     help=f'The reward model\'s loss: one BCE on the members\' mean return (mean_return, every reward model so far), the mean of the members\' BCEs (member_mean, which --rm_member_loss=1 also sets) or their sum (member_sum, as B-Pref; train/loss and val/loss are sums then). Under Adam, member_sum differs from member_mean only through --max_grad_norm and Adam\'s eps ({repeat})'),
+        click.option('--rm_update', default=RM_UPDATES[0], type=click.Choice(RM_UPDATES),
+                     help=f'The RM optimizer steps: one per batch on all the members\' losses (joint), or one per member and batch, each after its own forward pass and with its gradients clipped alone by --max_grad_norm, so that with a shared encoder the next member reads the weights this step moved: in the order 0..K-1 (sequential) or in a new random order at every batch (sequential_random). Not with --rm_loss=mean_return ({repeat})'),
+    ])
+
+
 def set_config_options(config, options: dict) -> None:
-    """Stores the options added by `ppo_options`/`sac_options` in the config."""
+    """Stores the options added by `ppo_options`/`sac_options`/`rm_design_options` in the config."""
     for key, value in options.items():
         setattr(config, key, value)
+
+
+def rm_design_of(config) -> dict:
+    """
+    Checks the reward model's design (--rm_encoder, --rm_member_data, --rm_loss, --rm_update), with the alias
+    --rm_member_loss=1 of --rm_loss=member_mean resolved in `config.rm_loss`, and returns the policy kwargs of the design.
+    These are only set when they differ from the defaults, so that reward models saved without them still load (SB3
+    compares the policy kwargs); member_mean is the member_loss of the reward models saved before --rm_loss. Called once,
+    before the log dir exists (the env source must be parsed): a refused run leaves nothing behind.
+    """
+    context = click.get_current_context(silent=True)
+    loss_source = context.get_parameter_source('rm_loss') if context is not None else None
+    if config.rm_member_loss:
+        if loss_source not in (None, click.core.ParameterSource.DEFAULT) and config.rm_loss != 'member_mean':
+            raise ValueError(f"--rm_member_loss=1 is --rm_loss=member_mean, which conflicts with --rm_loss={config.rm_loss}")
+        config.rm_loss = 'member_mean'
+    check_rm_design(config.rm_encoder, config.rm_member_data, config.rm_loss, config.rm_update, config.rm_init_from_rl,
+                    bool(config.rm_transition), bool(config.rm_own_memories), config.env_source == EnvSrc.Atari)
+    design = {}
+    if config.rm_loss != 'mean_return':
+        design['member_loss'] = True
+    if config.rm_loss == 'member_sum':
+        design['member_sum'] = True
+    if config.rm_encoder != 'shared':
+        design['encoder'] = config.rm_encoder
+    if config.rm_member_data != 'same':
+        design['member_data'] = config.rm_member_data
+    if config.rm_update != 'joint':
+        design['member_update'] = config.rm_update
+    return design
+
+
+def check_policy_rnn(config) -> None:
+    """
+    Stops before anything is built, in every script, where --use_policy_rnn=0 cannot work: a reward model that would
+    read the agent's memories, which are all zeros then, or copy its GRU. Nothing else needs the GRU. The memories keep
+    their shape, so the buffers and trajectory files stay as they are, and the KL reference and the XAI wrappers go
+    through `extract_features`. AEGIS, DEIR, the other IR models and the status predictors have the model's GRU, and
+    RND, NGU and NovelD read the policy's CNN features (`_get_rnd_embeddings`).
+    """
+    if getattr(config, 'use_policy_rnn', 1):
+        return
+    if NormType.get_enum_norm_type(config.policy_gru_norm) != NormType.NoNorm:
+        warnings.warn("--policy_gru_norm has no effect with --use_policy_rnn=0: the policy has no GRU")
+    # The trajectory scripts have no reward model and no options for one: train_rm.py checks what reads their files
+    if not hasattr(config, 'rm_own_memories') or config.reward_learning_frequency == 0 or config.rm_encoder == 'none':
+        return
+    ppo = get_algo_name(config) == 'ppo'
+    no_gru = "--use_model_rnn=0 (the reward model then reads the CNN features, and an IR model loses its GRU too)"
+    if config.rm_own_memories and not ppo:
+        raise ValueError(f"--use_policy_rnn=0 with SAC: --rm_own_memories=1 is PPO-only. Drop it, then use "
+                         f"--rm_encoder=none or {no_gru}")
+    if config.rm_own_memories and not config.use_model_rnn:
+        raise ValueError("--use_policy_rnn=0: --rm_own_memories=1 needs the reward model's GRU. Use --use_model_rnn=1, "
+                         "or drop --rm_own_memories=1")
+    if config.rm_init_from_rl != 'none' and config.use_model_rnn:
+        raise ValueError(f"--use_policy_rnn=0: --rm_init_from_rl={config.rm_init_from_rl} copies the agent's GRU, and "
+                         f"it has none. Use --rm_init_from_rl=none or {no_gru}")
+    if config.use_model_rnn and not config.rm_own_memories:
+        own_memories = "--rm_own_memories=1, " if ppo else ""
+        raise ValueError("--use_policy_rnn=0: a reward model with a GRU reads the agent's memories, and it has none. "
+                         f"Use {own_memories}--rm_encoder=none or {no_gru}")
+
+
+def check_rm_build(config, observation_space, action_space) -> None:
+    """
+    Stops, before any training, what would stop later on building a reward model or on using it: after the pretraining,
+    which can take hours, and for SAC with own memories after a whole round. Called where a reward model is about to be
+    built, since none of this matters in a run without one (a pretraining of the human pipeline ends before it).
+    It refuses only certain crashes.
+    """
+    if not hasattr(action_space, 'n'):
+        raise ValueError(f"The reward model takes discrete actions, and this env's are {action_space}: use another env, "
+                         f"or --reward_learning_frequency=0")
+    if config.rm_own_memories and get_algo_name(config) == 'sac':
+        # Before training a reward model that the SAC agent could not use (see `SACRollout._check_rm_memories`)
+        raise NotImplementedError("Reward models with their own memories are only supported with PPO: drop "
+                                  "--rm_own_memories=1")
+    if config.rm_own_memories and not config.use_model_rnn:
+        raise ValueError("--rm_own_memories=1 needs the reward model's GRU: use --use_model_rnn=1, or drop it")
+    if config.rm_init_from_rl != 'none':
+        if getattr(config, 'use_policy_rnn', 1) and not config.use_model_rnn:
+            raise ValueError(f"--rm_init_from_rl={config.rm_init_from_rl} needs --use_model_rnn=1: the agent's policy "
+                             f"and value layers take the outputs of its GRU, not its CNN features")
+        # What the copied layers must match, as `MLPEnsemble.init_from_rl_model` copies them one by one
+        matches = [('features_dim', 'model_features_dim'), ('latents_dim', 'model_latents_dim'),
+                   ('policy_mlp_layers', 'model_mlp_layers'), ('policy_mlp_norm', 'model_mlp_norm'),
+                   ('policy_cnn_type', 'model_cnn_type'), ('policy_cnn_norm', 'model_cnn_norm')]
+        if config.use_model_rnn:
+            matches.append(('policy_gru_norm', 'model_gru_norm'))
+        differing = [f"--{agent}={getattr(getattr(config, agent), 'name', getattr(config, agent))} and "
+                     f"--{model}={getattr(getattr(config, model), 'name', getattr(config, model))}"
+                     for agent, model in matches if getattr(config, agent) != getattr(config, model)]
+        if differing:
+            raise ValueError(f"--rm_init_from_rl={config.rm_init_from_rl} copies the agent's layers, so each pair of "
+                             f"these must match: {', '.join(differing)}")
+    elif config.rm_encoder != 'none' and config.use_model_rnn and not config.rm_own_memories \
+            and config.features_dim != config.model_features_dim:
+        raise ValueError(f"--rm_encoder={config.rm_encoder} feeds the agent's memories to GRUs of its own, so "
+                         f"--features_dim ({config.features_dim}) and --model_features_dim ({config.model_features_dim}) "
+                         f"must match, unless the model has none to read (--rm_own_memories=1 or --use_model_rnn=0)")
 
 
 def get_policy_kwargs(
@@ -137,7 +261,7 @@ def get_policy_kwargs(
     model_cnn_features_extractor_kwargs,
 ) -> dict:
     """Policy arguments, shared by `PPOModel` and `SACModel`."""
-    return dict(
+    policy_kwargs = dict(
         run_id=config.run_id,
         n_envs=config.num_processes,
         activation_fn=activation_fn,
@@ -181,6 +305,14 @@ def get_policy_kwargs(
         # neither has --aegis_dst_momentum: AEGIS builds `aegis_moving_avg_dists` with it but never updates or reads it
         aegis_dst_momentum=config.aegis_knn_k,
     )
+    if config.int_rew_source == ModelType.StateEntropy:
+        # Only set when used, so that checkpoints saved without them still load (SB3 compares the policy kwargs)
+        policy_kwargs['state_entropy_k'] = config.state_entropy_k
+        policy_kwargs['state_entropy_capacity'] = config.state_entropy_capacity
+    if not getattr(config, 'use_policy_rnn', 1):
+        # Only set when used (as above)
+        policy_kwargs['use_policy_rnn'] = 0
+    return policy_kwargs
 
 
 def _get_common_trainer_kwargs(config, policy_kwargs, env) -> dict:
@@ -297,6 +429,9 @@ def get_sac_trainer_kwargs(config, policy_kwargs, env, **overrides) -> dict:
         kl_anneal_steps=getattr(config, 'kl_anneal_steps', 0) or get_training_phase_steps(config),
         kl_final_ratio=getattr(config, 'kl_final_ratio', 0.01),
     ))
+    for name, default in SAC_TRAINER_DEFAULTS.items():
+        if getattr(config, name, default) != default:
+            trainer_kwargs[name] = getattr(config, name)
     trainer_kwargs.update(overrides)
     return trainer_kwargs
 

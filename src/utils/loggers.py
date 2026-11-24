@@ -54,10 +54,10 @@ class LocalLogger(object):
         os.makedirs(self.path, exist_ok=True)
 
     def flush_all(self, prefix: str = None):
-        """Explicitly erases only rollout.csv, train.csv, drift.csv and drift_quantiles.csv in the logger's directory."""
+        """Explicitly erases only rollout.csv, train.csv, drift.csv, drift_quantiles.csv and eval.csv in the logger's directory."""
         prefix = prefix + '_' if prefix else ''
         files_to_flush = [f'{prefix}rollout.csv', f'{prefix}train.csv', f'{prefix}drift.csv',
-                          f'{prefix}drift_quantiles.csv']
+                          f'{prefix}drift_quantiles.csv', f'{prefix}eval.csv']
         
         for filename in files_to_flush:
             file_path = os.path.join(self.path, filename)
@@ -70,15 +70,15 @@ class LocalLogger(object):
     
     def truncate(self, target_value: float, prefix: str = None, keep_target: bool = True):
         """
-        Truncates rollout.csv, train.csv, drift.csv and drift_quantiles.csv in the logger's directory based on the
+        Truncates rollout.csv, train.csv, drift.csv, drift_quantiles.csv and eval.csv in the logger's directory based on the
         time/total_timesteps column. Keeps the rows up to the first one at (or past) `target_value`, or, without
-        `keep_target`, only the rows before `target_value` (to replace everything logged at that step). The drift files
-        only have rows of the training phase, none at a checkpoint's step, so they keep exactly the rows at or before
-        `target_value` (before it without `keep_target`).
+        `keep_target`, only the rows before `target_value` (to replace everything logged at that step). The drift and
+        eval files have no row at most checkpoints' steps, so they keep exactly the rows at or before `target_value`
+        (before it without `keep_target`).
         """
         prefix = prefix + '_' if prefix else ''
         files_to_truncate = [f'{prefix}rollout.csv', f'{prefix}train.csv', f'{prefix}drift.csv',
-                             f'{prefix}drift_quantiles.csv']
+                             f'{prefix}drift_quantiles.csv', f'{prefix}eval.csv']
         
         for filename in files_to_truncate:
             log_path = os.path.join(self.path, filename)
@@ -94,7 +94,7 @@ class LocalLogger(object):
                 
             col_idx = lines[0].strip().split(',').index("time/total_timesteps")
 
-            if filename.endswith(('drift.csv', 'drift_quantiles.csv')):
+            if filename.endswith(('drift.csv', 'drift_quantiles.csv', 'eval.csv')):
                 with open(log_path, 'w') as f:
                     f.write(lines[0])
                     for line in lines[1:]:

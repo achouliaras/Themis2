@@ -7,12 +7,26 @@ from gymnasium.spaces import Dict
 from typing import Generator, Optional, Union
 
 from stable_baselines3.common.buffers import BaseBuffer
+from stable_baselines3.common.preprocessing import get_action_dim, get_obs_shape
 
 from src.algo.buffers.type_aliases import PreferenceBufferSamples, TrajectoryData
 from src.algo.reward_models.sampling_strategies.bpref import distinct_queries, segment_starts, uniform_pairs, \
     uniform_segment_pairs
 from src.utils.common_func import normalize_rewards
 from src.utils.running_mean_std import RunningMeanStd
+
+def preference_buffer_bytes(buffer_size: int, observation_space: spaces.Space, action_space: spaces.Space,
+                            n_envs: int = 1, dim_policy_traj: int = 0, gru_layers: int = 1,
+                            use_status_predictor: int = 0) -> int:
+    """The memory of the arrays of `PreferenceBuffer.reset`, computed without allocating them."""
+    if isinstance(observation_space, Dict):
+        observation_space = list(observation_space.values())[0]
+    float_values = 2 * int(np.prod(get_obs_shape(observation_space)))  # observations, new observations
+    float_values += gru_layers * dim_policy_traj + get_action_dim(action_space)
+    float_values += 4  # rewards, intrinsic rewards, episode starts, episode dones
+    if use_status_predictor:
+        float_values += 2 + 3  # key and door status (int32, 4 bytes as well), target distances
+    return buffer_size * n_envs * (4 * float_values + 1)  # + next_valid (bool)
 
 def pad_to_max_length(arr_list, pad_value=0.0):
     max_len = max(a.shape[0] for a in arr_list)
@@ -32,7 +46,8 @@ def recorded_next_valid(rewards: np.ndarray, dones: np.ndarray) -> np.ndarray:
     (src/generate_trajectories.py) stores the VecEnv's next observation, which after an episode the env ended is the
     next episode's reset observation. With MiniGrid clips shorter than the time limit, the env ends an
     episode only on a success, the only step with a positive reward; a clip the recorder cut keeps its true next
-    observation (its last done is set by the recorder).
+    observation (its last done is set by the recorder). Clips that can end otherwise save what the env did
+    (`rl_next_inputs`) as their own next_valid, which `add_traj` reads instead.
     """
     return ~(np.asarray(dones, dtype=bool) & (np.asarray(rewards) > 0))
 
@@ -68,7 +83,7 @@ def myopic_returns(rewards, mask, gamma):
     weights = np.where(mask, float(gamma) ** np.clip(exponents, 0, None), 0.0)
     return (rewards * weights).sum(axis=1)
 
-def teacher_labels(returns1, returns2, myopic1, myopic2, teacher: dict):
+def teacher_labels(returns1, returns2, myopic1, myopic2, teacher: dict, rng=None):
     """
     B-Pref's simulated teacher (SimTeacher, Alg. 1) on pairs of episodes: which pairs it answers and its labels, the
     probability that the second episode is preferred (0.5: equally preferable).
@@ -81,8 +96,9 @@ def teacher_labels(returns1, returns2, myopic1, myopic2, teacher: dict):
                 rewards and much with sparse ones
       mistake   a preference is flipped with probability eps_mistake
     The skip and equal tests use the plain returns, the preferences the myopic ones (as B-Pref).
-    Returns (keep, labels), each per pair.
+    Returns (keep, labels), each per pair. The noise comes from `rng`, a numpy Generator (default NumPy's global one).
     """
+    rng = np.random if rng is None else rng
     returns1, returns2 = np.asarray(returns1, dtype=float), np.asarray(returns2, dtype=float)
     keep = np.ones(len(returns1), dtype=bool)
     if teacher["thres_skip"] > 0:
@@ -90,13 +106,18 @@ def teacher_labels(returns1, returns2, myopic1, myopic2, teacher: dict):
     diff = np.asarray(myopic2, dtype=float) - np.asarray(myopic1, dtype=float)
     if teacher["beta"] > 0:
         p_second = 0.5 * (1.0 + np.tanh(0.5 * teacher["beta"] * diff))  # the sigmoid, without overflow
-        labels = (np.random.rand(len(diff)) < p_second).astype(float)
+        labels = (rng.random(len(diff)) < p_second).astype(float)
     else:
         labels = np.where(diff > 0, 1.0, np.where(diff < 0, 0.0, TIE_LABELS[teacher["tie"]]))
-    mistake = np.random.rand(len(labels)) < teacher["eps_mistake"]
+    mistake = rng.random(len(labels)) < teacher["eps_mistake"]
     labels[mistake] = 1.0 - labels[mistake]
     labels[np.abs(returns1 - returns2) < teacher["thres_equal"]] = 0.5
     return keep, labels
+
+def mean_observation(obs: np.ndarray) -> np.ndarray:
+    # The mean of a slice's observations (steps, ...), flattened: its KCenter 'mean' features (`slice_features`)
+    return obs.reshape(len(obs), -1).mean(axis=0)
+
 
 def _concat_padded(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     # Pairs of two preparations, each padded to its own longest episode (axis 1): padded to the longer, then stacked
@@ -207,6 +228,9 @@ class PreferenceBuffer(BaseBuffer):
     ) -> None:
         # `next_valid`: whether `new_obs` is the outcome of the step. By default, where the episode did not end: VecEnvs
         # return the next episode's reset observation after an episode ends
+        if self.pos == self.buffer_size:
+            raise ValueError(f"The preference buffer is full ({self.buffer_size} steps): "
+                             "raise --preference_buffer_capacity, or --max_episode_steps")
         # Reshape needed when using multiple envs with discrete observations
         # as numpy cannot broadcast (n_discrete,) to (n_discrete, 1)
         if isinstance(self.observation_space, spaces.Discrete):
@@ -243,9 +267,11 @@ class PreferenceBuffer(BaseBuffer):
         traj_rewards: np.ndarray,
         traj_episode_starts: np.ndarray,
         traj_episode_dones: np.ndarray,
+        traj_next_valid: Optional[np.ndarray] = None,
     ) -> None:
         n_traj = traj_obs.shape[0]
-        traj_next_valid = recorded_next_valid(traj_rewards, traj_episode_dones)
+        if traj_next_valid is None:
+            traj_next_valid = recorded_next_valid(traj_rewards, traj_episode_dones)
         for i in range(n_traj):
             self.add(
                 obs=traj_obs[i],
@@ -262,6 +288,20 @@ class PreferenceBuffer(BaseBuffer):
                 curr_target_dist=None, # placeholder
                 next_valid=traj_next_valid[i],
             )
+
+
+    def add_clip(self, clip) -> None:
+        """A recorded clip: the arrays of a trajectory file of `generate_trajectories.py` (traj_data/<name>.npz)."""
+        self.add_traj(
+            traj_obs=clip['last_obs'],
+            traj_new_obs=clip['next_obs'],
+            traj_last_policy_mems=clip['last_policy_mems'],
+            traj_actions=clip['actions'],
+            traj_rewards=clip['rewards'],
+            traj_episode_starts=clip['episode_starts'],
+            traj_episode_dones=clip['dones'],
+            traj_next_valid=clip.get('next_valid'),
+        )
 
 
     def get(self, batch_size: Optional[int] = None, shuffle: bool = True) -> Generator[PreferenceBufferSamples, None, None]:
@@ -284,6 +324,17 @@ class PreferenceBuffer(BaseBuffer):
             # print(f'    Start_idx={start_idx}, end_idx={start_idx + batch_size}')
             yield self._get_samples(indices[start_idx:start_idx + batch_size])
             start_idx += batch_size
+
+
+    def get_member_batches(self, batch_size: int, member_pairs: list) -> Generator[list, None, None]:
+        """
+        Batches of the prepared pairs when each ensemble member has its own: at each step a list with one batch per
+        member. `member_pairs` holds each member's dataset, as positions in the pairs (repeated ones are drawn again
+        within the epoch); each one is in a new random order at each call (B-Pref's permutation per member).
+        """
+        orders = [np.random.permutation(pairs) for pairs in member_pairs]
+        for start_idx in range(0, len(orders[0]), batch_size):
+            yield [self._get_samples(order[start_idx:start_idx + batch_size]) for order in orders]
 
 
     def _get_samples(self, batch_inds: np.ndarray) -> PreferenceBufferSamples:
@@ -494,7 +545,7 @@ class PreferenceBuffer(BaseBuffer):
         with kind 'states' its observations flattened and zero-padded to `length` steps (B-Pref's states).
         """
         if kind == "mean":
-            return np.stack([self.observations[s:e, env].reshape(e - s, -1).mean(axis=0) for s, e, env in slices])
+            return np.stack([mean_observation(self.observations[s:e, env]) for s, e, env in slices])
         arrays = [self.observations[s:e, env].reshape(e - s, -1) for s, e, env in slices]
         return np.stack([np.pad(a, ((0, length - len(a)), (0, 0))).reshape(-1) for a in arrays])
 
@@ -582,6 +633,12 @@ class PreferenceBuffer(BaseBuffer):
             # If pairs_mask has any False value which means invalid pairs (label=-1), raise an error since we cannot train on them
             if pair_mask is not None and not pair_mask.all():
                 raise ValueError("Invalid pairs found in the preference data.")
+            if not len(pair_ids):
+                # No pairs (a validation split of a few labelled pairs can have none): as the synthetic teacher's,
+                # the buffer is left without pairs, and `RewardModelTrainer.train` keeps the last epoch's model
+                if not accumulate:
+                    self.clear_pairs()
+                return 0
             labels = pair_labels
 
         # Pad each side to its longest episode
