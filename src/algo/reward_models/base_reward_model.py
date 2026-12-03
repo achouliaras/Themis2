@@ -10,7 +10,7 @@ from src.algo.common_models.gru_cell import CustomGRUCell
 from src.algo.common_models.mlp_extractors import get_features_extractor_for_obs
 from src.algo.common_models.mlps import *
 from src.utils.enum_types import NormType
-from src.utils.common_func import init_module_with_name
+from src.utils.common_func import action_count, init_module_with_name
 
 
 class BaseRewardModel(nn.Module):
@@ -41,7 +41,8 @@ class BaseRewardModel(nn.Module):
         self.observation_space = observation_space
         self.normalize_images = normalize_images
         self.action_space = action_space
-        self.action_num = action_space.n
+        # The number of discrete actions, or the size of the action vector of continuous ones
+        self.action_num = action_count(action_space)
         self.max_grad_norm = max_grad_norm
         self.model_features_dim = model_features_dim
         self.model_latents_dim = model_latents_dim
@@ -131,8 +132,19 @@ class BaseRewardModel(nn.Module):
         return outputs
 
 
-    def _get_cnn_embeddings(self, obs, module=None):
+    def _preprocess_obs(self, obs: Tensor) -> Tensor:
+        """The model's input: the observations as floats (images scaled to [0, 1]), with the rows `blank_rows` of the
+        frame set to zero when the model has them (the score area, --rm_blank_score)."""
         obs = preprocess_obs(obs, self.observation_space, normalize_images=self.normalize_images)
+        rows = getattr(self, 'blank_rows', None)
+        if rows is not None:
+            obs = obs.clone()  # (preprocess_obs can return the tensor it was given)
+            obs[..., rows[0]:rows[1], :] = 0
+        return obs
+
+
+    def _get_cnn_embeddings(self, obs, module=None):
+        obs = self._preprocess_obs(obs)
         if module is None:
             return self.model_cnn_extractor(obs)
         return module(obs)

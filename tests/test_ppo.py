@@ -938,3 +938,27 @@ def test_learn_with_a_disturbance(minigrid_env, tmp_path, kind):
     assert drift["drift/right_turn_share"].between(0, 1).all()
     assert (drift["drift/circle_share"] <= drift["drift/right_turn_share"]).all()
     assert drift["drift/ball_share"].between(0, 1).all()  # read from the env's MiniGrid views
+
+
+# ----------------------------------------------------------------------------------------------------
+# Console progress line
+# ----------------------------------------------------------------------------------------------------
+
+def test_the_progress_line_keeps_its_columns_for_small_and_large_rewards():
+    from src.utils.loggers import progress_line
+    # Rewards of MiniGrid's size print as they always did
+    assert progress_line(3, 12, 196608, 0.961234, 0.012345, -0.5, 12.3, 4.5) == (
+        '--RL-- run:  3, iters:   12, frames:   196608, rew:    0.961234, int_rew:   0.012345, true_rew: -0.500000, '
+        'rollout:  12.300 sec, train:   4.500 sec')
+    # Atari's sizes get fewer decimals, and no value moves the columns after it
+    lines = [progress_line(0, i, 1024 * i, rew, 0.0, true_rew, 1.0, 0.3)
+             for i, (rew, true_rew) in enumerate([(0.5, 0.5), (-20.0, -20.0), (312.352941, 1024.5),
+                                                  (float('nan'), float('nan')), (-99999.4, 99999.4)], start=1)]
+    assert len({len(line) for line in lines}) == 1
+    assert 'rew:      -20.00,' in lines[1] and 'true_rew:    1024.5,' in lines[2] and 'rew:         nan,' in lines[3]
+    # Atari: the game score first, and two decimals for the rewards whatever their size
+    scored = [progress_line(0, i, 1024 * i, rew, 0.0, rew, 1.0, 0.3, score=score)
+              for i, (rew, score) in enumerate([(0.5, float('nan')), (12.142857, 316.285714), (-3.0, -20.6)], start=1)]
+    assert len({len(line) for line in scored}) == 1
+    assert 'score:   316.29, rew:   12.14,' in scored[1] and 'true_rew:   -3.00,' in scored[2]
+

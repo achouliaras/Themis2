@@ -1,8 +1,31 @@
 import numpy as np
 import torch as th
 
+from gymnasium import spaces
 from torch import nn
 from typing import Optional, Callable
+
+
+def env_actions(policy, action_space: spaces.Space, actions: np.ndarray) -> np.ndarray:
+    """
+    The policy's actions as the env takes them. Continuous ones (Box) are clipped to the space's bounds, after undoing
+    the [-1, 1] scaling of squashed policies (SAC's). These are also the actions that reward models read and that
+    the recorded clips keep. Discrete actions stay as they are.
+    """
+    if isinstance(action_space, spaces.Box):
+        if getattr(policy, 'squash_output', False):
+            actions = policy.unscale_action(actions)
+        actions = np.clip(actions, action_space.low, action_space.high)
+    return actions
+
+
+def action_count(action_space: spaces.Space) -> int:
+    """The number of discrete actions, or the size of the action vector of continuous ones."""
+    if isinstance(action_space, spaces.Discrete):
+        return int(action_space.n)
+    if isinstance(action_space, spaces.Box):
+        return int(np.prod(action_space.shape))
+    raise ValueError(f"Themis2 supports Discrete and Box action spaces, not {action_space}")
 
 
 def bkdr_hash(inputs, seed=131, mask=0x7fffffff):

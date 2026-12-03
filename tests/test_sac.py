@@ -679,13 +679,11 @@ def test_adaptive_kl_coefficient_is_adapted_every_training_iteration(minigrid_en
         assert after == pytest.approx(before * (1 + np.clip(kl / 0.05 - 1, -0.2, 0.2) * samples / 1000))
 
 
-def test_kl_options_are_checked(minigrid_env, pendulum_env):
+def test_kl_options_are_checked(minigrid_env):
     with pytest.raises(ValueError, match="kl_schedule must be one of"):
         make_trainer(minigrid_env, EnvSrc.MiniGrid, kl_coef=0.1, kl_schedule="cosine")
     with pytest.raises(ValueError, match="kl_anneal_steps"):
         make_trainer(minigrid_env, EnvSrc.MiniGrid, kl_coef=0.1, kl_schedule="linear")
-    with pytest.raises(NotImplementedError, match="discrete actions"):
-        make_trainer(pendulum_env, None, kl_coef=0.1)
 
 
 def test_kl_options_given_to_load_are_checked(minigrid_env, tmp_path):

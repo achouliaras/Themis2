@@ -31,7 +31,8 @@ class SACReplayBufferSamples(NamedTuple):
     curr_key_status: Optional[th.Tensor]
     curr_door_status: Optional[th.Tensor]
     curr_target_dists: Optional[th.Tensor]
-    # Log-probabilities of every action under the KL reference policy (with a KL penalty, see `enable_ref_log_probs`)
+    # The KL reference policy's action distribution: its log-probabilities of every action, or the mean and log-std of
+    # continuous ones (with a KL penalty, see `enable_ref_log_probs`)
     ref_log_probs: Optional[th.Tensor] = None
 
 
@@ -118,7 +119,8 @@ class SACReplayBuffer(BaseBuffer):
         self._merge_rm_true_rew = _merge_rm_true_rew
         # Whether the stored transitions carry reward model outputs
         self.use_rm_rewards = False
-        # Actions of the KL reference policy's log-probabilities (0: no KL penalty, see `enable_ref_log_probs`)
+        # Values of the KL reference policy's action distribution, `kl_reference_size` (0: no KL penalty, see
+        # `enable_ref_log_probs`)
         self.n_ref_actions = 0
         self.reset()
 
@@ -146,7 +148,8 @@ class SACReplayBuffer(BaseBuffer):
 
     def enable_ref_log_probs(self, n_actions: int, ref_log_probs_of_stored=None, batch_size: int = 1024) -> None:
         """
-        Store the KL reference policy's log-probabilities of every action with each transition (`add`). The
+        Store the KL reference policy's action distribution with each transition (`add`): its log-probabilities of
+        every action, or the mean and log-std of continuous ones (`n_actions` values, `kl_reference_size`). The
         transitions already stored (e.g. those of pretraining, loaded with the checkpoint) get theirs from
         `ref_log_probs_of_stored(obs, last_policy_mems)`, with the memories stored with them.
         """
@@ -262,6 +265,10 @@ class SACReplayBuffer(BaseBuffer):
             actions = actions.reshape(-1)
             act_dtype = th.int64
         else:
+            # The reward model reads the actions that the env took (`env_actions`): the stored ones are the policy's,
+            # in [-1, 1]
+            low, high = self.action_space.low.reshape(-1), self.action_space.high.reshape(-1)
+            actions = np.clip(low + 0.5 * (actions + 1.0) * (high - low), low, high)
             act_dtype = th.float32
 
         was_training = reward_model.training

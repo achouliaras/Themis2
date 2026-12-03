@@ -16,7 +16,7 @@ from src.algo.reward_models.sampling_strategies.bpref import KCENTER_FEATURES, M
     select_pairs
 from src.env.subproc_vec_env import set_obs_options, obs_options_changed
 from src.utils.loggers import StatisticsLogger, LocalLogger, episode_mean
-from src.utils.common_func import set_random_seed
+from src.utils.common_func import env_actions, set_random_seed
 from src.utils.enum_types import ModelType, EnvSrc
 
 from stable_baselines3.common.base_class import BaseAlgorithm
@@ -78,8 +78,9 @@ def validation_ratio(episode_num: int) -> float:
 
 
 def check_round_options(episode_num: int, pair_num: int, preference_buffer_capacity: int, query_candidates: int = 1,
-                        max_feedback: int = 0) -> None:
-    """Raises for sizes of a reward-learning round that cannot work."""
+                        max_feedback: int = 0, init_pair_num: int = 0, init_reward_epochs: int = 0,
+                        reward_learning_decay: int = 0) -> None:
+    """Raises for sizes of a reward-learning round, or of the rounds' schedule, that cannot work."""
     if episode_num <= 0:
         raise ValueError(f"episode_num must be greater than 0, not {episode_num}")
     if episode_num > preference_buffer_capacity:
@@ -90,6 +91,12 @@ def check_round_options(episode_num: int, pair_num: int, preference_buffer_capac
     if pair_num < 1 or query_candidates < 1 or max_feedback < 0:
         raise ValueError(f"pair_num and query_candidates must be at least 1 and max_feedback not negative, not "
                          f"{pair_num}, {query_candidates} and {max_feedback}")
+    if init_pair_num < 0 or init_reward_epochs < 0 or reward_learning_decay < 0:
+        raise ValueError(f"init_pair_num, init_reward_epochs and reward_learning_decay must not be negative, not "
+                         f"{init_pair_num}, {init_reward_epochs} and {reward_learning_decay}")
+    if reward_learning_decay and not max_feedback:
+        raise ValueError("--reward_learning_decay spreads the rounds that spend a budget of queries over the run: "
+                         "set --max_feedback")
 
 
 def check_synthetic_options(sampling_strategy: str, member_loss: bool, kcenter_features: str = "mean",
@@ -201,7 +208,7 @@ def check_start_model(data: dict, policy_kwargs: dict, rm_init_from_rl: str, obs
             problems.append(f"its design needs {' '.join(flags)}")
         # (the design's keys are compared as flags: one left out is at its default)
         design_keys = {"encoder", "member_data", "member_loss", "member_sum", "member_update", "own_memories",
-                       "transition"}
+                       "transition", "blank_rows", "dropout", "l2", "l2_adapt"}
         others = sorted(key for key in (set(stored_kwargs) | set(policy_kwargs)) - design_keys
                         if stored_kwargs.get(key) != policy_kwargs.get(key))
         problems += [f"{key} is {stored_kwargs.get(key)!r} there and {policy_kwargs.get(key)!r} here" for key in others]
@@ -229,6 +236,10 @@ def design_flags(policy_kwargs: dict) -> dict:
         "--rm_update": policy_kwargs.get("member_update", "joint"),
         "--rm_own_memories": int(bool(policy_kwargs.get("own_memories"))),
         "--rm_transition": int(bool(policy_kwargs.get("transition"))),
+        "--rm_blank_score": int(bool(policy_kwargs.get("blank_rows"))),
+        "--rm_dropout": policy_kwargs.get("dropout", 0.0),
+        "--rm_l2": policy_kwargs.get("l2", 0.0),
+        "--rm_l2_adapt": int(bool(policy_kwargs.get("l2_adapt"))),
     }
 
 
@@ -812,11 +823,10 @@ class RewardModelTrainer(BaseAlgorithm):
                     self.rl_policy.forward(obs_tensor, self._last_policy_mems)
                 actions = actions.cpu().numpy()
 
-            # Rescale and perform action
+            # The actions as the env takes them (continuous ones clipped to its bounds, SAC's unscaled first): these
+            # are the actions that the preference data keeps and the reward model reads
+            actions = env_actions(self.rl_policy, self.action_space, actions)
             clipped_actions = actions
-            # Clip the actions to avoid out of bound error
-            if isinstance(self.action_space, gym.spaces.Box):
-                clipped_actions = np.clip(actions, self.action_space.low, self.action_space.high)
 
             # Log before a transition
             self.log_before_transition(values)
@@ -960,6 +970,7 @@ class RewardModelTrainer(BaseAlgorithm):
         reset_num_timesteps: bool = True,
         teacher_config: Optional[dict] = None,
         init: bool = True,
+        reward_epochs: int = 0,
     ) -> None:
         """
         One reward-learning round of the synthetic teacher (B-Pref's Alg. 3, lines 6-13). It collects episode_num
@@ -971,6 +982,8 @@ class RewardModelTrainer(BaseAlgorithm):
         the training ones, accumulate likewise (they are not counted in the budget: B-Pref has no validation split, and
         without any, the reward model trains on all its epochs).
         `init` starts a run: no labelled pairs yet, and the queries are drawn uniformly until the RM has trained.
+        `reward_epochs`: the epochs of this round's training, when other than the trainer's (0: --reward_epochs; the
+        first round's --init_reward_epochs).
         """
         self._setup_synthetic_teacher(teacher_config)
         self._check_sampling_strategy()  # before any collection
@@ -1092,7 +1105,14 @@ class RewardModelTrainer(BaseAlgorithm):
         
         # Train the reward model
         train_start_time = time.time()
-        epochs_completed, best_val_loss = self.train(timestep_log=timestep_log)
+        usual_epochs = self.reward_epochs
+        if reward_epochs:
+            self.reward_epochs = reward_epochs  # (this round's only)
+        try:
+            epochs_completed, best_val_loss = self.train(timestep_log=timestep_log)
+            round_epochs = self.reward_epochs
+        finally:
+            self.reward_epochs = usual_epochs
         train_end_time = time.time()
         
         # Print to the console
@@ -1103,7 +1123,7 @@ class RewardModelTrainer(BaseAlgorithm):
               f'iters: {self.iteration}  '
               f'frames: {self.num_timesteps}  '
               f'eps: {n_episodes} '
-              f'epochs: {epochs_completed}/{self.reward_epochs} '
+              f'epochs: {epochs_completed}/{round_epochs} '
               f'bestval: {best_val_loss:.6f}  '
               f'rollout: {collect_end_time - collect_start_time:.3f} sec  '
               f'train: {train_end_time - train_start_time:.3f} sec')
@@ -1408,6 +1428,10 @@ class RewardModelTrainer(BaseAlgorithm):
             # normalisation layers
             self.policy.eval()
             avg_val_loss = self.validation_loss()
+            # The L2 coefficient of this epoch (logged), then adapted for the next one (--rm_l2_adapt)
+            l2_coef = getattr(self.policy, 'l2', 0.0)
+            if hasattr(self.policy, 'adapt_l2'):
+                self.policy.adapt_l2(avg_train_loss, avg_val_loss)
 
             if self.verbose>0 and epoch % log_frequency == 0: 
                 print(f"[Epoch {epoch+1}/{self.reward_epochs}] Train loss: {avg_train_loss:.6f}, Val loss: {avg_val_loss:.6f}")
@@ -1427,6 +1451,8 @@ class RewardModelTrainer(BaseAlgorithm):
                 "train/loss": avg_train_loss,
                 "val/loss": avg_val_loss,
             }
+            if l2_coef > 0:
+                log_data["train/l2_coef"] = l2_coef
             # Update with other stats
             log_data.update(self.training_stats.to_dict())
             # Logging with wandb

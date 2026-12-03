@@ -1,6 +1,7 @@
 import pickle
 import os, re
 import glob
+import math
 import click
 import warnings
 
@@ -30,12 +31,35 @@ from stable_baselines3.common.utils import set_random_seed
 # Seed offset of the envs used by the reward model trainer to collect episodes (synthetic teacher)
 RM_ENV_SEED_OFFSET = 10_000
 
-def reward_learning_rounds(train_steps: int, step: int, frequency: int) -> list:
+def feedback_rounds(max_feedback: int, pair_num: int, init_pair_num: int = 0) -> int:
+    """The rounds that spend the budget of `max_feedback` queries: `init_pair_num` in the first one (0: `pair_num`),
+    then `pair_num` each (the last one what is left)."""
+    first = init_pair_num or pair_num
+    return 1 + max(0, math.ceil((max_feedback - first) / pair_num))
+
+
+def reward_learning_rounds(train_steps: int, step: int, frequency: int, decay: int = 0, n_rounds: int = 0) -> list:
     """
     The steps of the training phase (multiples of `step`, one RL rollout) at which the synthetic teacher's loop trains
     the reward model (B-Pref's frequency of feedback, in steps): the first rollout, then the first rollout at or after
     each multiple of `frequency`.
+    With `decay` (--reward_learning_decay), `n_rounds` rounds over the whole training phase instead, at a rate that
+    falls as decay / (t + decay), the label rate of Christiano et al. (2017, App. A.2: 5e6 / (T + 5e6)): half the
+    starting rate at step `decay`. Round k is at the first rollout at or after
+    decay * ((1 + train_steps / decay) ** (k / n_rounds) - 1), so that the agent still trains after the last one; each
+    round has a rollout of its own.
     """
+    if decay > 0:
+        rounds = []
+        for k in range(n_rounds):
+            at = decay * ((1 + train_steps / decay) ** (k / n_rounds) - 1)
+            i = math.ceil(at / step - 1e-9) * step
+            if rounds and i <= rounds[-1]:
+                i = rounds[-1] + step
+            if i >= train_steps:
+                break
+            rounds.append(i)
+        return rounds
     rounds, next_round = [], 0
     for i in range(0, train_steps, step):
         if i >= next_round:
@@ -81,7 +105,8 @@ def train(config):
             raise ValueError(f"--reward_learning_frequency must be 0, -1 or positive, not {config.reward_learning_frequency}")
         synthetic_teacher(teacher_config_of(config))
         check_round_options(config.episode_num, config.pair_num, config.preference_buffer_capacity,
-                            config.query_candidates, config.max_feedback)
+                            config.query_candidates, config.max_feedback, config.init_pair_num,
+                            config.init_reward_epochs, config.reward_learning_decay)
         check_synthetic_options(config.sampling_strategy, config.rm_loss != 'mean_return', config.kcenter_features,
                                 config.teacher_episode_length, config.teacher_segment_length,
                                 bool(config.rm_own_memories), config.reward_ensemble_size)
@@ -104,7 +129,8 @@ def train(config):
         matching_files = glob.glob(search_pattern)
         if not matching_files:
             print('Model not found. Pretraining ...') 
-            config.local_logger.flush_all()
+            if config.local_logger is not None:  # (--write_local_logs=0)
+                config.local_logger.flush_all()
             model = trainer_class(
                 **trainer_kwargs
             )
@@ -145,7 +171,8 @@ def train(config):
                     raise ValueError(f"Could not extract pretrain steps from filename: {latest_model_path}")
                 print(f'Pretrained model loaded from: {latest_model_path} with {num_timesteps_completed} pretrain steps completed.')
             load_replay_buffer_if_available(model, config, latest_model_path)
-            config.local_logger.truncate(target_value=num_timesteps_completed)
+            if config.local_logger is not None:  # (--write_local_logs=0)
+                config.local_logger.truncate(target_value=num_timesteps_completed)
     else:
         model = trainer_class(
             **trainer_kwargs
@@ -205,7 +232,7 @@ def train(config):
             query_candidates=config.query_candidates,
             kcenter_features=config.kcenter_features,
         )
-        if config.max_episode_steps > 0:
+        if config.get_rm_max_episode_steps() > 0:
             # Only set when used (as own_memories)
             r_model_kwargs['max_episode_steps'] = config.get_max_agent_steps()
         if config.rm_retrain != 'continue':
@@ -239,14 +266,21 @@ def train(config):
     else:
         # The reward model trainer collects its episodes in its own envs (own seeds and monitor files), so that it
         # neither resets nor steps the envs of the agent, which continues from where it left off
-        rm_venv = config.get_venv(wrapper_class, seed=config.run_id + RM_ENV_SEED_OFFSET,
-                                  monitor_subdir='rm_monitor', record_video=False)
+        # They give the teacher the true game rewards on Atari, and can cap their episodes on their own
+        rm_venv = config.get_venv(config.get_wrapper_class(teacher=True), seed=config.run_id + RM_ENV_SEED_OFFSET,
+                                  monitor_subdir='rm_monitor', record_video=False,
+                                  max_episode_steps=config.get_rm_max_episode_steps())
         r_model = RewardModelTrainer(**dict(r_model_kwargs, env=rm_venv))
         if pretrain_steps == 0:
             raise ValueError("Training a reward model requires pretrained agent.")
         # Train reward model every <reward_learning_frequency> steps (FOR SYNTHETIC TEACHERS), with the --teacher_* options
         step = config.num_processes * config.n_steps
-        rounds = set(reward_learning_rounds(train_steps, step, config.reward_learning_frequency))
+        rounds = reward_learning_rounds(
+            train_steps, step, config.reward_learning_frequency, config.reward_learning_decay,
+            feedback_rounds(config.max_feedback, config.pair_num, config.init_pair_num))
+        if config.reward_learning_decay:
+            print(f"Reward model rounds at the steps {', '.join(f'{i:_}' for i in rounds)} of the training phase")
+        rounds = set(rounds)
         teacher_config = teacher_config_of(config)
         print(f"Training for {train_steps:_} steps total, the reward model trained {len(rounds)} times")
         for i in range(0, train_steps, step):
@@ -254,9 +288,15 @@ def train(config):
                 r_model.add_rl_policy_models(
                     rl_policy=model.policy,
                 )
-                r_model.learn_from_synthetic(episode_num=config.episode_num, pair_num=config.pair_num,
+                # The first round can have its own number of pairs and of epochs (--init_pair_num,
+                # --init_reward_epochs)
+                first = i == 0
+                r_model.learn_from_synthetic(episode_num=config.episode_num,
+                                             pair_num=config.init_pair_num if first and config.init_pair_num
+                                             else config.pair_num,
                                              timestep_log=model.num_timesteps, teacher_config=teacher_config,
-                                             init=(i == 0))
+                                             init=first,
+                                             reward_epochs=config.init_reward_epochs if first else 0)
             # The training phase continues the pretraining's step count (as the other flows), which the KL schedule
             # and SAC's warm-up (`learning_starts`) read
             model.learn(total_timesteps=step, num_timesteps_completed=num_timesteps_completed if i == 0 else 0,
@@ -299,6 +339,7 @@ def train(config):
 @click.option('--log_explored_states', default=0, type=int, help='Whether to log the number of explored states')
 @click.option('--fixed_seed', default=-1, type=int, help='Whether to use a fixed env seed (MiniGrid)')
 @click.option('--max_episode_steps', default=0, type=int, help='Cap on the length of an episode, set through gym.make\'s time limit (0: the env\'s own limit). It also sizes the preference buffer, with --preference_buffer_capacity. Atari has no limit of its own, so reward learning needs this there, and a small --preference_buffer_capacity; it counts ALE frames, 4 per agent step (reward models count agent steps: --max_episode_steps=4000 sizes them for 1000). BabyAI levels whose limit changes per episode need it too (GoToSeq, GoToSeqS5R2, Synth, SynthS5R2, SynthLoc, SynthSeq, MiniBossLevel, BossLevel, BossLevelNoUnlock; BossLevel\'s reaches 2880)')
+@click.option('--rm_max_episode_steps', default=0, type=int, help='Synthetic teacher: cap on the length of the episodes that the reward model collects in its own envs (0: --max_episode_steps). It sizes the preference buffer in its place and leaves the agent\'s episodes whole: on Atari, where a game has no limit of its own, the agent then plays whole games, as in a run without a reward model')
 # Algo params
 @click.option('--gamma', default=0.99, type=float, help='Discount factor')
 @click.option('--max_grad_norm', default=0.5, type=float, help='Maximum norm of gradient')
@@ -318,6 +359,9 @@ def train(config):
 @click.option('--rm_own_memories', default=0, type=int, help='[PPO] Whether the reward model has its own memories: its GRU runs over each trajectory from the episode start, instead of taking the RL agent\'s memories (the setting is saved with the reward model; pass it again when training RL with it)')
 @click.option('--rm_transition', default=0, type=int, help='Whether the reward model is transition-aware: it also reads the change of its CNN features over each step, cnn(next obs) - cnn(obs), through first-layer weights that start at zero (the setting is saved with the reward model; pass it again when training RL with it)')
 @click.option('--rm_retrain', default='continue', type=click.Choice(RM_RETRAIN), help='How the synthetic teacher\'s rounds train the reward model, on all the pairs labelled so far: continue, from its weights and optimizer of the previous round (every synthetic run so far), or fresh, a new reward model and optimizer each round, from a seed of the run and the round (with --rm_init_from_rl, copied from the agent\'s current networks again). The human pipeline\'s iterations are train_rm.py\'s')
+@click.option('--reward_learning_decay', default=0, type=int, help='Synthetic teacher: spread the rounds that spend the budget (--max_feedback, which it needs) over the whole training phase at a rate that falls as X / (step + X), the label rate of Christiano et al. (2017): half the starting rate at step X, so most rounds come early and a few late. --reward_learning_frequency then only turns the rounds on (0: a round every --reward_learning_frequency steps until the budget is spent)')
+@click.option('--init_pair_num', default=0, type=int, help='Synthetic teacher: number of pairs of the first round, from the pretrained policy (0: --pair_num; Christiano et al. 2017 start with 500 from a random policy)')
+@click.option('--init_reward_epochs', default=0, type=int, help='Synthetic teacher: number of epochs of the first round (0: --reward_epochs; Christiano et al. 2017 pretrain the reward model for 200)')
 @click.option('--pair_num', default=128, type=int, help='Number of preference pairs the synthetic teacher is queried per round (B-Pref\'s queries per session; at most the episodes\' distinct pairs)')
 @click.option('--max_feedback', default=0, type=int, help='Synthetic teacher: the budget of queries over the run (B-Pref\'s maximum budget, the skipped ones included, the validation pairs not); once spent, the reward model is not trained again (0: no budget)')
 @click.option('--query_candidates', default=10, type=int, help='Synthetic teacher: the strategies other than Uniform select pair_num pairs among this many times pair_num pairs drawn uniformly (B-Pref\'s large_batch)')
@@ -410,8 +454,10 @@ def main(
     algo, run_id, redraw, group_name, wandb_entity, exp_group_name, log_dir, total_steps, pretrain_percentage, features_dim, model_features_dim, learning_rate, model_learning_rate,
     num_processes, batch_size, n_steps, env_source, game_name, project_name, can_see_walls, fully_obs,
     image_noise_scale, procgen_mode, procgen_num_threads, log_explored_states, fixed_seed, max_episode_steps,
+    rm_max_episode_steps,
     gamma, max_grad_norm, rm_rew_norm, rm_rew_momentum,
     reward_learning_frequency, merge_rm_true_rew, episode_num, preference_buffer_capacity, sampling_strategy, rm_init_from_rl, rm_own_memories, rm_transition, rm_retrain, pair_num,
+    reward_learning_decay, init_pair_num, init_reward_epochs,
     max_feedback, query_candidates, kcenter_features, teacher_episode_length, teacher_segment_length, teacher_tie,
     teacher_beta, teacher_gamma, teacher_eps_mistake, teacher_eps_skip, teacher_eps_equal,
     teacher_thres_equal, curr_iter, train_for,

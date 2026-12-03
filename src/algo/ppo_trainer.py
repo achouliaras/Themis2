@@ -5,7 +5,7 @@ from gymnasium import spaces
 from torch import Tensor
 
 from src.utils.loggers import StatisticsLogger, LocalLogger
-from src.algo.kl_reference import KLReferenceMixin
+from src.algo.kl_reference import KLReferenceMixin, kl_to_reference
 from src.algo.ppo_rollout import PPORollout, RM_DISTURBANCES
 from src.algo.reward_models.mlp_ensemble import MLPEnsemble
 from src.utils.enum_types import ModelType
@@ -305,12 +305,13 @@ class PPOTrainer(KLReferenceMixin, PPORollout):
                 self.ent_coef * entropy_loss + \
                 self.vf_coef * value_loss
 
-        # KL penalty to the reference policy: KL(policy || reference) over all actions
+        # KL penalty to the reference policy: KL(policy || reference), over all actions (discrete) or between the two
+        # Gaussians (continuous)
         kl_ref = None
         if self.kl_coef > 0 and self._kl_ref_policy is not None and rollout_data.ref_log_probs is not None:
             latent_pi, _, _ = self.policy.extract_features(rollout_data.observations, rollout_data.last_policy_mems)
-            log_probs_all = self.policy._get_action_dist_from_latent(latent_pi).distribution.logits
-            kl_ref = (log_probs_all.exp() * (log_probs_all - rollout_data.ref_log_probs)).sum(dim=-1).mean()
+            kl_ref = kl_to_reference(self.policy.action_dist_params(latent_pi), rollout_data.ref_log_probs,
+                                     self.action_space).mean()
             loss = loss + self._kl_coef_value * kl_ref
 
         with th.no_grad():

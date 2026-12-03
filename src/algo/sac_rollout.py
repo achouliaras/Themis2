@@ -9,7 +9,8 @@ from src.algo.buffers.sac_buffer import SACReplayBuffer
 from src.algo.ppo_rollout import PPORollout
 from src.algo.reward_models.mlp_ensemble import MLPEnsemble
 from src.utils.loggers import StatisticsLogger, LocalLogger, episode_mean, progress_line
-from src.utils.common_func import set_random_seed
+from src.algo.kl_reference import kl_reference_size
+from src.utils.common_func import env_actions, set_random_seed
 from src.utils.enum_types import ModelType, EnvSrc
 
 from stable_baselines3.common.callbacks import BaseCallback
@@ -275,10 +276,10 @@ class SACRollout(PPORollout):
 
 
     def _ref_log_probs_of(self, obs_tensor: th.Tensor, mems: th.Tensor):
-        # Log-probabilities of every action under the KL reference policy, and its memories after the step
+        # The KL reference policy's action distribution (the log-probabilities of every action, or the mean and log-std
+        # of continuous ones: `kl_reference_size`), and its memories after the step
         features, ref_mems = self._kl_ref_policy.extract_features(obs_tensor, mems)
-        _, ref_log_probs = self._kl_ref_policy.action_probs(features)
-        return ref_log_probs, ref_mems
+        return self._kl_ref_policy.action_dist_params(features), ref_mems
 
     def _kl_reference_step(self, obs_tensor: th.Tensor):
         # As `PPORollout._kl_reference_step`: the reference runs along its own memories over the episode
@@ -291,18 +292,16 @@ class SACRollout(PPORollout):
 
     def _enable_kl_reference_in_buffer(self) -> None:
         """
-        With a KL reference policy, the replay buffer stores its log-probabilities with each transition, as the PPO
+        With a KL reference policy, the replay buffer stores its action distribution with each transition, as the PPO
         rollout buffer does. The transitions already stored (pretraining's, loaded with the checkpoint) get the
-        reference's log-probabilities with the agent's memories stored with them, which are the memories the actor
+        reference's distribution with the agent's memories stored with them, which are the memories the actor
         loss reads; when the reference is created they are the pretrained policy's own.
         """
         # (as PPO's rollout buffer, only with a KL penalty: a reference loaded with a checkpoint is unused otherwise)
         if getattr(self, '_kl_ref_policy', None) is None or getattr(self, 'kl_coef', 0.0) <= 0:
             return
-        if not isinstance(self.action_space, gym.spaces.Discrete):
-            raise NotImplementedError("The KL penalty of SAC is only implemented for discrete actions")
         self.replay_buffer.enable_ref_log_probs(
-            int(self.action_space.n), lambda obs, mems: self._ref_log_probs_of(obs, mems)[0],
+            kl_reference_size(self.action_space), lambda obs, mems: self._ref_log_probs_of(obs, mems)[0],
             batch_size=max(self.batch_size, 1024))
 
     def collect_rollouts(
@@ -339,11 +338,8 @@ class SACRollout(PPORollout):
             if self.num_timesteps < self.learning_starts:
                 actions = self.sample_random_actions()
 
-            # Rescale and perform action
-            clipped_actions = actions
-            if isinstance(self.action_space, gym.spaces.Box):
-                # Policy actions lie in [-1, 1]
-                clipped_actions = np.clip(self.policy.unscale_action(actions), self.action_space.low, self.action_space.high)
+            # The actions as the env takes them: the policy's continuous actions lie in [-1, 1]
+            clipped_actions = env_actions(self.policy, self.action_space, actions)
 
             # Log before a transition
             self.log_before_transition(values)
@@ -360,8 +356,8 @@ class SACRollout(PPORollout):
             rm_rewards = np.zeros_like(extrinsic_rewards, dtype=np.float32)
             if reward_model is not None:
                 with th.no_grad():
-                    act_dtype = th.int64 if isinstance(self.action_space, gym.spaces.Discrete) else th.float32
-                    actions_tensor = th.as_tensor(actions, dtype=act_dtype, device=self.device)
+                    # (the reward model reads the actions that the env took)
+                    actions_tensor = self._actions_tensor(clipped_actions)
                     rm_next = {}
                     if getattr(reward_model.policy, 'transition', False):
                         # As in `PPORollout.collect_rollouts` (and `SACReplayBuffer.relabel_rm_rewards`): no next
@@ -582,7 +578,8 @@ class SACRollout(PPORollout):
             int_rew_mean = episode_mean(self.rollout_sum_intrinsic_rewards, self.rollout_done_episodes)
             true_rew_mean = episode_mean(self.rollout_sum_true_rewards, self.rollout_done_episodes)
             print(progress_line(self.run_id if self.run_id is not None else 0, self.iteration, self.num_timesteps,
-                                rew_mean, int_rew_mean, true_rew_mean, rollout_time, train_time))
+                                rew_mean, int_rew_mean, true_rew_mean, rollout_time, train_time,
+                                score=self._game_score()))
         callback.on_training_end()
         return self
 

@@ -1,6 +1,6 @@
 import os
 import numpy as np
-from typing import Any
+from typing import Any, Optional
 from torch import Tensor
 
 
@@ -10,11 +10,27 @@ def episode_mean(total, episodes):
     return total / episodes if episodes else float('nan')
 
 
-def progress_line(run_id, iteration, frames, rew, int_rew, true_rew, rollout_time, train_time) -> str:
-    """The `--RL--` console line: fixed-width fields with a reserved sign position, so that negative values do not
-    shift the rest of the line."""
+def _fixed_width(value: float, width: int, decimals: Optional[int] = None) -> str:
+    # Six decimals below 10 (rewards of MiniGrid's size), two below 1000 and one above, unless `decimals` is given:
+    # larger values keep the field's width instead of pushing the rest of the line
+    if decimals is None:
+        decimals = 6 if abs(value) < 10 else 2 if abs(value) < 1000 else 1
+    return f'{value: {width}.{decimals}f}'
+
+
+def progress_line(run_id, iteration, frames, rew, int_rew, true_rew, rollout_time, train_time, score=None) -> str:
+    """The `--RL--` console line: fixed-width fields with a reserved sign position, so that neither negative nor
+    large values shift the rest of the line. With a `score` (Atari: the game score of the last whole games, where
+    `rew` and `true_rew` count clipped rewards per life), it comes first and every value gets two decimals, in
+    fields only as wide as those need."""
+    if score is not None:
+        return (f'--RL-- run: {run_id:2d}, iters: {iteration:4d}, frames: {frames:8d}, '
+                f'score: {_fixed_width(score, 8, 2)}, rew: {_fixed_width(rew, 7, 2)}, '
+                f'int_rew: {_fixed_width(int_rew, 7, 2)}, true_rew: {_fixed_width(true_rew, 7, 2)}, '
+                f'rollout: {rollout_time:6.2f} sec, train: {train_time:6.2f} sec')
     return (f'--RL-- run: {run_id:2d}, iters: {iteration:4d}, frames: {frames:8d}, '
-            f'rew: {rew: 11.6f}, int_rew: {int_rew: 10.6f}, true_rew: {true_rew: 9.6f}, '
+            f'rew: {_fixed_width(rew, 11)}, int_rew: {_fixed_width(int_rew, 10)}, '
+            f'true_rew: {_fixed_width(true_rew, 9)}, '
             f'rollout: {rollout_time:7.3f} sec, train: {train_time:7.3f} sec')
 
 

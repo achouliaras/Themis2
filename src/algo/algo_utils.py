@@ -6,14 +6,16 @@ the supported RL algorithms (PPO and SAC).
 import os
 import click
 import warnings
+from gymnasium import spaces
 
 
 from src.algo.ppo_model import PPOModel
 from src.algo.ppo_trainer import PPOTrainer
-from src.algo.reward_models.mlp_ensemble import RM_ENCODERS, RM_LOSSES, RM_MEMBER_DATA, RM_UPDATES
+from src.algo.reward_models.mlp_ensemble import RM_ENCODERS, RM_LOSSES, RM_MEMBER_DATA, RM_UPDATES, check_regularisation
 from src.algo.reward_models.rm_trainer import check_rm_design
 from src.algo.sac_model import SACModel
 from src.algo.sac_trainer import SACTrainer, SAC_TRAINER_DEFAULTS
+from src.env.atari_envs import score_rows
 from src.utils.enum_types import EnvSrc, ModelType, NormType
 
 ALGOS = {
@@ -78,6 +80,8 @@ def ppo_options(func):
                      help='[PPO] Normalized advantages by: [0] No normalization [1] Standardization per mini-batch [2] Standardization per rollout buffer [3] Standardization w.o. subtracting the mean per rollout buffer'),
         click.option('--adv_eps', default=1e-5, type=float, help='[PPO] Epsilon for advantage normalization'),
         click.option('--adv_momentum', default=0.9, type=float, help='[PPO] EMA smoothing factor for advantage normalization'),
+        click.option('--policy_init', default='default', type=click.Choice(['default', 'orthogonal']),
+                     help='[PPO] How the policy\'s weights start: default (PyTorch\'s layers, zero policy and value heads: every run so far) or orthogonal (the usual start of PPO on Atari: orthogonal weights of gain sqrt(2), 0.01 for the policy head and 1 for the value head, zero biases). Saved with the checkpoints: pass it again at every step of a run. An error with SAC'),
         click.option('--kl_coef', default=0.0, type=float,
                      help='[PPO, SAC] Coefficient of a KL penalty to the policy at the start of the training phase (the pretrained policy), as in RLHF (0: disabled); the initial coefficient of a --kl_schedule'),
         click.option('--kl_schedule', default='exponential', type=click.Choice(['none', 'linear', 'exponential', 'adaptive']),
@@ -140,6 +144,14 @@ def rm_design_options(func):
                      help=f'The reward model\'s loss: one BCE on the members\' mean return (mean_return, every reward model so far), the mean of the members\' BCEs (member_mean, which --rm_member_loss=1 also sets) or their sum (member_sum, as B-Pref; train/loss and val/loss are sums then). Under Adam, member_sum differs from member_mean only through --max_grad_norm and Adam\'s eps ({repeat})'),
         click.option('--rm_update', default=RM_UPDATES[0], type=click.Choice(RM_UPDATES),
                      help=f'The RM optimizer steps: one per batch on all the members\' losses (joint), or one per member and batch, each after its own forward pass and with its gradients clipped alone by --max_grad_norm, so that with a shared encoder the next member reads the weights this step moved: in the order 0..K-1 (sequential) or in a new random order at every batch (sequential_random). Not with --rm_loss=mean_return ({repeat})'),
+        click.option('--rm_dropout', default=0.0, type=float,
+                     help=f'Dropout rate on the features that each reward model member reads, in training only, against a reward model that learns its labelled pairs by heart (Christiano et al., 2017, use dropout in some domains; 0: none) ({repeat})'),
+        click.option('--rm_l2', default=0.0, type=float,
+                     help=f'L2 coefficient of the reward model: l2 * ||w||^2 over its weights (not biases nor normalisation parameters) added to its loss, against learning the labelled pairs by heart (0: none); with --rm_l2_adapt=1, the starting value ({repeat})'),
+        click.option('--rm_l2_adapt', default=0, type=int,
+                     help=f'Whether the L2 coefficient adapts after every epoch of the reward model, as Christiano et al. (2017): times 1.5 when the validation loss is above 1.5 times the training loss, divided by 1.5 below 1.1 times; it starts from --rm_l2 (above 0) whenever the model is built or loaded, and train/l2_coef logs it ({repeat})'),
+        click.option('--rm_blank_score', default=0, type=int,
+                     help=f'[Atari] Whether the reward model does not see the score: the rows of the frame that show it (and the lives, SCORE_ROWS in src/env/atari_envs.py) are set to zero in its input, as Christiano et al. (2017) blank the score area; the agent\'s observations stay whole ({repeat})'),
     ])
 
 
@@ -176,6 +188,18 @@ def rm_design_of(config) -> dict:
         design['member_data'] = config.rm_member_data
     if config.rm_update != 'joint':
         design['member_update'] = config.rm_update
+    check_regularisation(getattr(config, 'rm_dropout', 0.0), getattr(config, 'rm_l2', 0.0),
+                         bool(getattr(config, 'rm_l2_adapt', 0)))
+    if getattr(config, 'rm_dropout', 0.0):
+        design['dropout'] = float(config.rm_dropout)
+    if getattr(config, 'rm_l2', 0.0):
+        design['l2'] = float(config.rm_l2)
+    if getattr(config, 'rm_l2_adapt', 0):
+        design['l2_adapt'] = True
+    if getattr(config, 'rm_blank_score', 0):
+        if config.env_source != EnvSrc.Atari:
+            raise ValueError("--rm_blank_score=1 is for Atari games (--env_source=atari)")
+        design['blank_rows'] = score_rows(config.game_name)
     return design
 
 
@@ -218,9 +242,9 @@ def check_rm_build(config, observation_space, action_space) -> None:
     built, since none of this matters in a run without one (a pretraining of the human pipeline ends before it).
     It refuses only certain crashes.
     """
-    if not hasattr(action_space, 'n'):
-        raise ValueError(f"The reward model takes discrete actions, and this env's are {action_space}: use another env, "
-                         f"or --reward_learning_frequency=0")
+    if not isinstance(action_space, (spaces.Discrete, spaces.Box)):
+        raise ValueError(f"The reward model takes discrete or continuous (Box) actions, and this env's are "
+                         f"{action_space}: use another env, or --reward_learning_frequency=0")
     if config.rm_own_memories and get_algo_name(config) == 'sac':
         # Before training a reward model that the SAC agent could not use (see `SACRollout._check_rm_memories`)
         raise NotImplementedError("Reward models with their own memories are only supported with PPO: drop "
@@ -312,6 +336,11 @@ def get_policy_kwargs(
     if not getattr(config, 'use_policy_rnn', 1):
         # Only set when used (as above)
         policy_kwargs['use_policy_rnn'] = 0
+    if getattr(config, 'policy_init', 'default') != 'default':
+        if get_algo_name(config) != 'ppo':
+            raise ValueError(f"--policy_init={config.policy_init} is PPO's: SAC keeps its own initialisation")
+        # Only set when used (as above)
+        policy_kwargs['policy_init'] = config.policy_init
     return policy_kwargs
 
 

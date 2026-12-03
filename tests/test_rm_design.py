@@ -270,7 +270,7 @@ def test_the_member_loss_alias_goes_through(script, options, tmp_path, monkeypat
 IMAGES = spaces.Box(0, 255, (3, 7, 7), dtype=np.uint8)
 VECTORS = spaces.Box(-1.0, 1.0, (4,), dtype=np.float32)
 DISCRETE = spaces.Discrete(7)
-CONTINUOUS = spaces.Box(-1.0, 1.0, (1,), dtype=np.float32)
+OTHER_ACTIONS = spaces.MultiDiscrete([3, 3])  # neither discrete nor continuous (Box): no agent or reward model takes them
 
 
 def build_config(**options):
@@ -285,8 +285,9 @@ def build_config(**options):
 
 
 REFUSED_BUILDS = [
-    pytest.param(dict(rm_encoder='none'), VECTORS, CONTINUOUS, ValueError, "discrete actions", id="none-box-actions"),
-    pytest.param(dict(), IMAGES, CONTINUOUS, ValueError, "discrete actions", id="shared-box-actions"),
+    pytest.param(dict(rm_encoder='none'), VECTORS, OTHER_ACTIONS, ValueError, "discrete or continuous",
+                 id="none-other-actions"),
+    pytest.param(dict(), IMAGES, OTHER_ACTIONS, ValueError, "discrete or continuous", id="shared-other-actions"),
     pytest.param(dict(algo='sac', rm_own_memories=1), IMAGES, DISCRETE, NotImplementedError,
                  "drop --rm_own_memories=1", id="sac-own-memories"),
     pytest.param(dict(algo='sac', rm_own_memories=1, rm_encoder='separate'), IMAGES, DISCRETE, NotImplementedError,
@@ -378,8 +379,9 @@ def run_on_vectors(module, tmp_path, monkeypatch, agent, *options, action_space=
 
 def test_the_synthetic_loop_stops_a_build_before_the_pretraining(tmp_path, monkeypatch):
     result = run_on_vectors(__import__("src.train", fromlist=["main"]), tmp_path, monkeypatch, NoAgent,
-                            "--reward_learning_frequency=16", "--episode_num=8", action_space=CONTINUOUS)
-    assert isinstance(result.exception, ValueError) and "discrete actions" in str(result.exception), result.exception
+                            "--reward_learning_frequency=16", "--episode_num=8", action_space=OTHER_ACTIONS)
+    assert isinstance(result.exception, ValueError) and "discrete or continuous" in str(result.exception), \
+        result.exception
 
 
 def test_train_rm_stops_a_build_after_loading_the_agent(tmp_path, monkeypatch):
@@ -394,8 +396,9 @@ def test_train_rm_stops_a_build_after_loading_the_agent(tmp_path, monkeypatch):
     run_dir.mkdir(parents=True)
     (run_dir / "pretrain_model_64").touch()
     result = run_on_vectors(__import__("src.train_rm", fromlist=["main"]), tmp_path, monkeypatch, Agent,
-                            "--reward_learning_frequency=-1", "--curr_iter=0", action_space=CONTINUOUS)
-    assert isinstance(result.exception, ValueError) and "discrete actions" in str(result.exception), result.exception
+                            "--reward_learning_frequency=-1", "--curr_iter=0", action_space=OTHER_ACTIONS)
+    assert isinstance(result.exception, ValueError) and "discrete or continuous" in str(result.exception), \
+        result.exception
 
 
 def test_the_pretraining_of_the_human_pipeline_ends_before_the_reward_model(tmp_path, monkeypatch):

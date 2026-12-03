@@ -4,6 +4,7 @@ import os
 import time
 import torch as th
 import wandb
+from typing import Optional
 from torch import nn
 import gymnasium as gym
 from gymnasium import spaces
@@ -17,7 +18,8 @@ from datetime import datetime
 
 from src.algo.common_models.cnns import BatchNormCnnFeaturesExtractor, LayerNormCnnFeaturesExtractor, \
     CnnFeaturesExtractor
-from src.env.atari_envs import ATARI_FRAME_SKIP, ATARI_FRAME_STACK, make_ale_env, wrap_atari_env
+from src.env.atari_envs import ATARI_FRAME_SKIP, ATARI_FRAME_STACK, make_ale_env, wrap_atari_env, \
+    wrap_atari_teacher_env
 from src.env.box2d_envs import make_box2d_env
 from src.env.procgen_envs import PROCGEN_GAMES, make_procgen_env, procgen_env_id
 from src.env.subproc_vec_env import CustomSubprocVecEnv
@@ -48,6 +50,19 @@ def check_observation_space(observation_space, env_name: str) -> None:
 # Defaults of the options that point at this lab's setup: change them with --wandb_entity and --preference_dir
 WANDB_ENTITY = 'dais-lab-university-college-dublin'
 LABEL_STUDIO_DATA_DIR = '/home/achouliaras/crowdsourcing-platform/label-studio/data'
+
+
+class WatchOnceWandbCallback(WandbCallback):
+    """
+    wandb's callback, logging a policy's gradients once. `_init_callback` runs at every `learn` call, and each time
+    `wandb.watch` adds another set of gradient hooks to the policy: one per iteration in the synthetic teacher's loop,
+    which slowed every update further and logged every histogram once per set.
+    """
+    def _init_callback(self) -> None:
+        if getattr(self, '_watched_policy', None) is self.model.policy:
+            return
+        super()._init_callback()
+        self._watched_policy = self.model.policy
 
 
 class TrainingConfig():
@@ -142,7 +157,9 @@ class TrainingConfig():
         if self.wandb_run is not None:
             self.wandb_run.finish()
 
-    def get_wrapper_class(self):
+    def get_wrapper_class(self, teacher: bool = False):
+        # `teacher`: for the envs whose episodes a teacher compares (the reward model's own envs and those of the
+        # clips), which differ on Atari only
         if self.env_source == EnvSrc.MiniGrid:
             if self.fully_obs:
                 wrapper_class = lambda x: ImgObsWrapper(FullyObsWrapper(x))
@@ -155,14 +172,21 @@ class TrainingConfig():
                 wrapper_class = lambda x: ImgObsWrapper(ReseedWrapper(x, seeds=_seeds))
             return wrapper_class
         if self.env_source == EnvSrc.Atari:
-            return wrap_atari_env
+            return wrap_atari_teacher_env if teacher else wrap_atari_env
         return None
 
-    def get_time_limit_kwargs(self):
+    def get_time_limit_kwargs(self, max_episode_steps: Optional[int] = None):
         # --max_episode_steps goes through gym.make, so that its TimeLimit sits inside Monitor (and AtariWrapper), which
-        # then sees the truncation; a wrapper_class would sit outside Monitor, which would never close those episodes
-        max_episode_steps = getattr(self, 'max_episode_steps', 0)
+        # then sees the truncation; a wrapper_class would sit outside Monitor, which would never close those episodes.
+        # `max_episode_steps`: another cap than the option's (the reward model's envs, `get_rm_max_episode_steps`)
+        if max_episode_steps is None:
+            max_episode_steps = getattr(self, 'max_episode_steps', 0)
         return dict(max_episode_steps=max_episode_steps) if max_episode_steps > 0 else {}
+
+    def get_rm_max_episode_steps(self):
+        # The cap on the episodes of the reward model's own envs: --rm_max_episode_steps, or the agent's cap without it
+        # (through getattr, as not every script has the option)
+        return getattr(self, 'rm_max_episode_steps', 0) or getattr(self, 'max_episode_steps', 0)
 
     def get_procgen_kwargs(self):
         # Through getattr, as not every script has the Procgen options
@@ -171,11 +195,12 @@ class TrainingConfig():
         return dict(distribution_mode=getattr(self, 'procgen_mode', 'hard'))
 
     def get_max_agent_steps(self):
-        # --max_episode_steps in agent steps, in which the reward model counts: Atari's time limit counts ALE frames
-        # (a last, partial skip still makes a step)
+        # The cap on the reward model's episodes in agent steps, in which the reward model counts: Atari's time limit
+        # counts ALE frames (a last, partial skip still makes a step)
+        max_episode_steps = self.get_rm_max_episode_steps()
         if self.env_source == EnvSrc.Atari:
-            return math.ceil(self.max_episode_steps / ATARI_FRAME_SKIP)
-        return self.max_episode_steps
+            return math.ceil(max_episode_steps / ATARI_FRAME_SKIP)
+        return max_episode_steps
 
     def get_env(self, wrapper_class=None, num_processes=1, seed=None, chunk=None, lock_runs=False, lock_tries=False):
         if chunk is not None:
@@ -235,11 +260,12 @@ class TrainingConfig():
             raise
         return env
 
-    def get_venv(self, wrapper_class=None, seed=None, monitor_subdir=None, record_video=True):
-        # Defaults: seeded with the run id, monitor files in the log dir (or one of its subdirs), video if enabled
+    def get_venv(self, wrapper_class=None, seed=None, monitor_subdir=None, record_video=True, max_episode_steps=None):
+        # Defaults: seeded with the run id, monitor files in the log dir (or one of its subdirs), video if enabled,
+        # episodes capped by --max_episode_steps
         seed = self.run_id if seed is None else seed
         monitor_dir = self.log_dir if monitor_subdir is None else os.path.join(self.log_dir, monitor_subdir)
-        time_limit_kwargs = self.get_time_limit_kwargs()
+        time_limit_kwargs = self.get_time_limit_kwargs(max_episode_steps)
         if self.env_source == EnvSrc.MiniGrid:
             venv = make_vec_env(
                 self.env_name,
@@ -314,7 +340,7 @@ class TrainingConfig():
     def get_callbacks(self):
         if self.group_name is not None:
             callbacks = CallbackList([
-                WandbCallback(
+                WatchOnceWandbCallback(
                     gradient_save_freq=50,
                     verbose=1,
                 )])

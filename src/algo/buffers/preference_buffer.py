@@ -21,18 +21,27 @@ def preference_buffer_bytes(buffer_size: int, observation_space: spaces.Space, a
     """The memory of the arrays of `PreferenceBuffer.reset`, computed without allocating them."""
     if isinstance(observation_space, Dict):
         observation_space = list(observation_space.values())[0]
-    float_values = 2 * int(np.prod(get_obs_shape(observation_space)))  # observations, new observations
-    float_values += gru_layers * dim_policy_traj + get_action_dim(action_space)
+    # observations, new observations: one byte per value for images (uint8), four otherwise (`PreferenceBuffer.reset`)
+    obs_bytes = 2 * int(np.prod(get_obs_shape(observation_space))) * np.dtype(stored_obs_dtype(observation_space)).itemsize
+    float_values = gru_layers * dim_policy_traj + get_action_dim(action_space)
     float_values += 4  # rewards, intrinsic rewards, episode starts, episode dones
     if use_status_predictor:
         float_values += 2 + 3  # key and door status (int32, 4 bytes as well), target distances
-    return buffer_size * n_envs * (4 * float_values + 1)  # + next_valid (bool)
+    return buffer_size * n_envs * (obs_bytes + 4 * float_values + 1)  # + next_valid (bool)
 
-def pad_to_max_length(arr_list, pad_value=0.0):
+
+def stored_obs_dtype(observation_space: spaces.Space):
+    """
+    The type the preference buffer keeps observations in: uint8 for image spaces (MiniGrid, Atari, Procgen), whose
+    values it holds exactly in a quarter of float32's memory, and float32 for the others.
+    """
+    return np.uint8 if observation_space.dtype == np.uint8 else np.float32
+
+def pad_to_max_length(arr_list, pad_value=0.0, dtype=np.float32):
     max_len = max(a.shape[0] for a in arr_list)
     # Determine full shape for padding
     sample_shape = arr_list[0].shape[1:]  # all dims except time
-    padded = np.full((len(arr_list), max_len, *sample_shape), pad_value, dtype=np.float32)
+    padded = np.full((len(arr_list), max_len, *sample_shape), pad_value, dtype=dtype)
     mask = np.zeros((len(arr_list), max_len), dtype=bool)
     for i, a in enumerate(arr_list):
         l = a.shape[0]
@@ -116,11 +125,88 @@ def teacher_labels(returns1, returns2, myopic1, myopic2, teacher: dict, rng=None
 
 def mean_observation(obs: np.ndarray) -> np.ndarray:
     # The mean of a slice's observations (steps, ...), flattened: its KCenter 'mean' features (`slice_features`)
-    return obs.reshape(len(obs), -1).mean(axis=0)
+    # (in float32 also for observations stored as uint8, whose mean numpy would take in float64)
+    return obs.reshape(len(obs), -1).mean(axis=0, dtype=np.float32)
+
+
+class CompactFrameStacks:
+    """
+    The observations of clips from a frame-stacked env (Atari's stacks of 4 frames), kept without the frames that
+    each step repeats from the step before: for each clip the frames of its first stack and then the newest frame of
+    every later step, a quarter of the stacks' memory for long clips. It stands for the zero-padded array
+    (clips, steps, frames, height, width) of `PreferenceBuffer._episode_arrays`, has its shape and dtype, and rebuilds
+    exactly that array's rows when indexed.
+    """
+    def __init__(self, frames: np.ndarray, lengths: np.ndarray, stack: int):
+        self.frames = frames  # (clips, stack + steps - 1, height, width), zeros after each clip's last frame
+        self.lengths = np.asarray(lengths, dtype=np.int64)  # each clip's steps (the rest is padding)
+        self.stack = stack
+
+    @classmethod
+    def from_padded(cls, obs: np.ndarray, lengths: np.ndarray) -> Optional["CompactFrameStacks"]:
+        """
+        The clips of a padded array (clips, steps, frames, height, width), or None when they cannot be kept so:
+        other observations than uint8 images, or a step whose stack is not the previous one moved by one frame.
+        """
+        if not isinstance(obs, np.ndarray) or obs.ndim != 5 or obs.dtype != np.uint8 or obs.shape[2] < 2:
+            return None
+        lengths = np.asarray(lengths, dtype=np.int64)
+        if len(lengths) != len(obs) or (lengths < 1).any():
+            return None
+        if not all(np.array_equal(clip[1:length, :-1], clip[:length - 1, 1:]) for clip, length in zip(obs, lengths)):
+            return None
+        clips, steps, stack = obs.shape[:3]
+        frames = np.zeros((clips, stack + steps - 1) + obs.shape[3:], dtype=obs.dtype)
+        frames[:, :stack] = obs[:, 0]
+        for clip, length in enumerate(lengths):
+            frames[clip, stack:stack + length - 1] = obs[clip, 1:length, -1]
+        return cls(frames, lengths, stack)
+
+    @property
+    def shape(self) -> tuple:
+        return (self.frames.shape[0], self.frames.shape[1] - self.stack + 1, self.stack) + self.frames.shape[2:]
+
+    @property
+    def dtype(self):
+        return self.frames.dtype
+
+    @property
+    def nbytes(self) -> int:
+        return self.frames.nbytes + self.lengths.nbytes
+
+    def __len__(self) -> int:
+        return len(self.frames)
+
+    def __getitem__(self, index) -> np.ndarray:
+        """The rows of the padded array at `index` (an int, a slice or an array of positions), as numpy gives them."""
+        rows = np.arange(len(self))[index]
+        frames, lengths = self.frames[np.atleast_1d(rows)], self.lengths[np.atleast_1d(rows)]
+        # Each step's stack is a window of its clip's frames
+        stacks = np.lib.stride_tricks.sliding_window_view(frames, self.stack, axis=1)
+        out = np.array(np.moveaxis(stacks, -1, 2))  # (a copy, in the array's own layout)
+        out[np.arange(out.shape[1]) >= lengths[:, None]] = 0  # (the padding after each clip)
+        return out[0] if np.ndim(rows) == 0 else out
+
+    def full(self) -> np.ndarray:
+        return self[:]
+
+    def joined(self, other: "CompactFrameStacks") -> "CompactFrameStacks":
+        """Its clips followed by another's, both padded to the longer steps (as `_concat_padded`)."""
+        width = max(self.frames.shape[1], other.frames.shape[1])
+        padded = [np.concatenate([x.frames, np.zeros((len(x), width - x.frames.shape[1]) + x.frames.shape[2:],
+                                                     dtype=x.dtype)], axis=1) for x in (self, other)]
+        return CompactFrameStacks(np.concatenate(padded, axis=0), np.concatenate([self.lengths, other.lengths]),
+                                  self.stack)
 
 
 def _concat_padded(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     # Pairs of two preparations, each padded to its own longest episode (axis 1): padded to the longer, then stacked
+    compact = [isinstance(x, CompactFrameStacks) for x in (a, b)]
+    if all(compact) and a.stack == b.stack and a.shape[3:] == b.shape[3:]:
+        return a.joined(b)
+    if any(compact):
+        # (clips that cannot be kept compact arrived: all are kept whole from here on)
+        a, b = (x.full() if isinstance(x, CompactFrameStacks) else x for x in (a, b))
     if a.ndim > 1 and a.shape[1] != b.shape[1]:
         length = max(a.shape[1], b.shape[1])
         a, b = (np.concatenate([x, np.zeros((x.shape[0], length - x.shape[1]) + x.shape[2:], dtype=x.dtype)], axis=1)
@@ -184,8 +270,8 @@ class PreferenceBuffer(BaseBuffer):
 
 
     def reset(self):
-        self.observations = np.zeros((self.buffer_size, self.n_envs) + self.obs_shape, dtype=np.float32)
-        self.new_observations = np.zeros((self.buffer_size, self.n_envs) + self.obs_shape, dtype=np.float32)
+        # Image observations are kept in uint8 while they arrive so (see `add`)
+        self._allocate_observations(stored_obs_dtype(self.observation_space))
         self.last_policy_mems = np.zeros((self.buffer_size, self.n_envs, self.gru_layers, self.dim_policy_traj), dtype=np.float32)
         # self.last_model_mems = np.zeros((self.buffer_size, self.n_envs, self.gru_layers, self.dim_model_traj), dtype=np.float32)
         self.actions = np.zeros((self.buffer_size, self.n_envs, self.action_dim), dtype=np.float32)
@@ -209,6 +295,23 @@ class PreferenceBuffer(BaseBuffer):
         self.episode_envs = np.array([], dtype=np.int32)
         super(PreferenceBuffer, self).reset()
     
+
+    def _allocate_observations(self, dtype) -> None:
+        self.observations = np.zeros((self.buffer_size, self.n_envs) + self.obs_shape, dtype=dtype)
+        self.new_observations = np.zeros((self.buffer_size, self.n_envs) + self.obs_shape, dtype=dtype)
+
+    def _keep_observations_exact(self, obs: np.ndarray, new_obs: np.ndarray) -> None:
+        """
+        The uint8 stores hold uint8 observations exactly. Any other observation in an image space (MiniGrid's noisy
+        images, the floats of a recorded clip) turns them to float32, in which every observation was kept before.
+        """
+        if self.observations.dtype != np.uint8 or (obs.dtype == np.uint8 and new_obs.dtype == np.uint8):
+            return
+        if self.pos == 0:
+            self._allocate_observations(np.float32)
+        else:
+            self.observations = self.observations.astype(np.float32)
+            self.new_observations = self.new_observations.astype(np.float32)
 
     def add(
         self,
@@ -236,8 +339,10 @@ class PreferenceBuffer(BaseBuffer):
         if isinstance(self.observation_space, spaces.Discrete):
             obs = obs.reshape((self.n_envs,) + self.obs_shape)
 
-        self.observations[self.pos] = np.array(obs).copy()
-        self.new_observations[self.pos] = np.array(new_obs).copy()
+        obs, new_obs = np.asarray(obs), np.asarray(new_obs)
+        self._keep_observations_exact(obs, new_obs)
+        self.observations[self.pos] = obs
+        self.new_observations[self.pos] = new_obs
         self.last_policy_mems[self.pos] = last_policy_mem.clone().cpu().numpy()
         # self.last_model_mems[self.pos] = last_model_mem.clone().cpu().numpy()
         self.actions[self.pos] = np.array(action).copy()
@@ -514,12 +619,14 @@ class PreferenceBuffer(BaseBuffer):
         observations and whether they are the steps' outcomes (False at the padding).
         """
         out = {}
-        out["obs"], _ = pad_to_max_length([self.observations[s:e, env] for s, e, env in episodes])
+        obs_dtype = self.observations.dtype
+        out["obs"], _ = pad_to_max_length([self.observations[s:e, env] for s, e, env in episodes], dtype=obs_dtype)
         out["acts"], _ = pad_to_max_length([self.actions[s:e, env] for s, e, env in episodes])
         out["mems"], _ = pad_to_max_length([self.last_policy_mems[s:e, env] for s, e, env in episodes])
         out["rewards"], out["mask"] = pad_to_max_length([self.rewards[s:e, env] for s, e, env in episodes])
         if self.with_next_obs:
-            out["next_obs"], _ = pad_to_max_length([self.new_observations[s:e, env] for s, e, env in episodes])
+            out["next_obs"], _ = pad_to_max_length([self.new_observations[s:e, env] for s, e, env in episodes],
+                                                   dtype=obs_dtype)
             out["next_valid"] = pad_to_max_length([self.next_valid[s:e, env] for s, e, env in episodes])[0].astype(bool)
         return out
 
@@ -546,23 +653,32 @@ class PreferenceBuffer(BaseBuffer):
         """
         if kind == "mean":
             return np.stack([mean_observation(self.observations[s:e, env]) for s, e, env in slices])
-        arrays = [self.observations[s:e, env].reshape(e - s, -1) for s, e, env in slices]
+        arrays = [self.observations[s:e, env].reshape(e - s, -1).astype(np.float32) for s, e, env in slices]
         return np.stack([np.pad(a, ((0, length - len(a)), (0, 0))).reshape(-1) for a in arrays])
 
     def pair_features(self, kind: str = "mean", length: int = 0) -> np.ndarray:
         """The prepared pairs' features (KCenter): those of their two sides (`slice_features`), joined."""
         def mean_obs(obs, mask):
             flat = obs.reshape(obs.shape[0], obs.shape[1], -1)
-            return (flat * mask[..., None]).sum(axis=1) / np.maximum(mask.sum(axis=1, keepdims=True), 1)
+            # (summed in float32, as when the observations were stored in it)
+            return ((flat * mask[..., None]).sum(axis=1, dtype=np.float32)
+                    / np.maximum(mask.sum(axis=1, keepdims=True), 1))
 
         def states(obs, mask):
             flat = (obs * mask.reshape(mask.shape + (1,) * (obs.ndim - 2))).reshape(obs.shape[0], obs.shape[1], -1)
+            flat = flat.astype(np.float32, copy=False)
             return np.pad(flat, ((0, 0), (0, length - flat.shape[1]), (0, 0))).reshape(obs.shape[0], -1)
         features = mean_obs if kind == "mean" else states
         if not self.num_pairs:
             return np.empty((0, 2 * int(np.prod(self.obs_shape)) * (1 if kind == "mean" else length)))
-        return np.concatenate([features(self.obs1_array, self.mask1_array),
-                               features(self.obs2_array, self.mask2_array)], axis=1)
+
+        def side_features(obs, mask):
+            if isinstance(obs, CompactFrameStacks):
+                # (rebuilt a few clips at a time: the features of a clip do not depend on the others)
+                return np.concatenate([features(obs[i:i + 64], mask[i:i + 64]) for i in range(0, len(obs), 64)])
+            return features(obs, mask)
+        return np.concatenate([side_features(self.obs1_array, self.mask1_array),
+                               side_features(self.obs2_array, self.mask2_array)], axis=1)
 
     @property
     def num_pairs(self) -> int:
@@ -648,6 +764,11 @@ class PreferenceBuffer(BaseBuffer):
         for name in PAIR_ARRAYS + (NEXT_PAIR_ARRAYS if self.with_next_obs else ()):
             # (padding steps are not valid next observations either, nor steps of the episodes: see the masks)
             new[f"{name}1_array"], new[f"{name}2_array"] = side1[name].copy(), side2[name].copy()
+        for side in ("1", "2"):
+            # Clips of a frame-stacked env are kept without their repeated frames (`CompactFrameStacks`)
+            compact = CompactFrameStacks.from_padded(new[f"obs{side}_array"], new[f"mask{side}_array"].sum(axis=1))
+            if compact is not None:
+                new[f"obs{side}_array"] = compact
         if accumulate and self.num_pairs:
             new = {key: _concat_padded(getattr(self, key), value) for key, value in new.items()}
         for key, value in new.items():
@@ -703,7 +824,7 @@ class PreferenceBuffer(BaseBuffer):
                 else:
                     ram_bytes += mem
                     
-            elif isinstance(item, np.ndarray):
+            elif isinstance(item, (np.ndarray, CompactFrameStacks)):
                 ram_bytes += item.nbytes
                 
         ram_mb = ram_bytes / (1024 ** 2)

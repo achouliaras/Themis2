@@ -16,6 +16,7 @@ from src.env.subproc_vec_env import obs_options_changed
 from src.algo.buffers.preference_buffer import rl_next_inputs
 from src.algo.algo_utils import algo_option, ppo_options, sac_options, set_config_options, check_policy_rnn, \
     get_algo_classes, get_algo_name, get_policy_kwargs, get_trainer_kwargs
+from src.utils.common_func import env_actions
 from src.utils.configs import TrainingConfig, WANDB_ENTITY
 from src.utils.run_config import write_run_config
 from src.utils.enum_types import EnvSrc, XplainMethod
@@ -134,7 +135,8 @@ def generate_trajectories(config, record_outcomes=False):
     chunks = [gen_video_ids[i:i + config.chunk_size] for i in range(0, len(gen_video_ids), config.chunk_size)]
     for chunk in chunks:
         current_batch_size = len(chunk)
-        wrapper_class = config.get_wrapper_class()
+        # (the clips keep the true game rewards on Atari, for the teachers that label them)
+        wrapper_class = config.get_wrapper_class(teacher=True)
         env = config.get_env(wrapper_class, 
                              seed=config.run_id*12345 if config.fixed_seed >= 0 else None, 
                              chunk=chunk, 
@@ -215,13 +217,9 @@ def generate_trajectories(config, record_outcomes=False):
                 action, value, log_prob, policy_mem = model.policy.forward(obs_tensor, last_policy_mems) 
                 action = action.cpu().numpy()
 
-            clipped_action = action
-            # Clip the action to avoid out of bound error
-            if isinstance(model.action_space, gym.spaces.Box):
-                if model.policy.squash_output:
-                    # Squashed policies (SAC) output actions in [-1, 1]
-                    clipped_action = model.policy.unscale_action(action)
-                clipped_action = np.clip(clipped_action, model.action_space.low, model.action_space.high)
+            # The action as the env takes it (continuous ones clipped to its bounds, SAC's unscaled first): the clips
+            # keep it, as it is what the reward model reads
+            clipped_action = env_actions(model.policy, model.action_space, action)
 
             frames = env.get_images()
 
@@ -269,7 +267,7 @@ def generate_trajectories(config, record_outcomes=False):
                 if record_outcomes:
                     next_valid_list[i].append(step_next_valid[i])
                 last_policy_mems_list[i].append(last_policy_mems[i].clone().cpu().numpy())
-                action_list[i].append(action[i])
+                action_list[i].append(clipped_action[i])
                 reward_list[i].append(rewards[i]) # Use the individual reward for each environment
                 episode_starts_list[i].append(step == 0)
                 done_list[i].append(dones[i])

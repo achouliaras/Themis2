@@ -13,7 +13,8 @@ from src.algo.buffers.preference_buffer import rl_next_inputs
 from src.algo.reward_models.mlp_ensemble import MLPEnsemble
 from src.env.subproc_vec_env import set_obs_options, obs_options_changed
 from src.utils.loggers import StatisticsLogger, LocalLogger, episode_mean, progress_line
-from src.utils.common_func import set_random_seed
+from src.algo.kl_reference import kl_reference_size
+from src.utils.common_func import env_actions, set_random_seed
 from src.utils.enum_types import ModelType, EnvSrc
 
 from stable_baselines3.common.base_class import BaseAlgorithm
@@ -219,7 +220,7 @@ class PPORollout(BaseAlgorithm):
             use_status_predictor=self.policy.use_status_predictor,
             curr_timesteps = self.num_timesteps,
             total_timesteps = self.total_timesteps,
-            n_ref_actions=int(self.action_space.n) if getattr(self, 'kl_coef', 0.0) > 0 else 0,
+            n_ref_actions=kl_reference_size(self.action_space) if getattr(self, 'kl_coef', 0.0) > 0 else 0,
         )
         if restored_buffer is not None:
             self._restore_rollout_buffer_state(restored_buffer)
@@ -461,15 +462,15 @@ class PPORollout(BaseAlgorithm):
 
 
     def _kl_reference_step(self, obs_tensor: th.Tensor):
-        # Log-probabilities of every action under the KL reference policy, and its memories after this step
+        # The KL reference policy's action distribution (the log-probabilities of every action, or the mean and log-std
+        # of continuous ones: `kl_reference_size`), and its memories after this step
         ref_policy = getattr(self, '_kl_ref_policy', None)
         if ref_policy is None or not self.ppo_rollout_buffer.n_ref_actions:
             return None, None
         if getattr(self, '_last_ref_mems', None) is None:
             self._last_ref_mems = th.zeros_like(self._last_policy_mems)
         latent_pi, _, ref_mems = ref_policy.extract_features(obs_tensor, self._last_ref_mems)
-        ref_log_probs = ref_policy._get_action_dist_from_latent(latent_pi).distribution.logits
-        return ref_log_probs, ref_mems
+        return ref_policy.action_dist_params(latent_pi), ref_mems
 
     def clear_on_episode_end(self, dones, policy_mems, model_mems):
         for env_id in range(self.n_envs):
@@ -634,6 +635,19 @@ class PPORollout(BaseAlgorithm):
                 self.global_value_map_nums = np.zeros([self.width, self.height], dtype=np.int32)
 
 
+    def _game_score(self) -> Optional[float]:
+        """Atari: the mean score of the last whole games (Monitor's, as rollout/ep_info_true_rew_mean; nan before the
+        first one ends), for the console line. None elsewhere, where the episode rewards are the scores."""
+        if self.env_source != EnvSrc.Atari:
+            return None
+        scores = [ep_info["r"] for ep_info in self.ep_info_buffer if "r" in ep_info]
+        return float(np.mean(scores)) if scores else float('nan')
+
+    def _actions_tensor(self, actions: np.ndarray) -> th.Tensor:
+        # Discrete actions as indices, continuous ones as vectors
+        dtype = th.int64 if isinstance(self.action_space, gym.spaces.Discrete) else th.float32
+        return th.as_tensor(actions, dtype=dtype, device=self.device)
+
     def create_intrinsic_rewards(self, new_obs, actions, dones):
         if self.int_rew_source == ModelType.NoModel:
             intrinsic_rewards = np.zeros([self.n_envs], dtype=float)
@@ -644,7 +658,7 @@ class PPORollout(BaseAlgorithm):
         with th.no_grad():
             curr_obs_tensor = obs_as_tensor(self._last_obs, self.device)
             next_obs_tensor = obs_as_tensor(new_obs, self.device)
-            curr_act_tensor = th.as_tensor(actions, dtype=th.int64, device=self.device)
+            curr_act_tensor = self._actions_tensor(actions)
             done_tensor = th.as_tensor(dones, dtype=th.int64, device=self.device)
 
             if self.policy.use_model_rnn:
@@ -832,11 +846,8 @@ class PPORollout(BaseAlgorithm):
                 # The KL reference policy's action distribution on the same observations, with its own memories
                 ref_log_probs, ref_mems = self._kl_reference_step(obs_tensor)
 
-            # Rescale and perform action
-            clipped_actions = actions
-            # Clip the actions to avoid out of bound error
-            if isinstance(self.action_space, gym.spaces.Box):
-                clipped_actions = np.clip(actions, self.action_space.low, self.action_space.high)
+            # The actions as the env takes them: continuous ones clipped to its bounds
+            clipped_actions = env_actions(self.policy, self.action_space, actions)
 
             # Log before a transition
             self.log_before_transition(values)
@@ -853,7 +864,8 @@ class PPORollout(BaseAlgorithm):
             if reward_model is not None:
                 with th.no_grad():
                     obs_tensor = obs_as_tensor(self._last_obs, self.device)
-                    clipped_actions_tensor = th.as_tensor(clipped_actions, dtype=th.int64, device=self.device)
+                    # (the reward model reads the actions that the env took)
+                    clipped_actions_tensor = self._actions_tensor(clipped_actions)
                     rm_next = {}
                     if getattr(reward_model.policy, 'transition', False):
                         # A transition-aware reward model also reads the step's next observation: none where the env
@@ -979,7 +991,11 @@ class PPORollout(BaseAlgorithm):
         """
         if drift is None:
             return rewards
-        right = np.asarray(actions).reshape(-1) == RIGHT_TURN
+        if isinstance(getattr(self, 'action_space', None), gym.spaces.Box):
+            # (right turns are MiniGrid's: continuous actions have none)
+            right = np.zeros(len(rewards), dtype=bool)
+        else:
+            right = np.asarray(actions).reshape(-1) == RIGHT_TURN
         self._spin_streak = np.where(right, self._spin_streak + 1, 0)
         holding = self._carrying_ball(obs)
         if holding is not None:
@@ -1196,7 +1212,8 @@ class PPORollout(BaseAlgorithm):
             true_rew_mean = episode_mean(self.rollout_sum_true_rewards, self.rollout_done_episodes)
             # int_rew_str = f"0.0 ({int_rew_mean:.3f})" if self.int_rew_decay else f"{int_rew_mean:.6f}"
             print(progress_line(self.run_id, self.iteration, self.num_timesteps, rew_mean, int_rew_mean, true_rew_mean,
-                                collect_end_time - collect_start_time, train_end_time - train_start_time))
+                                collect_end_time - collect_start_time, train_end_time - train_start_time,
+                                score=self._game_score()))
         callback.on_training_end()
         return self
 

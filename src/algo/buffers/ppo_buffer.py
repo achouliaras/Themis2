@@ -92,7 +92,8 @@ class PPORolloutBuffer(BaseBuffer):
         self.total_steps = total_timesteps
         self._pretrain = _pretrain
         self._merge_rm_true_rew = _merge_rm_true_rew
-        # With a KL penalty to a reference policy: the log-probabilities of its n_ref_actions actions at each step
+        # With a KL penalty to a reference policy: the n_ref_actions values of its action distribution at each step
+        # (the log-probabilities of every action, or the mean and log-std of continuous ones: `kl_reference_size`)
         self.n_ref_actions = n_ref_actions
         self.generator_ready = False
         self.first_update = True

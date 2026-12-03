@@ -17,7 +17,7 @@ from src.algo.common_models.mlp_extractors import MlpFeaturesExtractor, build_la
     get_features_extractor_for_obs
 from src.algo.common_models.gru_cell import CustomGRUCell
 from src.algo.common_models.mlps import *
-from src.algo.ppo_model import PPOModel, check_int_rew_model_sizes
+from src.algo.ppo_model import ACTION_FREE_INT_REW_MODELS, PPOModel, check_int_rew_model_sizes, int_rew_action_space
 from src.utils.common_func import init_module_with_name
 from src.utils.enum_types import ModelType, NormType
 
@@ -35,11 +35,6 @@ from typing import Dict, Any, List, Union
 # Bounds of the log standard deviation of the Gaussian policy (same as SB3's SAC)
 LOG_STD_MAX = 2
 LOG_STD_MIN = -20
-
-# Intrinsic reward models that do not condition on actions,
-# and hence also support continuous action spaces
-ACTION_FREE_INT_REW_MODELS = [ModelType.NoModel, ModelType.RND, ModelType.NovelD, ModelType.StateEntropy]
-
 
 class SACActorHead(nn.Module):
     """
@@ -334,21 +329,12 @@ class SACModel(BasePolicy):
 
     def _build_int_rew_model(self, aegis_knn_k: int, aegis_dst_momentum: float) -> None:
         # Build Intrinsic Reward Models (same as in `PPOModel`)
-        int_rew_action_space = self.action_space
-        if not self.is_discrete:
-            if self.int_rew_source not in ACTION_FREE_INT_REW_MODELS:
-                raise NotImplementedError(
-                    f"{self.int_rew_source} conditions on discrete actions. For continuous action spaces, "
-                    f"use one of {[m.name for m in ACTION_FREE_INT_REW_MODELS]}."
-                )
-            # Action-free models only read `action_space.n` when being constructed
-            int_rew_action_space = spaces.Discrete(1)
         check_int_rew_model_sizes(self.int_rew_source, self.rnd_use_policy_emb, self.ngu_use_rnd,
                                   self.dim_policy_features, self.dim_model_features)
 
         int_rew_model_kwargs = dict(
             observation_space=self.observation_space,
-            action_space=int_rew_action_space,
+            action_space=int_rew_action_space(self.int_rew_source, self.action_space),
             activation_fn=self.activation_fn,
             optimizer_class=self.optimizer_class,
             optimizer_kwargs=self.optimizer_kwargs,
@@ -482,6 +468,13 @@ class SACModel(BasePolicy):
         # Discrete action spaces: probabilities and log-probabilities of all actions
         log_probs = F.log_softmax(self.actor(features), dim=-1)
         return log_probs.exp(), log_probs
+
+    def action_dist_params(self, features: Tensor) -> Tensor:
+        # The values of the action distribution that the KL penalty compares (`kl_reference_size`): for continuous
+        # actions, the mean and log-std of the Gaussian before the tanh
+        if self.is_discrete:
+            return self.action_probs(features)[1]
+        return th.cat(self.actor(features), dim=-1)
 
     def action_log_prob(self, features: Tensor) -> Tuple[Tensor, Tensor]:
         # Continuous action spaces: reparameterized actions in [-1, 1] and their log-probabilities

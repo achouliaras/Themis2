@@ -86,7 +86,8 @@ def train(config):
         matching_files = glob.glob(search_pattern)
         if not matching_files:
             print('Model not found. Pretraining ...') 
-            config.local_logger.flush_all()
+            if config.local_logger is not None:  # (--write_local_logs=0)
+                config.local_logger.flush_all()
             model = trainer_class(
                 **trainer_kwargs
             )
@@ -126,7 +127,8 @@ def train(config):
                 else:
                     raise ValueError(f"Could not extract pretrain steps from filename: {latest_model_path}")
                 print(f'Pretrained model loaded from: {latest_model_path} with {num_timesteps_completed} pretrain steps completed.')
-            config.local_logger.truncate(target_value=num_timesteps_completed)
+            if config.local_logger is not None:  # (--write_local_logs=0)
+                config.local_logger.truncate(target_value=num_timesteps_completed)
             
     model.train_mode()
     if config.reward_learning_frequency != 0:
@@ -194,7 +196,8 @@ def train(config):
     if config.reward_learning_frequency >= config.total_steps or config.reward_learning_frequency == -1:
         # Trains reward model only once at the beginning (FOR HUMAN PARTICIPANTS)
         # The reward model is trained anew for this step: logs of an earlier training at this step are replaced
-        config.local_logger.truncate(target_value=num_timesteps_completed, prefix='rm', keep_target=False)
+        if config.local_logger is not None:  # (--write_local_logs=0)
+            config.local_logger.truncate(target_value=num_timesteps_completed, prefix='rm', keep_target=False)
         preference_path = os.path.join(config.preference_dir, config.exp_group_name)
         data_path = config.traj_data_dir or config.log_dir
         if not os.path.isdir(os.path.join(data_path, config.traj_data_subdir)):

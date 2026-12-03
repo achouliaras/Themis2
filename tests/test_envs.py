@@ -12,6 +12,7 @@ import torch as th
 from click.testing import CliRunner
 from stable_baselines3.common.vec_env import VecTransposeImage
 
+from src.algo.buffers.preference_buffer import CompactFrameStacks, PreferenceBuffer
 from src.algo.common_models.mlp_extractors import MlpFeaturesExtractor
 from src.algo.ppo_model import PPOModel
 from src.algo.ppo_trainer import PPOTrainer
@@ -461,6 +462,100 @@ def test_the_reward_model_counts_agent_steps():
 
 
 @requires_ale
+def test_the_teachers_atari_envs_keep_the_game_rewards():
+    """The envs whose episodes a teacher compares give the game's own rewards (a dot of MsPacman is 10 points), the
+    agent's envs their signs; the two play the same game otherwise."""
+    config = make_config('atari', 'MsPacman', num_processes=1)
+    envs = [config.get_env(config.get_wrapper_class(teacher=teacher), num_processes=1, seed=3)
+            for teacher in (False, True)]
+    try:
+        rng = np.random.default_rng(0)
+        observations = [env.reset() for env in envs]
+        np.testing.assert_array_equal(*observations)
+        clipped, true = [], []
+        for _ in range(300):
+            action = [rng.integers(envs[0].action_space.n)]
+            (obs_a, reward_a, done_a, _), (obs_b, reward_b, done_b, _) = [env.step(action) for env in envs]
+            np.testing.assert_array_equal(obs_a, obs_b)
+            assert done_a[0] == done_b[0]
+            clipped.append(reward_a[0])
+            true.append(reward_b[0])
+        assert set(np.unique(clipped)) <= {-1.0, 0.0, 1.0}
+        np.testing.assert_array_equal(np.sign(true), clipped)
+        assert max(true) >= 10
+    finally:
+        for env in envs:
+            env.close()
+
+
+@requires_ale
+def test_the_clips_of_atari_games_are_kept_without_their_repeated_frames():
+    """Atari's observations are stacks of 4 frames, each step's the previous one moved by a frame, also after a lost
+    life: the labelled clips are kept compact (`CompactFrameStacks`) and rebuilt as they were."""
+    config = make_config('atari', 'Breakout', num_processes=2)
+    env = config.get_env(config.get_wrapper_class(teacher=True), num_processes=2, seed=1)
+    steps = 400
+    try:
+        assert env.observation_space.shape == (4, 84, 84)
+        buffer = PreferenceBuffer(steps, env.observation_space, env.action_space, device='cpu', n_envs=2,
+                                  dim_policy_traj=2)
+        rng = np.random.default_rng(0)
+        obs, starts = env.reset(), np.ones(2, dtype=bool)
+        for _ in range(steps):
+            actions = rng.integers(env.action_space.n, size=2)
+            new_obs, rewards, dones, _ = env.step(actions)
+            buffer.add(obs, new_obs, th.zeros(2, 1, 2), None, actions.reshape(2, 1), rewards, np.zeros(2), starts,
+                       dones, None, None, None)
+            obs, starts = new_obs, dones
+    finally:
+        env.close()
+    buffer.separate_episodes()
+    assert len(buffer.episode_ids) >= 4  # (a lost life ends an episode)
+    queries = buffer.sample_queries(8, segment_length=20)
+    teacher = dict(beta=-1, gamma=1.0, eps_mistake=0.0, thres_skip=0.0, thres_equal=0.0, tie="equal")
+    assert buffer.prepare_pair_data(queries=queries, teacher=teacher, accumulate=True) == len(queries)
+    for side, stored in enumerate((buffer.obs1_array, buffer.obs2_array)):
+        whole = buffer._episode_arrays([tuple(query[side]) for query in queries])["obs"]
+        assert isinstance(stored, CompactFrameStacks) and stored.nbytes < whole.nbytes / 3
+        np.testing.assert_array_equal(stored.full(), whole)
+        assert whole.any()
+
+
+def test_only_atari_has_envs_of_its_own_for_the_teacher():
+    for source, game in [('minigrid', 'DoorKey-8x8'), ('classic_control', 'CartPole')]:
+        config = make_config(source, game)
+        wrappers = [config.get_wrapper_class(teacher=teacher) for teacher in (False, True)]
+        assert all(wrapper is None for wrapper in wrappers) or wrappers[0].__code__ is wrappers[1].__code__
+
+
+def test_the_reward_models_envs_can_have_a_cap_of_their_own():
+    # Without the option the reward model's envs follow the agent's cap, as before it
+    config = make_config('atari', 'Pong', max_episode_steps=800)
+    assert config.get_rm_max_episode_steps() == 800 and config.get_max_agent_steps() == 200
+    assert make_config('atari', 'Pong').get_rm_max_episode_steps() == 0
+    # With it the agent's envs keep theirs (none here: whole games) and the preference buffer is sized by the option
+    config = make_config('atari', 'Pong', max_episode_steps=0, rm_max_episode_steps=400)
+    assert config.get_rm_max_episode_steps() == 400 and config.get_max_agent_steps() == 100
+    assert config.get_time_limit_kwargs() == {}
+    assert config.get_time_limit_kwargs(config.get_rm_max_episode_steps()) == dict(max_episode_steps=400)
+    assert make_config('atari', 'Pong', max_episode_steps=800, rm_max_episode_steps=400).get_max_agent_steps() == 100
+
+
+@requires_ale
+def test_the_cap_of_the_reward_models_envs_leaves_the_agents_games_whole():
+    config = make_config('atari', 'Pong', max_episode_steps=0, rm_max_episode_steps=400)
+    agent_venv = config.get_venv(config.get_wrapper_class(), record_video=False)
+    rm_venv = config.get_venv(config.get_wrapper_class(teacher=True), record_video=False,
+                              max_episode_steps=config.get_rm_max_episode_steps())
+    try:
+        assert agent_venv.get_attr('spec')[0].max_episode_steps is None
+        assert rm_venv.get_attr('spec')[0].max_episode_steps == 400
+    finally:
+        agent_venv.close()
+        rm_venv.close()
+
+
+@requires_ale
 def test_the_agent_steps_of_an_atari_episode_stay_within_the_limit():
     config = make_config('atari', 'Pong', num_processes=1, max_episode_steps=402)
     venv = config.get_venv(config.get_wrapper_class(), record_video=False)
@@ -492,6 +587,7 @@ def test_scripts_expose_max_episode_steps_off_by_default():
     for script in ["train", "train_rm", "generate_trajectories"]:
         module = __import__(f"src.{script}", fromlist=["main"])
         assert {p.name: p.default for p in module.main.params}['max_episode_steps'] == 0
+    assert {p.name: p.default for p in train.main.params}['rm_max_episode_steps'] == 0
 
 
 # ----------------------------------------------------------------------------------------------------

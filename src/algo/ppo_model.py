@@ -13,7 +13,7 @@ from src.algo.intrinsic_rewards.state_entropy import StateEntropyModel
 from src.algo.common_models.gru_cell import CustomGRUCell
 from src.algo.common_models.mlp_extractors import get_features_extractor_for_obs
 from src.algo.common_models.mlps import *
-from src.utils.common_func import init_module_with_name
+from src.utils.common_func import action_count, init_module_with_name
 from src.utils.enum_types import ModelType, NormType
 
 from stable_baselines3.common.policies import ActorCriticCnnPolicy
@@ -37,6 +37,42 @@ def check_int_rew_model_sizes(int_rew_source, rnd_use_policy_emb, ngu_use_rnd, d
         raise ValueError(f"{int_rew_source.name} with --rnd_use_policy_emb=1 reads the agent's features and memories, "
                          f"so --features_dim ({dim_policy_features}) and --model_features_dim ({dim_model_features}) "
                          f"must match: set them equal, or use --rnd_use_policy_emb=0")
+
+
+# Intrinsic reward models that do not read the agent's actions. The others (forward and inverse models,
+# discriminators) take discrete actions, so these are the ones for continuous action spaces
+ACTION_FREE_INT_REW_MODELS = [ModelType.NoModel, ModelType.RND, ModelType.NovelD, ModelType.StateEntropy]
+
+
+def int_rew_action_space(int_rew_source, action_space: gym.spaces.Space) -> gym.spaces.Space:
+    """The action space to build the intrinsic reward model with, after checking that it can take the env's actions."""
+    if isinstance(action_space, gym.spaces.Discrete):
+        return action_space
+    if int_rew_source not in ACTION_FREE_INT_REW_MODELS:
+        raise NotImplementedError(
+            f"{int_rew_source} conditions on discrete actions. For continuous action spaces, "
+            f"use one of {[m.name for m in ACTION_FREE_INT_REW_MODELS]}."
+        )
+    # Action-free models only read `action_space.n` when being constructed
+    return gym.spaces.Discrete(1)
+
+
+# How the policy's weights start (--policy_init): PyTorch's default layers with zero policy and value heads, or the
+# usual initialisation of PPO on Atari (orthogonal weights, zero biases)
+POLICY_INITS = ("default", "orthogonal")
+
+
+def orthogonal_init(gain: float):
+    """An initialiser of a layer for `init_module_with_name`: orthogonal weights of `gain` and zero biases for the
+    convolutional and linear layers, the layer's own initialisation for the others."""
+    def init(module: nn.Module) -> None:
+        if isinstance(module, (nn.Conv2d, nn.Linear)):
+            nn.init.orthogonal_(module.weight, gain=gain)
+            if module.bias is not None:
+                nn.init.zeros_(module.bias)
+        elif hasattr(module, 'reset_parameters'):
+            module.reset_parameters()
+    return init
 
 
 class PPOModel(ActorCriticCnnPolicy):
@@ -98,7 +134,11 @@ class PPOModel(ActorCriticCnnPolicy):
         state_entropy_k: int = 5,
         state_entropy_capacity: int = 10000,
         use_policy_rnn: int = 1,
+        policy_init: str = "default",
     ):
+        if policy_init not in POLICY_INITS:
+            raise ValueError(f"Unknown policy initialisation '{policy_init}': one of {', '.join(POLICY_INITS)}")
+        self.policy_init = policy_init
         self.run_id = run_id
         self.n_envs = n_envs
         self.latents_dim = latents_dim
@@ -106,7 +146,9 @@ class PPOModel(ActorCriticCnnPolicy):
         self.max_grad_norm = max_grad_norm
         self.model_features_dim = model_features_dim
         self.model_latents_dim = model_latents_dim
-        self.action_num = action_space.n
+        # Discrete actions get a categorical policy, continuous ones (Box) a diagonal Gaussian with a state-independent
+        # log-std (SB3's): its samples are clipped to the env's bounds when the env takes them (`env_actions`)
+        self.action_num = action_count(action_space)
         self.learning_rate = learning_rate
         self.model_learning_rate = model_learning_rate
         self.int_rew_source = int_rew_source
@@ -197,7 +239,7 @@ class PPOModel(ActorCriticCnnPolicy):
                                   self.dim_policy_features, self.dim_model_features)
         int_rew_model_kwargs = dict(
             observation_space=self.observation_space,
-            action_space=self.action_space,
+            action_space=int_rew_action_space(self.int_rew_source, self.action_space),
             activation_fn=self.activation_fn,
             optimizer_class=self.optimizer_class,
             optimizer_kwargs=self.optimizer_kwargs,
@@ -312,6 +354,17 @@ class PPOModel(ActorCriticCnnPolicy):
             module = getattr(self, name)
             module_names.update({module: name})
 
+        if self.policy_init == "orthogonal":
+            # As PPO on Atari is usually started (Schulman et al. 2017's code, CleanRL, SB3): gain sqrt(2) for the
+            # encoder and the hidden layers, 0.01 for the policy head, 1 for the value head. With the default layers
+            # and zero heads, the value and the policy are the same for every observation over the first 100k steps
+            # of Pong, and on a reward model's reward they stayed so
+            for module, name in module_names.items():
+                init_module_with_name(name, module, None if module in self.policy_rnns else orthogonal_init(2 ** 0.5))
+            init_module_with_name('action_net', self.action_net, orthogonal_init(0.01))
+            init_module_with_name('value_net', self.value_net, orthogonal_init(1.0))
+            return
+
         for module, name in module_names.items():
             init_module_with_name(name, module)
 
@@ -345,6 +398,13 @@ class PPOModel(ActorCriticCnnPolicy):
             features, memories = curr_features, mem
         latent_pi, latent_vf = self.mlp_extractor(features)
         return latent_pi, latent_vf, memories
+
+    def action_dist_params(self, latent_pi: Tensor) -> Tensor:
+        # The values of the action distribution that the KL penalty compares (`kl_reference_size`)
+        distribution = self._get_action_dist_from_latent(latent_pi).distribution
+        if isinstance(self.action_space, gym.spaces.Discrete):
+            return distribution.logits
+        return th.cat([distribution.mean, distribution.stddev.log()], dim=-1)
 
     def forward(self, obs: Tensor, mem: Tensor, deterministic: bool = False) \
             -> Tuple[Tensor, Tensor, Tensor, Tensor]:

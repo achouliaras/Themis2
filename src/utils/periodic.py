@@ -16,8 +16,8 @@ from stable_baselines3.common.callbacks import BaseCallback
 from stable_baselines3.common.utils import obs_as_tensor
 
 from src.algo.algo_utils import save_checkpoint
-from src.algo.sac_rollout import SACRollout
 from src.env.subproc_vec_env import set_obs_options
+from src.utils.common_func import env_actions
 from src.utils.enum_types import EnvSrc
 from src.utils.loggers import LocalLogger
 
@@ -109,12 +109,7 @@ class PeriodicCallback(BaseCallback):
 
     def env_actions(self, actions: np.ndarray) -> np.ndarray:
         # As `collect_rollouts`: SAC's continuous actions lie in [-1, 1]
-        space = self.model.action_space
-        if isinstance(space, gym.spaces.Box):
-            if isinstance(self.model, SACRollout):
-                actions = self.model.policy.unscale_action(actions)
-            actions = np.clip(actions, space.low, space.high)
-        return actions
+        return env_actions(self.model.policy, self.model.action_space, actions)
 
     def play_episodes(self) -> tuple:
         """Returns and lengths of the episodes as Monitor reports them: the true ones under Atari's clipping and life loss."""

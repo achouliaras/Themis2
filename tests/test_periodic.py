@@ -20,7 +20,7 @@ from torch import nn
 from src.algo.algo_utils import get_replay_buffer_path
 from src.algo.ppo_trainer import PPOTrainer
 from src.algo.sac_trainer import SACTrainer
-from src.utils.configs import TrainingConfig
+from src.utils.configs import TrainingConfig, WatchOnceWandbCallback
 from src.utils.enum_types import EnvSrc, ModelType
 from src.utils.loggers import LocalLogger
 from src.utils import periodic
@@ -123,6 +123,51 @@ def test_kept_rng_streams():
         random.random(), np.random.rand(), th.rand(1), th.manual_seed(5)
     assert random.getstate() == state[0]
     assert np.array_equal(np.random.get_state()[1], state[1]) and th.equal(th.get_rng_state(), state[2])
+
+
+# ----------------------------------------------------------------------------------------------------
+# wandb's gradient logging
+# ----------------------------------------------------------------------------------------------------
+
+class StandInWandbConfig(dict):
+    def setdefaults(self, values):
+        for key, value in values.items():
+            self.setdefault(key, value)
+
+
+@pytest.fixture
+def watched(monkeypatch):
+    """wandb stood in for, as in a run with a group name: the policies that `wandb.watch` was called with."""
+    import wandb
+    policies = []
+    monkeypatch.setattr(wandb, 'run', types.SimpleNamespace(_telemetry_callback=lambda telemetry: None))
+    monkeypatch.setattr(wandb, 'config', StandInWandbConfig())
+    monkeypatch.setattr(wandb, 'watch', lambda policy, **kwargs: policies.append(policy))
+    return policies
+
+
+def test_get_callbacks_logs_to_wandb_with_the_watch_once_callback(watched):
+    config = TrainingConfig()
+    config.group_name = 'group'
+    config.wandb_run = None
+    assert [type(callback) for callback in config.get_callbacks().callbacks] == [WatchOnceWandbCallback]
+    config.close()
+
+
+@pytest.mark.parametrize("algo", ["ppo", "sac"])
+def test_the_teachers_loop_watches_the_policy_once(algo, watched):
+    """Each `learn` call runs the callback's `_init_callback`: one `wandb.watch` per iteration added a set of
+    gradient hooks each time (an Atari run's iterations went from 3 to 115 seconds, its wandb file to 93 GB)."""
+    model, _ = run(algo, CallbackList([WatchOnceWandbCallback(gradient_save_freq=50)]), rollouts=4, loop=True)
+    assert len(watched) == 1 and watched[0] is model.policy
+
+
+def test_another_policy_is_watched_as_well(watched):
+    callback = WatchOnceWandbCallback(gradient_save_freq=50)
+    first, second = (types.SimpleNamespace(policy=nn.Linear(1, 1)) for _ in range(2))
+    for model in (first, first, second, second):
+        callback.init_callback(model)
+    assert len(watched) == 2 and watched[0] is first.policy and watched[1] is second.policy
 
 
 # ----------------------------------------------------------------------------------------------------

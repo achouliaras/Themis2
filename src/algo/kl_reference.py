@@ -1,12 +1,43 @@
 import numpy as np
 import torch as th
 
+from gymnasium import spaces
+
+from src.utils.common_func import action_count
 from src.utils.enum_types import ModelType
 
 from typing import Dict, Optional
 
 
 KL_SCHEDULES = ("none", "linear", "exponential", "adaptive")
+
+
+def kl_reference_size(action_space: spaces.Space) -> int:
+    """
+    The values that describe a policy's action distribution at one step, which the buffers store for the reference
+    policy (`ref_log_probs`) and the policies give as `action_dist_params`: the log-probabilities of every action
+    (discrete), or the mean and the log-std of the Gaussian (continuous).
+    """
+    n = action_count(action_space)
+    return n if isinstance(action_space, spaces.Discrete) else 2 * n
+
+
+def kl_to_reference(params: th.Tensor, ref_params: th.Tensor, action_space: spaces.Space,
+                    probs: Optional[th.Tensor] = None) -> th.Tensor:
+    """
+    KL(policy || reference) at each step, from the two distributions' values (`kl_reference_size`). Discrete: the sum
+    over the actions (`probs`: the policy's probabilities, where the caller's loss already has them). Continuous: the
+    closed form for two diagonal Gaussians. SAC squashes its Gaussian with tanh, which is invertible, so the KL of the
+    squashed distributions is that of the Gaussians.
+    """
+    if isinstance(action_space, spaces.Discrete):
+        if probs is None:
+            probs = params.exp()
+        return (probs * (params - ref_params)).sum(dim=-1)
+    mean, log_std = params.chunk(2, dim=-1)
+    ref_mean, ref_log_std = ref_params.chunk(2, dim=-1)
+    variance, ref_variance = (2 * log_std).exp(), (2 * ref_log_std).exp()
+    return (ref_log_std - log_std + (variance + (mean - ref_mean) ** 2) / (2 * ref_variance) - 0.5).sum(dim=-1)
 
 
 class KLReferenceMixin:

@@ -4,7 +4,7 @@ import wandb
 from gymnasium import spaces
 
 from src.utils.loggers import LocalLogger
-from src.algo.kl_reference import KLReferenceMixin
+from src.algo.kl_reference import KLReferenceMixin, kl_to_reference
 from src.algo.sac_rollout import SACRollout
 from src.algo.buffers.sac_buffer import SACReplayBufferSamples
 from src.algo.reward_models.mlp_ensemble import MLPEnsemble
@@ -177,8 +177,6 @@ class SACTrainer(KLReferenceMixin, SACRollout):
         self.sac_alpha_lr = sac_alpha_lr
         self.actor_update_frequency = actor_update_frequency
         # KL penalty to the policy at the start of the training phase (the pretrained policy), as in RLHF
-        if kl_coef > 0 and not isinstance(self.action_space, spaces.Discrete):
-            raise NotImplementedError("The KL penalty of SAC is only implemented for discrete actions")
         self._init_kl(kl_coef, kl_schedule, kl_target, kl_horizon, kl_anneal_steps, kl_final_ratio)
         self._check_settings()
         if _init_setup_model:
@@ -246,8 +244,9 @@ class SACTrainer(KLReferenceMixin, SACRollout):
     def sac_update(self, data: SACReplayBufferSamples) -> None:
         is_discrete = isinstance(self.action_space, spaces.Discrete)
         ent_coef = self.get_ent_coef()
-        # KL penalty to the reference policy, KL(policy || reference) over all actions, from the reference's
-        # log-probabilities stored with the transitions (`SACRollout._enable_kl_reference_in_buffer`). In PPO it is
+        # KL penalty to the reference policy, KL(policy || reference), over all actions (discrete) or between the two
+        # Gaussians (continuous), from the reference's action distribution stored with the transitions
+        # (`SACRollout._enable_kl_reference_in_buffer`). In PPO it is
         # part of one loss, so it also pulls the shared CNN + GRU encoder (whose memories the reward model reads) back
         # toward the reference's. SAC trains the encoder with the critic loss only, so the penalty is added to both
         # losses: to the critic loss for the encoder (the gradients it leaves on the actor head are cleared before the
@@ -257,8 +256,8 @@ class SACTrainer(KLReferenceMixin, SACRollout):
         # and a resumed run keeps the pace (`_n_updates` is saved)
         update_actor = self._n_updates % getattr(self, 'actor_update_frequency', 1) == 0
 
-        def kl_to_reference(probs, log_probs):
-            return (probs * (log_probs - data.ref_log_probs)).sum(dim=-1).mean()
+        def kl_of(dist_params, probs=None):
+            return kl_to_reference(dist_params, data.ref_log_probs, self.action_space, probs).mean()
 
         # Critic update (also trains the shared CNN + GRU encoder)
         target_q_values = self.compute_target_q_values(data, ent_coef if self.backup_entropy else th.zeros_like(ent_coef))
@@ -272,7 +271,7 @@ class SACTrainer(KLReferenceMixin, SACRollout):
         encoder_loss = critic_loss
         kl_ref = None
         if use_kl:
-            kl_ref = kl_to_reference(*self.policy.action_probs(features))
+            kl_ref = kl_of(self.policy.action_dist_params(features))
             encoder_loss = critic_loss + self._kl_coef_value * kl_ref
 
         self.policy.critic_optimizer.zero_grad()
@@ -293,13 +292,18 @@ class SACTrainer(KLReferenceMixin, SACRollout):
                 actor_loss = (probs * (ent_coef * log_probs - min_q_values)).sum(dim=-1).mean()
                 entropy = -(probs * log_probs).sum(dim=-1)
                 if use_kl:
-                    kl_ref = kl_to_reference(probs, log_probs)
+                    # (with the probabilities of the actor loss, so that both terms share them)
+                    kl_ref = kl_of(log_probs, probs)
                     actor_loss = actor_loss + self._kl_coef_value * kl_ref
             else:
-                actions_pi, log_prob = self.policy.action_log_prob(features)
+                mean_actions, log_std = self.policy.actor(features)
+                actions_pi, log_prob = self.policy.action_dist.log_prob_from_params(mean_actions, log_std)
                 min_q_values = self.policy.min_q_values(features, actions_pi)
                 actor_loss = (ent_coef * log_prob.reshape(-1, 1) - min_q_values).mean()
                 entropy = -log_prob
+                if use_kl:
+                    kl_ref = kl_of(th.cat([mean_actions, log_std], dim=-1))
+                    actor_loss = actor_loss + self._kl_coef_value * kl_ref
 
             self.policy.actor_optimizer.zero_grad()
             actor_loss.backward()

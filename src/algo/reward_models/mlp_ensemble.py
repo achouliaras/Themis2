@@ -27,6 +27,21 @@ RM_ENCODERS = ("shared", "separate", "none")
 RM_MEMBER_DATA = ("same", "shuffled", "bootstrap")
 RM_LOSSES = ("mean_return", "member_mean", "member_sum")
 RM_UPDATES = ("joint", "sequential", "sequential_random")
+# The adaptive L2 coefficient (--rm_l2_adapt): the band of validation / training loss that Christiano et al. (2017)
+# keep it in, and the factor of one change (after each epoch)
+L2_RATIO_LOW, L2_RATIO_HIGH = 1.1, 1.5
+L2_ADAPT_FACTOR = 1.5
+
+
+def check_regularisation(dropout: float = 0.0, l2: float = 0.0, l2_adapt: bool = False) -> None:
+    """Raises for a regularisation of the reward model that cannot work."""
+    if not 0 <= dropout < 1:
+        raise ValueError(f"--rm_dropout must be in [0, 1), not {dropout}")
+    if l2 < 0:
+        raise ValueError(f"--rm_l2 must be at least 0, not {l2}")
+    if l2_adapt and l2 <= 0:
+        raise ValueError("--rm_l2_adapt=1 adapts the L2 coefficient by factors, from --rm_l2: give it a starting "
+                         "value above 0 (e.g. 1e-4)")
 
 
 def check_ensemble_design(encoder: str = "shared", member_data: str = "same", loss: str = "mean_return",
@@ -78,6 +93,10 @@ class MLPEnsemble(BaseRewardModel):
         encoder: str = "shared",
         member_data: str = "same",
         member_update: str = "joint",
+        blank_rows: Optional[List[int]] = None,
+        dropout: float = 0.0,
+        l2: float = 0.0,
+        l2_adapt: bool = False,
     ):
         super().__init__(observation_space, action_space, activation_fn, normalize_images,
             optimizer_class, optimizer_kwargs, max_grad_norm, model_learning_rate,
@@ -85,6 +104,24 @@ class MLPEnsemble(BaseRewardModel):
             model_features_dim, model_latents_dim, model_mlp_norm, model_cnn_norm,
             model_gru_norm, use_model_rnn, model_mlp_layers, gru_layers)
         self.ensemble_size = ensemble_size
+        # The rows of the frame (first, row after the last) that the model does not see: the score area of an Atari
+        # game (--rm_blank_score), set to zero in every input (`_preprocess_obs`)
+        if blank_rows is not None:
+            shape = self.observation_space.shape
+            if len(shape) != 3 or not 0 <= blank_rows[0] < blank_rows[1] <= shape[1]:
+                raise ValueError(f"The blank rows {list(blank_rows)} need image observations (channels, rows, "
+                                 f"columns) with those rows, not observations of shape {shape}")
+        self.blank_rows = None if blank_rows is None else [int(row) for row in blank_rows]
+        # Regularisation against learning the labelled pairs by heart (Christiano et al., 2017): dropout on the
+        # features that each member reads, in training only (`r_hat_members`), and an L2 penalty l2 * ||w||^2 on the
+        # weights (not the biases nor the normalisation layers' parameters), added to the gradients of every step
+        # (`_gradient_step`). With l2_adapt, the trainer adapts the coefficient after each epoch so that the
+        # validation loss stays between 1.1 and 1.5 times the training loss (`adapt_l2`); it starts from `l2` again
+        # whenever the model is built or loaded
+        check_regularisation(dropout, l2, l2_adapt)
+        self.dropout = float(dropout)
+        self.l2 = float(l2)
+        self.l2_adapt = bool(l2_adapt)
         member_sum = bool(member_sum)
         design_loss = "member_sum" if member_sum else "member_mean" if member_loss else "mean_return"
         check_ensemble_design(encoder, member_data, design_loss, member_update, own_memories, transition)
@@ -141,6 +178,7 @@ class MLPEnsemble(BaseRewardModel):
                 model_mlp_norm=self.model_mlp_norm,
                 model_mlp_layers=self.model_mlp_layers,
                 transition_dim=self.model_features_dim if self.transition else 0,
+                action_space=self.action_space,
             )
             self.ensemble_nn.append(member)
 
@@ -200,9 +238,10 @@ class MLPEnsemble(BaseRewardModel):
         """
         Starts the reward model from a trained RL agent ('jump-starting' the RM, as RMs for LLMs start from the
         policy model): the encoder (CNN and GRU, or the CNN when neither has a GRU) of the agent, and the hidden layers
-        of its policy or value network (`source`) in every ensemble member. With 'value' (PPO), the output layer is the
-        value head too, so that each member starts from V(s) plus the action term of its first layer, which keeps its
-        own random initialisation (otherwise identical members would get identical gradients and stay identical). The
+        of its policy or value network (`source`) in every ensemble member. With 'value', the output layer is the
+        value head too where it has a single output (PPO's V(s); SAC's Q(s, a) of continuous actions), so that each
+        member starts from that value plus the action term of its first layer, which keeps its own random
+        initialisation (otherwise identical members would get identical gradients and stay identical). The
         encoder is frozen (with separate encoders, all of them, each a copy of the agent's). The transition columns of a
         transition-aware model stay at zero, so that its members start as without them.
         """
@@ -228,13 +267,16 @@ class MLPEnsemble(BaseRewardModel):
                                      f"but a {type(rl_module).__name__} in the RL agent's {source} network")
                 with th.no_grad():
                     if i == 0:
-                        # The first layer also takes the action (one-hot) after the features
-                        n_features = rl_module.in_features
-                        if rm_module.weight.shape != (rl_module.out_features, n_features + self.action_num):
+                        # The first layer also takes the action (one-hot, or the vector of continuous ones) after the
+                        # features. So does the Q-network of SAC with continuous actions: only its feature columns
+                        # are copied, as the members' action columns keep their own initialisation
+                        n_features = rm_module.in_features - self.action_num
+                        if rm_module.out_features != rl_module.out_features \
+                                or rl_module.in_features not in (n_features, rm_module.in_features):
                             raise ValueError(f"The first layer of the reward model's members has shape "
                                              f"{tuple(rm_module.weight.shape)}, which does not match the RL agent's "
                                              f"{tuple(rl_module.weight.shape)} plus {self.action_num} actions")
-                        rm_module.weight[:, :n_features].copy_(rl_module.weight)
+                        rm_module.weight[:, :n_features].copy_(rl_module.weight[:, :n_features])
                         rm_module.bias.copy_(rl_module.bias)
                     else:
                         rm_module.load_state_dict(rl_module.state_dict())
@@ -302,7 +344,7 @@ class MLPEnsemble(BaseRewardModel):
         if not isinstance(curr_obs, Tensor):
             curr_obs = obs_as_tensor(curr_obs, device)
         if self.encoder == "none":
-            obs = preprocess_obs(curr_obs, self.observation_space, normalize_images=self.normalize_images)
+            obs = self._preprocess_obs(curr_obs)
             return obs.flatten(start_dim=1), None, None, None
 
         cnn, rnns = self._encoder_of(member)
@@ -448,6 +490,9 @@ class MLPEnsemble(BaseRewardModel):
                                                               member=member)
         curr_embs = curr_rnn_embs if self.use_model_rnn else curr_cnn_embs
         members = self.ensemble_nn if member is None else [self.ensemble_nn[member]]
+        if self.dropout > 0 and self.training:
+            # (each member its own dropout mask)
+            return th.stack([m(F.dropout(curr_embs, self.dropout, training=True), curr_act, deltas) for m in members])
         return th.stack([m(curr_embs, curr_act, deltas) for m in members])
 
     def _r_hat_members_of_steps(self, curr_obs: Tensor, curr_act: Tensor, last_mems: Optional[Tensor],
@@ -595,8 +640,29 @@ class MLPEnsemble(BaseRewardModel):
         # shared encoder in a sequential step, of all the members together otherwise
         self.model_optimizer.zero_grad(set_to_none=True)
         loss.backward()
+        if self.l2 > 0:
+            # The gradient of l2 * ||w||^2, on the weights in this loss's graph only (a sequential step leaves the
+            # other members alone, as above), before the clipping
+            with th.no_grad():
+                for param in self.parameters():
+                    if param.grad is not None and param.dim() > 1:
+                        param.grad.add_(param, alpha=2 * self.l2)
         th.nn.utils.clip_grad_norm_(self.parameters(), self.max_grad_norm)
         self.model_optimizer.step()
+
+    def adapt_l2(self, train_loss: float, val_loss: float) -> None:
+        """
+        Christiano et al.'s (2017) rule for the L2 coefficient, after an epoch: higher when the validation loss is
+        above 1.5 times the training loss (the model learns its pairs by heart), lower when it is below 1.1 times.
+        Nothing without l2_adapt, or without a validation loss.
+        """
+        if not self.l2_adapt or not np.isfinite(val_loss) or not np.isfinite(train_loss) or train_loss <= 0:
+            return
+        ratio = val_loss / train_loss
+        if ratio > L2_RATIO_HIGH:
+            self.l2 *= L2_ADAPT_FACTOR
+        elif ratio < L2_RATIO_LOW:
+            self.l2 /= L2_ADAPT_FACTOR
 
     def _update_order(self) -> List[int]:
         # The order of the members' sequential updates (the random one is only drawn when selected)
