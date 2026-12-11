@@ -6,7 +6,7 @@ import torch as th
 from gymnasium import spaces
 
 from src.algo.buffers import preference_buffer
-from src.algo.buffers.preference_buffer import CompactFrameStacks, PreferenceBuffer, mean_observation, \
+from src.algo.buffers.preference_buffer import CompactFrameStacks, PairBlocks, PreferenceBuffer, mean_observation, \
     preference_buffer_bytes, stored_obs_dtype
 
 IMAGES = spaces.Box(0, 255, (3, 5, 5), dtype=np.uint8)
@@ -187,18 +187,44 @@ def test_compact_clips_join_at_different_lengths_and_with_whole_ones():
     a, b = CompactFrameStacks.from_padded(short, [3, 2]), CompactFrameStacks.from_padded(long, [6, 1, 4])
     whole = np.concatenate([np.concatenate([short, np.zeros((2, 3) + STACKS.shape, dtype=np.uint8)], axis=1), long])
     joined = preference_buffer._concat_padded(a, b)
-    assert isinstance(joined, CompactFrameStacks) and joined.shape == whole.shape
+    # (each round's clips stay a block of their own: nothing labelled before is copied)
+    assert isinstance(joined, PairBlocks) and joined.blocks[0] is a and joined.blocks[1] is b
+    assert joined.shape == whole.shape and joined.dtype == np.uint8 and joined.nbytes == a.nbytes + b.nbytes
     np.testing.assert_array_equal(joined.full(), whole)
     np.testing.assert_array_equal(preference_buffer._concat_padded(b, a).full(), np.concatenate([whole[2:], whole[:2]]))
     for mixed in (preference_buffer._concat_padded(a, long), preference_buffer._concat_padded(short, b)):
-        assert isinstance(mixed, np.ndarray) and mixed.dtype == np.uint8
-        np.testing.assert_array_equal(mixed, whole)
+        assert isinstance(mixed, PairBlocks) and mixed.dtype == np.uint8
+        np.testing.assert_array_equal(mixed.full(), whole)
+    for index in (3, slice(1, 4), np.array([4, 0, 0, 3]), rng.permutation(5), np.array([], dtype=int),
+                  np.array([True, False, True, False, True])):
+        rows = joined[index]
+        assert rows.dtype == np.uint8 and rows.shape == whole[index].shape
+        np.testing.assert_array_equal(rows, whole[index])
+    # A third round adds a block
+    third = preference_buffer._concat_padded(joined, a)
+    assert len(third.blocks) == 3 and len(joined.blocks) == 2
+    np.testing.assert_array_equal(third.full(), np.concatenate([whole, whole[:2]]))
+
+
+def test_clips_kept_compact_from_the_clips_or_the_padded_array_are_the_same():
+    rng = np.random.default_rng(4)
+    lengths = np.array([7, 1, 4, 7, 2])
+    clips = padded_clips(rng, lengths, steps=7)
+    from_clips = CompactFrameStacks.from_clips([clip[:length] for clip, length in zip(clips, lengths)])
+    from_padded = CompactFrameStacks.from_padded(clips, lengths)
+    np.testing.assert_array_equal(from_clips.frames, from_padded.frames)
+    np.testing.assert_array_equal(from_clips.lengths, from_padded.lengths)
+    broken = clips[1, :3].copy()
+    broken[2, 0, 0, 0] ^= 1
+    assert CompactFrameStacks.from_clips([clips[0], broken]) is None
+    assert CompactFrameStacks.from_clips([clips[0].astype(np.float32)]) is None
+    assert CompactFrameStacks.from_clips([]) is None
 
 
 def stacked_rounds(monkeypatch=None, kind=None):
     """Two rounds of labelled clips of a frame-stacked env, of different lengths. With monkeypatch, kept whole."""
     if monkeypatch is not None:
-        monkeypatch.setattr(CompactFrameStacks, "from_padded", classmethod(lambda cls, obs, lengths: None))
+        monkeypatch.setattr(CompactFrameStacks, "from_clips", classmethod(lambda cls, clips: None))
     buffer = make_buffer(STACKS)
     for seed, queries in ((0, [[(0, STEPS, 0), (1, 4, 1)], [(2, 5, 1), (0, 2, 0)]]), (1, [[(0, 3, 1), (3, STEPS, 0)]])):
         buffer.reset()
@@ -214,12 +240,14 @@ def stacked_rounds(monkeypatch=None, kind=None):
 @pytest.mark.parametrize("kind", ["mean", "states"])
 def test_the_labelled_clips_of_a_frame_stacked_env_are_kept_compact_with_the_same_batches(monkeypatch, kind):
     buffer, batches, features = stacked_rounds(kind=kind)
-    assert isinstance(buffer.obs1_array, CompactFrameStacks) and isinstance(buffer.obs2_array, CompactFrameStacks)
+    for obs in (buffer.obs1_array, buffer.obs2_array):
+        assert isinstance(obs, PairBlocks) and all(isinstance(block, CompactFrameStacks) for block in obs.blocks)
     assert buffer.num_pairs == 3 and buffer.obs1_array.shape == (3, STEPS) + STACKS.shape
     whole, whole_batches, whole_features = stacked_rounds(monkeypatch, kind=kind)
-    assert isinstance(whole.obs1_array, np.ndarray) and buffer.obs1_array.nbytes < whole.obs1_array.nbytes / 2
-    np.testing.assert_array_equal(buffer.obs1_array.full(), whole.obs1_array)
-    np.testing.assert_array_equal(buffer.obs2_array.full(), whole.obs2_array)
+    assert all(isinstance(block, np.ndarray) for block in whole.obs1_array.blocks)
+    assert buffer.obs1_array.nbytes < whole.obs1_array.nbytes / 2
+    np.testing.assert_array_equal(buffer.obs1_array.full(), whole.obs1_array.full())
+    np.testing.assert_array_equal(buffer.obs2_array.full(), whole.obs2_array.full())
     assert len(batches) == len(whole_batches) == 2
     for batch, whole_batch in zip(batches, whole_batches):
         assert batch[0].dtype == th.float32 and all(th.equal(x, y) for x, y in zip(batch, whole_batch))

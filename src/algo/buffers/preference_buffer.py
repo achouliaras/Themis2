@@ -162,6 +162,29 @@ class CompactFrameStacks:
             frames[clip, stack:stack + length - 1] = obs[clip, 1:length, -1]
         return cls(frames, lengths, stack)
 
+    @classmethod
+    def from_clips(cls, clips: list) -> Optional["CompactFrameStacks"]:
+        """
+        The same from the clips themselves, each an array (steps, frames, height, width), without the padded array
+        of all (`PreferenceBuffer._side_observations`: a round's clips at their full size would take as much memory
+        again as those kept compact, many times over with long clips); None when they cannot be kept so.
+        """
+        if not clips:
+            return None
+        first = clips[0]
+        if not all(isinstance(clip, np.ndarray) and clip.ndim == 4 and clip.dtype == np.uint8
+                   and clip.shape[1:] == first.shape[1:] and len(clip) >= 1 for clip in clips) or first.shape[1] < 2:
+            return None
+        if not all(np.array_equal(clip[1:, :-1], clip[:-1, 1:]) for clip in clips):
+            return None
+        lengths = np.array([len(clip) for clip in clips], dtype=np.int64)
+        stack = first.shape[1]
+        frames = np.zeros((len(clips), stack + int(lengths.max()) - 1) + first.shape[2:], dtype=np.uint8)
+        for row, clip in enumerate(clips):
+            frames[row, :stack] = clip[0]
+            frames[row, stack:stack + len(clip) - 1] = clip[1:, -1]
+        return cls(frames, lengths, stack)
+
     @property
     def shape(self) -> tuple:
         return (self.frames.shape[0], self.frames.shape[1] - self.stack + 1, self.stack) + self.frames.shape[2:]
@@ -199,14 +222,67 @@ class CompactFrameStacks:
                                   self.stack)
 
 
-def _concat_padded(a: np.ndarray, b: np.ndarray) -> np.ndarray:
-    # Pairs of two preparations, each padded to its own longest episode (axis 1): padded to the longer, then stacked
-    compact = [isinstance(x, CompactFrameStacks) for x in (a, b)]
-    if all(compact) and a.stack == b.stack and a.shape[3:] == b.shape[3:]:
-        return a.joined(b)
-    if any(compact):
-        # (clips that cannot be kept compact arrived: all are kept whole from here on)
-        a, b = (x.full() if isinstance(x, CompactFrameStacks) else x for x in (a, b))
+class PairBlocks:
+    """
+    One array of the prepared pairs (observations, memories, actions: those with values per step) over several rounds,
+    kept as each round's block (an array or `CompactFrameStacks`, padded to its own longest clip) and read as the
+    array of all the pairs, padded to the longest clip of all, as numpy gives its rows. Adding a round adds its block:
+    joining the arrays would copy all the pairs labelled so far at each round, with a peak of about three times their
+    memory (what earlyoom killed Atari runs on).
+    """
+    def __init__(self, blocks: list):
+        self.blocks = list(blocks)
+        self.starts = np.cumsum([0] + [len(block) for block in self.blocks])
+
+    def appended(self, block) -> "PairBlocks":
+        return PairBlocks(self.blocks + [block])
+
+    @property
+    def shape(self) -> tuple:
+        return (int(self.starts[-1]), max(block.shape[1] for block in self.blocks)) + tuple(self.blocks[0].shape[2:])
+
+    @property
+    def ndim(self) -> int:
+        return len(self.shape)
+
+    @property
+    def dtype(self):
+        return np.result_type(*[block.dtype for block in self.blocks])
+
+    @property
+    def nbytes(self) -> int:
+        return sum(block.nbytes for block in self.blocks)
+
+    def __len__(self) -> int:
+        return int(self.starts[-1])
+
+    def __getitem__(self, index) -> np.ndarray:
+        """The rows at `index` (an int, a slice or an array of positions or booleans), padded to the longest clip."""
+        rows = np.arange(len(self))[index]
+        flat = np.atleast_1d(rows)
+        out = np.zeros((len(flat),) + self.shape[1:], dtype=self.dtype)
+        block_of = np.searchsorted(self.starts, flat, side='right') - 1
+        for k in np.unique(block_of):
+            where = np.flatnonzero(block_of == k)
+            part = self.blocks[k][flat[where] - self.starts[k]]
+            out[where, :part.shape[1]] = part
+        return out[0] if np.ndim(rows) == 0 else out
+
+    def full(self) -> np.ndarray:
+        return self[:]
+
+    def __array__(self, dtype=None, copy=None):
+        whole = self.full()
+        return whole if dtype is None else whole.astype(dtype)
+
+
+def _concat_padded(a: np.ndarray, b: np.ndarray):
+    # Pairs of two preparations, each padded to its own longest episode (axis 1). Arrays with values per step are
+    # kept as blocks (`PairBlocks`); the others (labels, masks) are padded to the longer and stacked
+    if isinstance(a, PairBlocks):
+        return a.appended(b)
+    if any(isinstance(x, CompactFrameStacks) for x in (a, b)) or a.ndim > 2:
+        return PairBlocks([a, b])
     if a.ndim > 1 and a.shape[1] != b.shape[1]:
         length = max(a.shape[1], b.shape[1])
         a, b = (np.concatenate([x, np.zeros((x.shape[0], length - x.shape[1]) + x.shape[2:], dtype=x.dtype)], axis=1)
@@ -342,7 +418,9 @@ class PreferenceBuffer(BaseBuffer):
         obs, new_obs = np.asarray(obs), np.asarray(new_obs)
         self._keep_observations_exact(obs, new_obs)
         self.observations[self.pos] = obs
-        self.new_observations[self.pos] = new_obs
+        if self.with_next_obs:
+            # (only a transition-aware reward model reads them: otherwise the rows are not written, and take no memory)
+            self.new_observations[self.pos] = new_obs
         self.last_policy_mems[self.pos] = last_policy_mem.clone().cpu().numpy()
         # self.last_model_mems[self.pos] = last_model_mem.clone().cpu().numpy()
         self.actions[self.pos] = np.array(action).copy()
@@ -612,15 +690,16 @@ class PreferenceBuffer(BaseBuffer):
         self._check_episode_slice(episode_id, start, end, env)
         return start, end, env
 
-    def _episode_arrays(self, episodes) -> dict:
+    def _episode_arrays(self, episodes, with_obs: bool = True) -> dict:
         """
-        The data of episodes given as (start, end, env) slices, each padded to the longest: observations, actions,
-        last policy memories, rewards and the mask of the episodes' steps, and with `with_next_obs` the next
-        observations and whether they are the steps' outcomes (False at the padding).
+        The data of episodes given as (start, end, env) slices, each padded to the longest: observations (not with
+        `with_obs` False), actions, last policy memories, rewards and the mask of the episodes' steps, and with
+        `with_next_obs` the next observations and whether they are the steps' outcomes (False at the padding).
         """
         out = {}
         obs_dtype = self.observations.dtype
-        out["obs"], _ = pad_to_max_length([self.observations[s:e, env] for s, e, env in episodes], dtype=obs_dtype)
+        if with_obs:
+            out["obs"], _ = pad_to_max_length([self.observations[s:e, env] for s, e, env in episodes], dtype=obs_dtype)
         out["acts"], _ = pad_to_max_length([self.actions[s:e, env] for s, e, env in episodes])
         out["mems"], _ = pad_to_max_length([self.last_policy_mems[s:e, env] for s, e, env in episodes])
         out["rewards"], out["mask"] = pad_to_max_length([self.rewards[s:e, env] for s, e, env in episodes])
@@ -629,6 +708,15 @@ class PreferenceBuffer(BaseBuffer):
                                                    dtype=obs_dtype)
             out["next_valid"] = pad_to_max_length([self.next_valid[s:e, env] for s, e, env in episodes])[0].astype(bool)
         return out
+
+    def _side_observations(self, episodes):
+        """
+        The observations of one side of the pairs, (start, end, env) slices: kept compact for the clips of a
+        frame-stacked env (`CompactFrameStacks`), otherwise padded to the longest (as `_episode_arrays`).
+        """
+        clips = [self.observations[s:e, env] for s, e, env in episodes]
+        compact = CompactFrameStacks.from_clips(clips)
+        return compact if compact is not None else pad_to_max_length(clips, dtype=self.observations.dtype)[0]
 
     def slice_data(self, slices) -> TrajectoryData:
         """(start, end, env) slices of the collected data as one side of the pairs (padded to the longest), to score them."""
@@ -673,7 +761,7 @@ class PreferenceBuffer(BaseBuffer):
             return np.empty((0, 2 * int(np.prod(self.obs_shape)) * (1 if kind == "mean" else length)))
 
         def side_features(obs, mask):
-            if isinstance(obs, CompactFrameStacks):
+            if isinstance(obs, (CompactFrameStacks, PairBlocks)):
                 # (rebuilt a few clips at a time: the features of a clip do not depend on the others)
                 return np.concatenate([features(obs[i:i + 64], mask[i:i + 64]) for i in range(0, len(obs), 64)])
             return features(obs, mask)
@@ -757,18 +845,17 @@ class PreferenceBuffer(BaseBuffer):
                 return 0
             labels = pair_labels
 
-        # Pad each side to its longest episode
-        side1 = self._episode_arrays([episode for episode, _ in sides])
-        side2 = self._episode_arrays([episode for _, episode in sides])
+        # Pad each side to its longest episode (the arrays are new ones, not views of the collected data)
+        episodes1, episodes2 = [episode for episode, _ in sides], [episode for _, episode in sides]
+        side1 = self._episode_arrays(episodes1, with_obs=False)
+        side2 = self._episode_arrays(episodes2, with_obs=False)
         new = {"labels_array": labels.copy()}
         for name in PAIR_ARRAYS + (NEXT_PAIR_ARRAYS if self.with_next_obs else ()):
-            # (padding steps are not valid next observations either, nor steps of the episodes: see the masks)
-            new[f"{name}1_array"], new[f"{name}2_array"] = side1[name].copy(), side2[name].copy()
-        for side in ("1", "2"):
-            # Clips of a frame-stacked env are kept without their repeated frames (`CompactFrameStacks`)
-            compact = CompactFrameStacks.from_padded(new[f"obs{side}_array"], new[f"mask{side}_array"].sum(axis=1))
-            if compact is not None:
-                new[f"obs{side}_array"] = compact
+            if name != "obs":
+                # (padding steps are not valid next observations either, nor steps of the episodes: see the masks)
+                new[f"{name}1_array"], new[f"{name}2_array"] = side1[name], side2[name]
+        # Clips of a frame-stacked env are kept without their repeated frames (`CompactFrameStacks`)
+        new["obs1_array"], new["obs2_array"] = self._side_observations(episodes1), self._side_observations(episodes2)
         if accumulate and self.num_pairs:
             new = {key: _concat_padded(getattr(self, key), value) for key, value in new.items()}
         for key, value in new.items():
@@ -824,7 +911,7 @@ class PreferenceBuffer(BaseBuffer):
                 else:
                     ram_bytes += mem
                     
-            elif isinstance(item, (np.ndarray, CompactFrameStacks)):
+            elif isinstance(item, (np.ndarray, CompactFrameStacks, PairBlocks)):
                 ram_bytes += item.nbytes
                 
         ram_mb = ram_bytes / (1024 ** 2)

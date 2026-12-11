@@ -4,7 +4,7 @@ import pytest
 import torch as th
 
 from src.algo.algo_utils import rm_design_of
-from src.algo.reward_models.mlp_ensemble import L2_ADAPT_FACTOR, MLPEnsemble
+from src.algo.reward_models.mlp_ensemble import L2_ADAPT_FACTOR, L2_ADAPT_RANGE, MLPEnsemble
 from src.algo.reward_models.rm_trainer import design_flags
 from src.utils.loggers import StatisticsLogger
 from tests.test_rm_design import DEFAULT_DESIGN, clone_state, design_config, make_design_trainer, prepare_pairs, \
@@ -127,6 +127,20 @@ def test_the_l2_coefficient_adapts_as_christiano_et_al(train_loss, val_loss, fac
         trainer.env.close()
 
 
+@pytest.mark.parametrize("train_loss, val_loss, bound", [(0.2, 0.8, L2_ADAPT_RANGE), (0.5, 0.5, 1 / L2_ADAPT_RANGE)])
+def test_the_adapted_coefficient_stays_within_its_range(train_loss, val_loss, bound):
+    trainer = make_design_trainer(rm_kwargs=dict(l2=1e-3, l2_adapt=True))
+    try:
+        for _ in range(100):  # (far more steps than reach the bound)
+            trainer.policy.adapt_l2(train_loss, val_loss)
+        assert trainer.policy.l2 == pytest.approx(1e-3 * bound)
+        # and comes back from it
+        trainer.policy.adapt_l2(*((0.5, 0.5) if bound > 1 else (0.2, 0.8)))
+        assert trainer.policy.l2 == pytest.approx(1e-3 * bound * (1 / L2_ADAPT_FACTOR if bound > 1 else L2_ADAPT_FACTOR))
+    finally:
+        trainer.env.close()
+
+
 def test_without_adapt_the_coefficient_stays():
     trainer = make_design_trainer(rm_kwargs=dict(l2=1e-3))
     try:
@@ -145,13 +159,31 @@ def test_training_adapts_after_every_epoch_and_logs_the_coefficient():
         spy_on(trainer.policy, 'adapt_l2', lambda train_loss, val_loss: calls.append((train_loss, val_loss)))
         trainer.train(timestep_log=0)
         assert len(calls) == 3 and len(logged) == 3
-        assert [(row['train/loss'], row['val/loss']) for row in logged] == calls
+        # (the training pairs' loss measured as the validation loss, logged next to the epoch's mean)
+        assert [(row['train/eval_loss'], row['val/loss']) for row in logged] == calls
         # (each row logs the coefficient its epoch trained with)
         assert logged[0]['train/l2_coef'] == 1e-3
         coefs = [row['train/l2_coef'] for row in logged] + [trainer.policy.l2]
         for before, after in zip(coefs, coefs[1:]):
             assert after == pytest.approx(before) or after == pytest.approx(before * L2_ADAPT_FACTOR) \
                 or after == pytest.approx(before / L2_ADAPT_FACTOR)
+    finally:
+        trainer.env.close()
+
+
+def test_the_adapted_coefficient_compares_losses_without_dropout():
+    # With dropout, the epoch's training loss is higher than the model's loss on the same pairs without it, which held
+    # the ratio below 1.1 and divided the coefficient at every epoch; the training pairs' loss in eval mode equals the
+    # validation loss on the same pairs
+    trainer = make_design_trainer(rm_kwargs=dict(dropout=0.5, l2=1e-3, l2_adapt=True), reward_epochs=1,
+                                  reward_batch_size=4)
+    calls = []
+    try:
+        prepare_pairs(trainer)
+        trainer.val_buffer = trainer.preference_buffer
+        spy_on(trainer.policy, 'adapt_l2', lambda train_loss, val_loss: calls.append((train_loss, val_loss)))
+        trainer.train(timestep_log=0)
+        assert len(calls) == 1 and calls[0][0] == calls[0][1]
     finally:
         trainer.env.close()
 
@@ -163,7 +195,7 @@ def test_without_l2_nothing_is_logged():
     try:
         prepare_pairs(trainer)
         trainer.train(timestep_log=0)
-        assert 'train/l2_coef' not in logged[0]
+        assert 'train/l2_coef' not in logged[0] and 'train/eval_loss' not in logged[0]
     finally:
         trainer.env.close()
 

@@ -1,0 +1,126 @@
+% Usage: commands, train_rm.py options, run_RM_test.sh, tests. Sources: tools/semantic_prefs/compose.py (argparse),
+% src/train_rm.py (options), src/algo/reward_models/rm_trainer.py (paths), run_RM_test.sh (run_rm_only_data_line and
+% the real_all / real_pretrain_all lines), run_rmt_test.sh, tools/semantic_prefs/tests (92 tests; 6 skipped without xplain_rm, 2026-10-28).
+\section{Usage}\label{ch:usage}
+
+\subsection{Commands}\label{sec:usage-commands}
+
+All commands run from the repository root, on the CPU; \code{all\_pairs} replays group C's 400 clips in a few
+seconds.
+{\small
+\begin{verbatim}
+# writes test/0/real_pretrain_only, test/0/real_all and test/0/real_pretrain_all
+PYTHONPATH=./ python3 -m tools.semantic_prefs.compose pretrain_only
+PYTHONPATH=./ python3 -m tools.semantic_prefs.compose all_pairs
+PYTHONPATH=./ python3 -m tools.semantic_prefs.compose all_pairs --exclude_tries 3
+PYTHONPATH=./ python3 -m tools.semantic_prefs.compose check real_all
+# the scorer's labels for every within-layout pair, without group C's rows
+PYTHONPATH=./ python3 -m tools.semantic_prefs.compose all_pairs --scorer_only --mirror \
+    --name scorer_all_mirror
+\end{verbatim}
+}
+The options are
+\begin{description}[leftmargin=0pt,nosep]
+  \item[\code{-{}-test0}] the folder that holds \file{traj\_data/} and receives the composed folders (default
+    \file{logs/\allowbreak MiniGrid-BlockedUnlockPickup-v0/\allowbreak PPO/\allowbreak AEGIS\_C\_group/\allowbreak
+    test/\allowbreak 0});
+  \item[\code{-{}-real\_labels}] group C's label file (default the labelling platform's
+    \file{cgroup/\allowbreak labels/\allowbreak preferences\_raw.csv});
+  \item[\code{-{}-exclude\_tries}] the tries to leave out (default 3 for \code{pretrain\_only}, none for
+    \code{all\_pairs});
+  \item[\code{-{}-name}] the output folder (defaults in \cref{ch:compose});
+  \item[\code{-{}-mirror}] \code{all\_pairs}: also write each scored pair as \file{<B>\_\_<A>.mp4};
+  \item[\code{-{}-scorer\_only}] \code{all\_pairs}: the scorer labels every within-layout pair, the labelled ones
+    too, and group C's rows are left out; their labels only measure the agreement (default names
+    \file{scorer\_all}, or \file{scorer\_pretrain\_all} with \code{-{}-exclude\_tries 3});
+  \item[\code{-{}-overwrite}] replace an existing composed folder.
+\end{description}
+A composer prints its summary and ends with the \file{train\_rm.py} options for the folder.
+
+\subsection{Training a reward model on a composed folder}\label{sec:usage-train}
+
+\file{train\_rm.py} reads the labels from the file \file{labels/\allowbreak preferences\_raw.csv} of the folder
+\file{<preference\_dir>/\allowbreak <exp\_group\_name>}, and the clips from
+\file{<traj\_data\_dir>/\allowbreak <traj\_data\_subdir>}.
+The four options that select the data are
+\begin{description}[leftmargin=0pt,nosep]
+  \item[\code{-{}-traj\_data\_dir}] the folder whose \file{traj\_data/} holds the clips (default the run's log
+    folder); for a composed folder, group C's \file{test/\allowbreak 0}, so that every seed trains on all clips;
+  \item[\code{-{}-traj\_data\_subdir}] the subfolder with the clips (default \file{traj\_data});
+  \item[\code{-{}-preference\_dir}] the folder of the label folders (default the labelling platform's
+    \file{label-studio/\allowbreak data}); for a composed folder, the same \file{test/\allowbreak 0};
+  \item[\code{-{}-exp\_group\_name}] the label folder in it (default \file{cgroup}, group C's own labels); for a
+    composed folder, its name.
+\end{description}
+For \file{real\_all}, for example:
+{\small
+\begin{verbatim}
+T=logs/MiniGrid-BlockedUnlockPickup-v0/PPO/AEGIS_C_group/test/0
+PYTHONPATH=./ python3 src/train_rm.py ... --traj_data_dir=$T \
+    --traj_data_subdir=traj_data --preference_dir=$T --exp_group_name=real_all
+\end{verbatim}
+}
+
+\paragraph{run\_RM\_test.sh.} The script names the composed folders \code{pretrain\_only\_data}
+(\file{real\_pretrain\_only}), \code{pretrain\_all\_data} (\file{real\_pretrain\_all}), \code{real\_all\_data}
+(\file{real\_all}), \code{real\_all\_mirror\_data} (\file{real\_all\_mirror}, the scored pairs in both orders) and
+\code{pretrain\_all\_mirror\_data} (\file{real\_pretrain\_all\_mirror}, \file{real\_pretrain\_all} with the scored pairs
+in both orders), and its \code{traj\_data\_dir} is group C's \file{test/\allowbreak 0} (under
+\code{RM\_SOURCE\_DIR}, default \file{./logs}). Its function \code{run\_rm\_only\_data\_line} trains a reward model in
+the run's folder with \code{-{}-traj\_data\_dir=\$traj\_data\_dir -{}-preference\_dir=\$traj\_data\_dir
+-{}-exp\_group\_name=<folder>} (the subfolder is the default \file{traj\_data}), and then RL with it. The lines on
+the scorer's labels all use the transition-aware reward model (\file{run\_rmt\_test.sh} gives the \code{LINES\_COPY}
+of each): the data lines \code{rmt\_only\_pretrain\_all\_policy\_kl} on \file{real\_pretrain\_all},
+\code{rmt\_only\_real\_all\_policy\_kl} on \file{real\_all} (and \code{rmt\_only\_real\_all\_calib\_policy\_kl}, on
+its reward models with the critic calibration in RL), and \code{rmt\_only\_real\_all\_mirror\_policy\_kl} on
+\file{real\_all\_mirror}; the candidate default \code{rmt\_only\_real\_all\_mirror\_calib\_policy\_kl} and the
+one-at-a-time sweep around it, all on \file{real\_all\_mirror}, whose \code{rmt\_sweep\_rmcoef01} (critic
+calibration, \code{rm\_rew\_coef} 0.1) is the locked configuration; the final data line
+\code{rmt\_final\_pretrain\_all} on \file{real\_pretrain\_all\_mirror}; and the drift-prevention ablation around the
+locked line (\code{rmt\_abl\_*}), whose variants drop the policy initialisation, the KL penalty or the critic
+calibration. Before training, the function
+stops with the compose commands to run if the label file or \file{traj\_data/} is missing (the test of
+\code{compose check}, made in the shell), and stops if a reward model of the run is older than the composed label
+file, so that a folder composed again is never trained on by a stale reward model. Compose the folders first:
+{\small
+\begin{verbatim}
+PYTHONPATH=./ python3 -m tools.semantic_prefs.compose all_pairs --exclude_tries 3
+PYTHONPATH=./ python3 -m tools.semantic_prefs.compose all_pairs
+PYTHONPATH=./ python3 -m tools.semantic_prefs.compose all_pairs --mirror \
+    --name real_all_mirror
+PYTHONPATH=./ python3 -m tools.semantic_prefs.compose all_pairs --exclude_tries 3 --mirror \
+    --name real_pretrain_all_mirror
+PYTHONPATH=./ python3 -m tools.semantic_prefs.compose pretrain_only
+\end{verbatim}
+}
+
+\subsection{Tests}\label{sec:usage-tests}
+
+{\small
+\begin{verbatim}
+WANDB_MODE=disabled CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=2 \
+    python3 -m pytest -q tools/semantic_prefs/tests -p no:cacheprovider
+\end{verbatim}
+}
+The 92 tests run in about 5 seconds. The package does not need \file{xplain\_rm}; the six cases of the
+cross-check against its rule-based solver are skipped when it is not installed (86 passed, 6 skipped).
+\begin{itemize}[nosep]
+  \item \file{test\_env.py} (5): the environment is the repository's, the double reset plays the seed's second
+    layout, the scenes hold plain integers, the 100 real seeds give 100 distinct layouts, and (when group C's clips are
+    present) the first observation of each try-00 clip is its seed's double-reset observation.
+  \item \file{test\_annotator.py} (77, with parametrised cases): the events of hand-made action sequences walked by
+    \code{tests/\allowbreak helpers.Driver} on shortest paths (the main line, the key before the ball, key drops that
+    are and are not penalised, closing and reopening the door from either room, the doorway, going back to the first
+    room, putting the ball back, the at-door pose, inert actions), each step also checking that \code{predict}
+    foresaw what \code{observe} records; \code{replay} reproducing a walk; the rule-based solver of \file{xplain\_rm}
+    earning all six milestones in the main-line order without a penalty; random walks from several stages (every
+    change of object state fires an event, and the events respect the task's structure); point systems and exact
+    decimal scores.
+  \item \file{test\_labels.py} (2): the rules in order, and a decimal point system.
+  \item \file{test\_compose.py} (8): \code{pretrain\_only}, the refusals, \file{source.json} and \code{check}; and
+    \code{all\_pairs} on clips in the real npz format built from fixed action lists on two layouts: the scored rows,
+    the kept real rows, a disagreement, the audit files, \code{-{}-exclude\_tries}, \code{-{}-mirror},
+    \code{-{}-scorer\_only} (every within-layout pair scored, group C's rows left out, the agreement still measured),
+    the default names, and the refusal of a clip whose action, observation, reward or \code{done} was changed (a success's last
+    \code{next\_obs} excepted) or that a real row names but \file{traj\_data/} lacks.
+\end{itemize}

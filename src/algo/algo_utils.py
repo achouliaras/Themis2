@@ -149,7 +149,7 @@ def rm_design_options(func):
         click.option('--rm_l2', default=0.0, type=float,
                      help=f'L2 coefficient of the reward model: l2 * ||w||^2 over its weights (not biases nor normalisation parameters) added to its loss, against learning the labelled pairs by heart (0: none); with --rm_l2_adapt=1, the starting value ({repeat})'),
         click.option('--rm_l2_adapt', default=0, type=int,
-                     help=f'Whether the L2 coefficient adapts after every epoch of the reward model, as Christiano et al. (2017): times 1.5 when the validation loss is above 1.5 times the training loss, divided by 1.5 below 1.1 times; it starts from --rm_l2 (above 0) whenever the model is built or loaded, and train/l2_coef logs it ({repeat})'),
+                     help=f'Whether the L2 coefficient adapts after every epoch of the reward model, as Christiano et al. (2017): times 1.5 when the validation loss is above 1.5 times the training loss (both measured without dropout; train/eval_loss logs it), divided by 1.5 below 1.1 times, within 100 times --rm_l2 either way; it starts from --rm_l2 (above 0) whenever the model is built or loaded, and train/l2_coef logs it ({repeat})'),
         click.option('--rm_blank_score', default=0, type=int,
                      help=f'[Atari] Whether the reward model does not see the score: the rows of the frame that show it (and the lives, SCORE_ROWS in src/env/atari_envs.py) are set to zero in its input, as Christiano et al. (2017) blank the score area; the agent\'s observations stay whole ({repeat})'),
     ])

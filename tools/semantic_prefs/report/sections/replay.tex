@@ -1,0 +1,66 @@
+% The replay of a real clip and its verification. Sources: tools/semantic_prefs/env.py (real_seed, reset_layout, model_obs),
+% tools/semantic_prefs/env.py (reset_layout, the double reset), tools/semantic_prefs/annotator.py (replay),
+% tools/semantic_prefs/compose.py (replay_real_clip, real_clips), tools/semantic_prefs/tests/test_compose.py and test_env.py.
+\section{The replay}\label{ch:replay}
+
+The npz files hold observations, actions and rewards, but not the environment state on which the events are
+defined. The evaluator therefore replays each clip's actions from its layout and annotates the replay; the replay is
+only used once it reproduces the clip.
+
+\subsection{The layout of a real clip}\label{sec:replay-seed}
+
+The layout depends only on the seed and the number of resets: \code{env.step} never draws from the environment's
+random generator. Trajectory generation seeds each environment with \code{reset(seed=...)}, and the vectorised
+environment then resets it again without a seed, so the layout a clip plays is the \emph{second} one drawn from its
+seed. \code{env.reset\_layout(env, seed)} repeats this \emph{double reset}: \code{reset(seed=seed)}, then
+\code{reset()}. The seed of a real clip \file{traj\{RR\}\_\{EE\}\_\{TT\}} is
+\[
+  \code{real\_seed}(RR, EE) = 1000\cdot RR + 100\cdot EE,
+\]
+with the try index locked to 0, so the 4 tries of a layout share it; for runs and layouts 0--9 it gives 100 seeds
+and 100 distinct layouts. The tests check that the first observation of each of the 100 clips of try 00 equals the
+double-reset observation of its seed (\cref{sec:usage-tests}).
+
+\subsection{Verification}\label{sec:replay-verify}
+
+\code{compose.replay\_real\_clip} replays one clip (\cref{alg:replay}). The length $n$ of a clip is its first
+\code{done} plus one; in each of group C's files it equals the number of rows (100 for a failure).
+\code{annotator.replay} resets the layout and steps the actions $0..n-1$, annotating each step with the default
+points, until the episode terminates or is truncated. The clip is accepted only if
+\begin{itemize}[nosep]
+  \item the replay takes all $n$ steps (an episode that ends earlier is a different trajectory);
+  \item every observation before a step equals \code{last\_obs[t]}, $t<n$, as the npz row (CHW
+    $3\times7\times7$, \code{env.model\_obs});
+  \item every observation after a step equals \code{next\_obs[t]}, for $t<n$ for a failure and $t<n-1$ for a
+    success;
+  \item every reward equals \code{rewards[t]} as a 32-bit float.
+\end{itemize}
+
+\paragraph{The last step of a success.} When an episode terminates, the vectorised environment resets it at once,
+and the \code{next\_obs} it stores for the final step is the first observation of the next episode, not the state the
+goal step led to. The last \code{next\_obs} of a success is therefore not compared. That of a failure is: trajectory
+generation cut the clip at 100 steps while the episode went on, so its last \code{next\_obs} is the true successor;
+a failure whose last \code{next\_obs} was changed is refused (tested).
+
+\paragraph{Refusal.} A clip that does not replay would be scored on another trajectory than the one recorded, so it
+is refused rather than skipped: \code{replay\_real\_clip} raises an error that names the file, the seed and what
+differs (for example \emph{last\_obs differs on 89 of 100 steps, the first 11}), and \code{compose} writes nothing.
+A clip without a \code{done} is refused too, since it has no length. On group C's data all 400 clips replay.
+
+\begin{algorithm}[htbp]
+  \caption{Replay and verification of a real clip, \code{compose.replay\_real\_clip}.}
+  \label{alg:replay}
+  \begin{algorithmic}[1]
+    \State $(RR, EE, TT) \gets$ the name \file{traj\{RR\}\_\{EE\}\_\{TT\}.npz}; $\mathit{seed} \gets 1000\,RR + 100\,EE$
+    \State $n \gets$ first index of \code{dones} $+\,1$ \Comment{refused if there is no \code{done}}
+    \State $o_0 \gets$ \code{reset(seed=}$\mathit{seed}$\code{)}; $o_0 \gets$ \code{reset()} \Comment{the double reset}
+    \For{$t = 0, \dots, n-1$}
+      \State $o_{t+1}, r_t, \mathit{term}, \mathit{trunc} \gets$ \code{step(actions[t])}; annotate the step
+      \If{$\mathit{term}$ or $\mathit{trunc}$} \textbf{break} \EndIf
+    \EndFor
+    \State refuse unless $n$ steps were taken
+    \State refuse unless $o_t = \code{last\_obs}[t]$ and $r_t = \code{rewards}[t]$ for all $t<n$, and
+      $o_{t+1} = \code{next\_obs}[t]$ for all $t < n - [\text{success}]$
+    \State \Return the clip's seed, length $n$, success, score and scored events
+  \end{algorithmic}
+\end{algorithm}

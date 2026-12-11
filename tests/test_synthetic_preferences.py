@@ -11,8 +11,8 @@ import pytest
 import torch as th
 from click.testing import CliRunner
 
-from semantic_prefs.env import make_env
-from semantic_prefs.tests.test_compose import REAL_ACTIONS, SCORED, _real_clip
+from tools.semantic_prefs.env import make_env
+from tools.semantic_prefs.tests.test_compose import REAL_ACTIONS, SCORED, _real_clip
 from src import synthetic_preferences as annotator
 from src.algo.buffers.preference_buffer import PreferenceBuffer, teacher_labels
 from src.algo.reward_models.rm_trainer import TEACHER_DEFAULTS, synthetic_teacher

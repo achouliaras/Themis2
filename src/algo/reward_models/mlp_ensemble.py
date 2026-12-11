@@ -31,6 +31,8 @@ RM_UPDATES = ("joint", "sequential", "sequential_random")
 # keep it in, and the factor of one change (after each epoch)
 L2_RATIO_LOW, L2_RATIO_HIGH = 1.1, 1.5
 L2_ADAPT_FACTOR = 1.5
+# How far the adapted coefficient can go from its starting value, either way (times or divided by)
+L2_ADAPT_RANGE = 100.0
 
 
 def check_regularisation(dropout: float = 0.0, l2: float = 0.0, l2_adapt: bool = False) -> None:
@@ -116,11 +118,12 @@ class MLPEnsemble(BaseRewardModel):
         # features that each member reads, in training only (`r_hat_members`), and an L2 penalty l2 * ||w||^2 on the
         # weights (not the biases nor the normalisation layers' parameters), added to the gradients of every step
         # (`_gradient_step`). With l2_adapt, the trainer adapts the coefficient after each epoch so that the
-        # validation loss stays between 1.1 and 1.5 times the training loss (`adapt_l2`); it starts from `l2` again
-        # whenever the model is built or loaded
+        # validation loss stays between 1.1 and 1.5 times the training loss (`adapt_l2`), within L2_ADAPT_RANGE of
+        # `l2`; it starts from `l2` again whenever the model is built or loaded
         check_regularisation(dropout, l2, l2_adapt)
         self.dropout = float(dropout)
         self.l2 = float(l2)
+        self.l2_start = float(l2)
         self.l2_adapt = bool(l2_adapt)
         member_sum = bool(member_sum)
         design_loss = "member_sum" if member_sum else "member_mean" if member_loss else "mean_return"
@@ -653,16 +656,19 @@ class MLPEnsemble(BaseRewardModel):
     def adapt_l2(self, train_loss: float, val_loss: float) -> None:
         """
         Christiano et al.'s (2017) rule for the L2 coefficient, after an epoch: higher when the validation loss is
-        above 1.5 times the training loss (the model learns its pairs by heart), lower when it is below 1.1 times.
-        Nothing without l2_adapt, or without a validation loss.
+        above 1.5 times the training loss (the model learns its pairs by heart), lower when it is below 1.1 times,
+        and kept within L2_ADAPT_RANGE of its starting value either way. The two losses must be measured alike: in
+        eval mode, without dropout (`RewardModelTrainer.train`); a training loss with dropout is higher, which held
+        the ratio below 1.1 and divided the coefficient at every epoch. Nothing without l2_adapt, or without a
+        validation loss.
         """
         if not self.l2_adapt or not np.isfinite(val_loss) or not np.isfinite(train_loss) or train_loss <= 0:
             return
         ratio = val_loss / train_loss
         if ratio > L2_RATIO_HIGH:
-            self.l2 *= L2_ADAPT_FACTOR
+            self.l2 = min(self.l2 * L2_ADAPT_FACTOR, self.l2_start * L2_ADAPT_RANGE)
         elif ratio < L2_RATIO_LOW:
-            self.l2 /= L2_ADAPT_FACTOR
+            self.l2 = max(self.l2 / L2_ADAPT_FACTOR, self.l2_start / L2_ADAPT_RANGE)
 
     def _update_order(self) -> List[int]:
         # The order of the members' sequential updates (the random one is only drawn when selected)

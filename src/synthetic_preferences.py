@@ -29,9 +29,9 @@ import click
 import numpy as np
 import pandas as pd
 
-from semantic_prefs.compose import LABEL_COLUMNS, MIRRORED, replay_real_clip
-from semantic_prefs.env import ENV_NAME, make_env
-from semantic_prefs.labels import label as scorer_label
+from tools.semantic_prefs.compose import LABEL_COLUMNS, MIRRORED, replay_real_clip
+from tools.semantic_prefs.env import ENV_NAME, make_env
+from tools.semantic_prefs.labels import label as scorer_label
 from src.algo.algo_utils import algo_option
 from src.algo.buffers.preference_buffer import myopic_returns, pad_to_max_length, teacher_labels
 from src.algo.reward_models.rm_trainer import TEACHER_DEFAULTS, RewardModelTrainer, synthetic_teacher

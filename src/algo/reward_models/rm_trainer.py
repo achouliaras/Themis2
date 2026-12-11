@@ -1359,10 +1359,14 @@ class RewardModelTrainer(BaseAlgorithm):
         no random number drawn), so that a model has the same validation loss at every epoch. NaN without validation
         pairs (the synthetic teacher can skip them all): `train` then keeps the last epoch's model.
         """
-        if not self.val_buffer.num_pairs:
+        return self._pairs_loss(self.val_buffer)
+
+    def _pairs_loss(self, buffer: PreferenceBuffer) -> float:
+        # The mean preference loss of the model as it is (in the mode it is in) on a buffer's pairs (`validation_loss`)
+        if not buffer.num_pairs:
             return float('nan')
         loss_sum, num_pairs = 0.0, 0
-        for val_traj_data in self.val_buffer.get(self.reward_batch_size, shuffle=False):  # separate validation buffer
+        for val_traj_data in buffer.get(self.reward_batch_size, shuffle=False):
             val_loss, _, _ = self.policy.evaluate(val_traj_data)
             batch_pairs = val_traj_data.labels.shape[0]
             loss_sum += val_loss.item() * batch_pairs
@@ -1428,10 +1432,14 @@ class RewardModelTrainer(BaseAlgorithm):
             # normalisation layers
             self.policy.eval()
             avg_val_loss = self.validation_loss()
-            # The L2 coefficient of this epoch (logged), then adapted for the next one (--rm_l2_adapt)
+            # The L2 coefficient of this epoch (logged), then adapted for the next one (--rm_l2_adapt), from the
+            # training pairs' loss measured as the validation loss (in eval mode, at the epoch's end): the epoch's
+            # training loss is a mean over its steps, with dropout on, so it is higher (logged)
             l2_coef = getattr(self.policy, 'l2', 0.0)
-            if hasattr(self.policy, 'adapt_l2'):
-                self.policy.adapt_l2(avg_train_loss, avg_val_loss)
+            eval_train_loss = None
+            if getattr(self.policy, 'l2_adapt', False):
+                eval_train_loss = self._pairs_loss(self.preference_buffer)
+                self.policy.adapt_l2(eval_train_loss, avg_val_loss)
 
             if self.verbose>0 and epoch % log_frequency == 0: 
                 print(f"[Epoch {epoch+1}/{self.reward_epochs}] Train loss: {avg_train_loss:.6f}, Val loss: {avg_val_loss:.6f}")
@@ -1453,6 +1461,8 @@ class RewardModelTrainer(BaseAlgorithm):
             }
             if l2_coef > 0:
                 log_data["train/l2_coef"] = l2_coef
+            if eval_train_loss is not None:
+                log_data["train/eval_loss"] = eval_train_loss
             # Update with other stats
             log_data.update(self.training_stats.to_dict())
             # Logging with wandb

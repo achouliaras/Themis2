@@ -1,0 +1,76 @@
+% compose: pretrain_only, all_pairs, check. Sources: tools/semantic_prefs/compose.py (argparse, compose_pretrain_only,
+% compose_all_pairs, check_folder, _check_target, _write_source), src/algo/reward_models/rm_trainer.py (validation split
+% over unordered pairs) and mlp_ensemble.py (binary cross-entropy on the return difference).
+\section{Composing preference folders}\label{ch:compose}
+
+\code{python3 -m tools.semantic\_prefs.compose} has three commands. The two composers write a folder
+\file{<test0>/\allowbreak <name>} next to \file{traj\_data/}, where \code{-{}-test0} is by default group C's
+\file{test/\allowbreak 0}. Each folder holds \file{labels/\allowbreak preferences\_raw.csv} (columns \code{filename},
+\code{label}, \code{iteration}, \code{round}) and \file{source.json}, the path and SHA-256 of the label file it was
+built from (\code{-{}-real\_labels}, by default group C's). The clips are not copied: an RM trains on the folder with
+the clips of \file{test/\allowbreak 0/\allowbreak traj\_data} (\cref{sec:usage-train}).
+
+\subsection{pretrain\_only}\label{sec:compose-pretrain}
+
+\code{pretrain\_only} keeps group C's rows without the pairs that involve a clip of the excluded tries
+(\code{-{}-exclude\_tries}, by default 3: the trained checkpoint's clips). It scores nothing. On group C's file it
+keeps 220 of the 812 rows (110 pairs) in \file{real\_pretrain\_only} (the default name).
+
+\subsection{all\_pairs}\label{sec:compose-all}
+
+\code{all\_pairs} writes group C's rows followed by a scorer row for every within-layout pair that group C did not
+label. With \code{-{}-scorer\_only} it writes no row of group C and gives a scorer row to every within-layout pair,
+the labelled ones included; group C's labels then only measure the agreement:
+\begin{enumerate}[nosep]
+  \item It refuses the output folder before replaying anything (see Refusals below).
+  \item It reads group C's rows, without those of \code{-{}-exclude\_tries} (by default none).
+  \item It replays and verifies every real clip of \file{traj\_data/} whose try is not excluded
+    (\cref{ch:replay}), in name order; a clip that does not replay refuses the whole folder, and so does a
+    group C row naming a clip that is not in \file{traj\_data/}.
+  \item For each layout and each pair of its tries A${}<{}$B it computes the rule's label and reason
+    (\cref{ch:labels}). A pair that group C labelled keeps its rows as they are, and only enters the agreement
+    count (with \code{-{}-scorer\_only} it enters the agreement count and is also scored like any other pair, so its
+    row can contradict group C's label). Every other pair becomes one row \file{<A>\_\_<B>.mp4}, A the lower try, with \code{iteration=0} and
+    \code{round=0}.
+  \item It writes group C's rows unchanged (none with \code{-{}-scorer\_only}), then the scorer rows sorted by file name (by layout, then tries, as
+    group C's rows are ordered), and the audit files.
+\end{enumerate}
+
+\paragraph{One row per scored pair.} The trainer's loss on a pair is the binary cross-entropy of the label against
+the difference of the two predicted returns, B's minus A's. The mirrored row \file{<B>\_\_<A>.mp4} with the mirrored
+label (\var{Left} and \var{Right} swapped, \var{Equal} kept) gives the same loss term, so writing both orders only
+counts the pair twice; the trainer's validation split is drawn over unordered pairs, so the two orders of a pair
+always share a split. A scored pair is one statement of the rule, and is written once. \code{-{}-mirror} also writes
+each scored pair as \file{<B>\_\_<A>.mp4}, which gives scored pairs the weight of group C's pairs, stored in both
+orders.
+
+\paragraph{Names.} The default name follows \code{-{}-scorer\_only} and the excluded tries: \file{real\_all} when none
+is excluded and \file{real\_pretrain\_all} with \code{-{}-exclude\_tries 3}, or \file{scorer\_all} and
+\file{scorer\_pretrain\_all} with \code{-{}-scorer\_only}. Any other exclusion needs \code{-{}-name}. \code{-{}-mirror}
+does not change the default, so the mirrored folders are named explicitly: \code{-{}-mirror -{}-name real\_all\_mirror},
+and \code{-{}-exclude\_tries 3 -{}-mirror -{}-name real\_pretrain\_all\_mirror}. A name must be
+one plain folder name (no separator, not \file{.} or \file{..}).
+
+\paragraph{Audit files.} \code{all\_pairs} also writes, in the folder,
+\begin{itemize}[nosep]
+  \item \file{scored\_clips.csv}: one row per replayed clip, with \code{file}, \code{seed}, \code{length},
+    \code{success}, \code{score} and \code{scored\_events} (the scored events that occurred, joined with \code{;});
+  \item \file{scored\_pairs.csv}: one row per scored pair, with \code{filename}, \code{label}, \code{reason},
+    \code{category} and the \code{score}, \code{success} and \code{length} of A and B (\code{\_a}, \code{\_b}).
+\end{itemize}
+It prints a summary: the numbers of rows, real rows, clips and scored pairs and rows, the scored labels and reasons,
+the agreement with group C overall and per category (\cref{sec:labels-agreement}), and the \file{train\_rm.py}
+options that train on the folder.
+
+\paragraph{Refusals.} A refusal prints \code{refused: <reason>} and exits with 1, writing nothing. Besides the refusals of
+\code{all\_pairs} (a clip that does not replay, a row naming a missing clip), both composers refuse a name that is not a plain folder name, an
+existing folder without \code{-{}-overwrite}, and, even with it, an existing folder that does not hold
+\file{labels/\allowbreak preferences\_raw.csv}: \code{-{}-overwrite} deletes the folder it replaces, so an input folder
+such as \file{traj\_data/} can never be replaced. A refused \code{all\_pairs} leaves an existing folder as it was.
+
+\subsection{check}\label{sec:compose-check}
+
+\code{check <folder>} exits with 1, printing what is missing, unless \file{<test0>/\allowbreak <folder>/\allowbreak
+labels/\allowbreak preferences\_raw.csv} exists. That is all it checks: a folder composed before \file{source.json}
+existed, such as the present \file{real\_pretrain\_only}, passes. It does not need the environment, and runs in a
+fraction of a second.

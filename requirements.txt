@@ -29,8 +29,13 @@ ale-py==0.10.1
 # Box2D games (--env_source=box2d)
 box2d==2.3.10
 
+# MuJoCo tasks (--env_source=mujoco). Later mujoco releases are not tested with gymnasium 1.0.0
+mujoco==3.2.3
+
 # Reward model explanation analysis (xplain_rm, semantic_ablation)
 pyarrow==25.0.1
 
 # Procgen games (--env_source=procgen) are installed separately, without dependencies (see README.md):
 #   pip install --no-deps procgen-mirror==0.10.7 gym3==0.3.3 gym==0.26.2 cffi pycparser
+# pip then reports that gym3's requirements (glfw < 2, moderngl, ...) are not met. They serve gym3's own viewer window,
+# which Themis2 does not use.
