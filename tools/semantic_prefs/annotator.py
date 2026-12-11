@@ -1,5 +1,5 @@
 """Semantic state facts, the events of each step (milestones, penalties, unscored diagnostics), and the Annotator,
-which records the first step and occurrence count of every event and scores a clip (SPEC.md, The scorer).
+which records the first step and occurrence count of every event and scores a clip (README.md, The scorer).
 
 A transition s --a--> s' is step t of the clip, the step whose last_obs[t] is s (the npz indexing)."""
 import copy

@@ -1,5 +1,5 @@
 """Annotator: the events of hand-made action sequences (the main line, the deviations the penalties and their
-unpenalised look-alikes are defined on, and the edge cases of SPEC.md), the xplain_rm scripted solver, random walks,
+unpenalised look-alikes are defined on, and the edge cases of README.md), the xplain_rm scripted solver, random walks,
 and the point system. The cross-check against xplain_rm's solver is skipped when xplain_rm is not there."""
 import copy
 

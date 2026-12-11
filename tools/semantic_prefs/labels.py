@@ -1,4 +1,4 @@
-"""The label rule of a pair of annotated clips (SPEC.md, The label rule). A clip here is anything with the success,
+"""The label rule of a pair of annotated clips (README.md, The label rule). A clip here is anything with the success,
 score and length of its annotation (compose.RealClip)."""
 
 LABELS = ("Left", "Right", "Equal")  # A preferred, B preferred, Equal (the trainer maps them to 0, 1 and 0.5)
