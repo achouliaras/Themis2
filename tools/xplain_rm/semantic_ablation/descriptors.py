@@ -3,7 +3,7 @@
 Distances use `common.navigation`'s geometric predicate (walls only; doors in any state and movable
 objects are passable). The blocked-by flags rerun the cell search with one obstacle made real.
 
-Distance conventions (see SPEC.md):
+Distance conventions (see README.md):
 - `bfs_dist_agent_obj`: cells from the agent's cell to the object's cell (an adjacent object is 1).
 - `steps_to_interact`: actions until the interaction happens, i.e. the turn/forward actions to a pose
   adjacent to and facing the target, plus the interaction action itself (pickup/toggle/drop, or the

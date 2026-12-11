@@ -1,4 +1,4 @@
-"""Pure function mapping env state to a task-phase label (ball_blocking ... goal_adjacent), with the later-in-task-wins precedence rule defined in SPEC.md."""
+"""Pure function mapping env state to a task-phase label (ball_blocking ... goal_adjacent), with the later-in-task-wins precedence rule of README.md."""
 from dataclasses import dataclass
 
 from minigrid.core.world_object import Wall
@@ -72,7 +72,7 @@ def ball_on_blocking_cell(base_env, scene):
 
 
 def raw_phase_matches(base_env, scene):
-    """Every phase whose definition, as worded in SPEC.md's phase list, holds for this state (may be several or none)."""
+    """Every phase whose definition, as worded in README.md's phase table, holds for this state (may be several or none)."""
     f, door_x = _facts(base_env, scene), scene.door_pos[0]
     door_in_front = f["front"] == scene.door_pos
     goal_in_front = f["front"] == f["goal_pos"]
@@ -92,7 +92,7 @@ def raw_phase_matches(base_env, scene):
 
 
 def phase_of(base_env, scene):
-    """The single phase of this state: SPEC.md's refined checks, run latest-in-task first."""
+    """The single phase of this state: the checks run latest-in-task first, and the first match wins."""
     f, door_x = _facts(base_env, scene), scene.door_pos[0]
     if f["agent_x"] > door_x:
         return "goal_adjacent" if f["front"] == f["goal_pos"] else "goal_room"

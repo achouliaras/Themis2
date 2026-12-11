@@ -1,4 +1,4 @@
-"""Phase tagging: every step gets exactly one phase, equal to the latest-in-task phase whose SPEC definition holds."""
+"""Phase tagging: every step gets exactly one phase, equal to the latest-in-task phase whose definition (README.md) holds."""
 import numpy as np
 
 from tools.xplain_rm.common.env_utils import find_object_by_id, free_floor_cells, restore_state

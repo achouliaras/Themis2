@@ -1,4 +1,4 @@
-"""Observation encoding (SPEC.md "Confirmed observation encoding"): tensor layout, carried-object cell, door states."""
+"""Observation encoding (README.md, The observation encoding): tensor layout, carried-object cell, door states."""
 import numpy as np
 from minigrid.core.constants import COLOR_TO_IDX, OBJECT_TO_IDX, STATE_TO_IDX
 from minigrid.core.world_object import Key

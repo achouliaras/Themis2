@@ -141,7 +141,7 @@ PRESETS = {
                        f1_max_cells=12, n_boot=500),
     },
     "full": {
-        "description": "The study as specified in SPEC.md (the AblationConfig defaults): 200 held-out episodes "
+        "description": "The full study (the AblationConfig defaults): 200 held-out episodes "
                        "(top-up to at most 1000), 40 RM-training layouts, 2 anchors per phase per episode "
                        "(>= 50 per late phase), every valid A5 / F1 cell, 5 E2 permutation draws, 1000 "
                        "bootstrap samples. About 2000 anchors; ~1 h for the first RM plus a few minutes per "
