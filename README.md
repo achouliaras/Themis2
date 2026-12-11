@@ -150,8 +150,8 @@ The experiments of the thesis, in `scripts/replication/`. Each script runs its e
 ### Tools
 Packages around the framework, in `tools/`. Their commands run from the repository root:
 - `drift_analysis/`: the analysis of reward-model drift from the logs of finished runs. `figure.py`, `gaps.py` and `disturbance.py` draw the drift figures and the detectors table of the thesis; the other scripts are measures that were compared with them
-- `semantic_prefs/`: a point-based evaluator of BlockedUnlockPickup clips. It labels pairs of clips from the task progress in them and composes preference datasets (`PYTHONPATH=./ python3 -m tools.semantic_prefs.compose --help`); the synthetic annotator's `--tie_rule=scorer` uses it
-- `xplain_rm/`: tools that explain a reward model: semantic ablation, trajectory probing and saliency (experimental)
+- `semantic_prefs/`: a point-based evaluator of BlockedUnlockPickup clips. It labels pairs of clips from the task progress in them and composes preference datasets (`PYTHONPATH=./ python3 -m tools.semantic_prefs.compose --help`); the synthetic annotator's `--tie_rule=scorer` uses it. See `tools/semantic_prefs/README.md`
+- `xplain_rm/`: tools that explain a reward model: semantic ablation, trajectory probing and saliency (experimental). The semantic ablation is described in `tools/xplain_rm/semantic_ablation/README.md`
 
 ### Tests
 ```commandline
